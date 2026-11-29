@@ -1865,6 +1865,30 @@ def list_task_snapshots(project_name: str, limit: int = 50) -> dict:
 
 # ── Main entry point ───────────────────────────────────────────────────
 
+
+from .cognitive_store import CognitiveStore
+cognitive_store = CognitiveStore(db)
+
+@mcp.tool()
+def record_cognitive_asset(project_name: str, asset_id: str, kind: str, statement: str, rationale: str, evidence: list[str], expected_revision: int = 0) -> dict:
+    """Explicitly record a cognitive asset with optimistic revision control."""
+    project = _ensure_project(project_name)
+    if "error" in project:
+        return project
+    try:
+        return cognitive_store.put(project["id"], asset_id, kind, statement, rationale, evidence, expected_revision)
+    except ValueError as exc:
+        return {"error": str(exc)}
+
+@mcp.tool()
+def recall_cognitive_assets(project_name: str, task: str, limit: int = 10) -> dict:
+    """Return every current constraint separately from bounded optional recall."""
+    project = _ensure_project(project_name)
+    if "error" in project:
+        return project
+    return cognitive_store.recall(project["id"], task, limit)
+
+
 def main(
     transport: str = "stdio",
     host: str = "127.0.0.1",
