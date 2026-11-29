@@ -1083,6 +1083,8 @@ def recall_for_task(project_name: str, task: str, limit: int = 10) -> dict:
         "task": task, "project": project_name,
         "active_profile": active_profile,
         "relevant_memories": combined[:limit],
+        "cognitive_charter": charter(),
+        "cognitive_context": cognitive_store.recall(project_id, task, limit),
     }
 
 
@@ -1137,6 +1139,8 @@ def wake_up(project_name: str) -> dict:
     }
 
     stats = db.get_stats(project_id)
+    context["cognitive_charter"] = charter()
+    context["cognitive_context"] = cognitive_store.recall(project_id, "", 0)
     return {"context": context, "stats": stats}
 
 
@@ -1867,6 +1871,7 @@ def list_task_snapshots(project_name: str, limit: int = 50) -> dict:
 
 
 from .cognitive_store import CognitiveStore
+from .cognitive_continuity import charter, passport, validate_passport
 cognitive_store = CognitiveStore(db)
 
 @mcp.tool()
@@ -1888,6 +1893,19 @@ def recall_cognitive_assets(project_name: str, task: str, limit: int = 10) -> di
         return project
     return cognitive_store.recall(project["id"], task, limit)
 
+
+@mcp.tool()
+def get_cognitive_charter() -> dict:
+    """Read application-level value principles; not an authorization grant."""
+    return {"principles": charter()}
+
+@mcp.tool()
+def inspect_cognitive_passport(bundle: dict) -> dict:
+    """Validate a supplied portable snapshot without importing it."""
+    try:
+        return validate_passport(bundle)
+    except (ValueError, TypeError, KeyError) as exc:
+        return {"error": str(exc)}
 
 def main(
     transport: str = "stdio",
