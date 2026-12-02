@@ -1902,6 +1902,26 @@ def recall_cognitive_assets(project_name: str, task: str, limit: int = 10) -> di
 
 
 @mcp.tool()
+def compile_cognitive_context(project_name: str, task: str, max_bytes: int = 16384,
+                              candidate_limit: int = 100, output_format: str = "json") -> dict:
+    """Compile local cognitive recall as bounded JSON or unprivileged chat data.
+
+    Does not transmit context to a model or authorize any external transfer.
+    """
+    from .context_compiler import compile_context
+
+    project = _ensure_project(project_name)
+    if "error" in project:
+        return project
+    try:
+        return compile_context(cognitive_store, project["id"], task,
+                               max_bytes=max_bytes, candidate_limit=candidate_limit,
+                               output_format=output_format)
+    except ValueError as exc:
+        return {"error": str(exc)}
+
+
+@mcp.tool()
 def get_cognitive_charter() -> dict:
     """Read application-level value principles; not an authorization grant."""
     return {"principles": charter()}

@@ -52,6 +52,37 @@ A matching digest identifies content, not a person's identity or consent.
 The separate Steelprint evidence status continues to describe only local
 registered spans, not cognitive links.
 
+## Local cognitive context compilation
+
+`compile_cognitive_context(project_name, task, max_bytes=16384,
+candidate_limit=100, output_format="json")` uses the existing verified
+cognitive recall path. It returns deterministic serialized UTF-8 data,
+its byte length and SHA-256 digest, and a count of optional candidates
+omitted because of the budget. `output_format="chat_messages"` returns
+a serialized one-message array with the retrieved data in a user-role
+message; no privileged system or developer messages are generated.
+
+The application charter, every current constraint and the relevant
+conflict notices must fit or the call fails without a partial context.
+Optional candidates are tried in existing recall rank order; each claim
+and its relevant conflict notices are admitted together or skipped.
+Statements, rationales and revision identities are never truncated.
+The budget counts the exact serialized context bytes (including JSON
+escaping for the chat format), not the MCP response wrapper, provider
+framing, or model tokens. The candidate limit is independent of the
+budget; the omission count does not include candidates beyond that limit.
+
+Evidence details are minimized to references, statuses and span/source
+digests and span identity; raw evidence quotations, source URIs and
+locators are not included in those details. Asset statements, rationales
+and references remain potentially private. This is not a redaction or
+anonymization guarantee. The task is used for selection, not copied into
+the compiled context. The host must keep retrieved text at its actual
+trust level, enforce project access and obtain consent before sending any
+private data to an external model. No network calls or automatic transfer
+are performed. This tool assumes the existing trusted local MCP boundary;
+it is not multi-user authentication or a token-budget guarantee.
+
 ## Local Passport transfer
 
 Use a trusted local interactive terminal, with an existing database and
