@@ -54,6 +54,7 @@ from .service_lock import ServiceLockError, acquire_service_lock, exit_for_lock_
 from .profiles import compose_profile_from_presets, score_memory_with_profile, score_retrieval_with_profile
 from .stdio import run_fastmcp_stdio
 from .http_boundary import TOKEN_ENV, local_bind_host, validate_owner_token, protect_http_app
+from .scoped_http import PROJECT_ENV, scoped_project, build_scoped_app
 
 logging.getLogger("numexpr").setLevel(logging.WARNING)
 logging.getLogger("numexpr.utils").setLevel(logging.WARNING)
@@ -1950,6 +1951,7 @@ def main(
     if transport == "streamable-http":
         host = local_bind_host(host)
         owner_token = validate_owner_token(os.environ.get(TOKEN_ENV))
+    scope = scoped_project(db, os.environ.get(PROJECT_ENV), owner_token, transport)
     normalized_path = "/" + path.strip("/") if path.strip("/") else "/mcp"
     url_host = f"[{host}]" if ":" in host else host
     endpoint = (
@@ -1976,7 +1978,16 @@ def main(
         mcp.settings.streamable_http_path = normalized_path
         mcp.settings.json_response = bool(json_response)
         mcp.settings.stateless_http = bool(stateless_http)
-        if owner_token is None:
+        if scope is not None:
+            # A separate registry, not a filter over the privileged owner app.
+            import uvicorn
+            app = build_scoped_app(db, cognitive_store, scope, host=host,
+                                   port=int(port), path=normalized_path,
+                                   json_response=bool(json_response),
+                                   stateless_http=bool(stateless_http))
+            uvicorn.run(protect_http_app(app, owner_token), host=host, port=int(port),
+                        log_level=mcp.settings.log_level.lower(), proxy_headers=False)
+        elif owner_token is None:
             mcp.run(transport="streamable-http")
         else:
             # Wrap the complete SDK ASGI app before any MCP session handling.
