@@ -372,11 +372,11 @@ class MemorySteelprint:
             for item in evidence
         ]
         support = max(scores, default=0.0)
-        polarity_conflict = any(
-            _polarity(text) != _polarity(item["quoted_text"]) and score >= 0.25
-            for item, score in zip(evidence, scores)
+        contradiction = max(
+            (score for item, score in zip(evidence, scores)
+             if _polarity(text) != _polarity(item["quoted_text"]) and score >= 0.25),
+            default=0.0,
         )
-        contradiction = max(scores, default=0.0) if polarity_conflict else 0.0
         if contradiction >= 0.25:
             status = "contradicted"
             reason = "Cited evidence has opposing polarity."
@@ -441,15 +441,11 @@ class MemorySteelprint:
                         "text": claim.strip(), "evidence_ids": [], "factual": True,
                     })
             claims = normalized_claims
-            covered_indexes = {
-                int(claim["sentence_index"])
-                for claim in claims
-                if str(claim.get("sentence_index", "")).lstrip("-").isdigit()
-                and 0 <= int(claim["sentence_index"]) < len(answer_sentences)
-            }
+            # A caller-supplied sentence index is a locator, not evidence that
+            # the supplied claim actually covers the answer's sentence.
             covered_text = {_normal(str(claim.get("text", ""))) for claim in claims}
             for sentence_index, sentence in enumerate(answer_sentences):
-                if sentence_index not in covered_indexes and _normal(sentence) not in covered_text:
+                if _normal(sentence) not in covered_text:
                     claims.append({
                         "text": sentence,
                         "sentence_index": sentence_index,
