@@ -2,6 +2,9 @@
 import json
 import os
 import stat
+import subprocess
+import sys
+from types import SimpleNamespace
 
 import pytest
 from memory_server import passport_cli as cli
@@ -22,8 +25,17 @@ def local(tmp_path, monkeypatch, capsys):
     store.put(source, "unselected", "method", "Excluded fixture", "Example", ["reference"])
     bundle = passport(store, source, asset_ids=["chosen"])
     db.close()
-    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
-    monkeypatch.setattr(cli.sys.stdout, "isatty", lambda: True)
+    # Pytest replaces sys.stdin/stdout between fixture setup and test call.
+    # Isolate only the CLI's view of terminal detection, not global streams.
+    class TestTerminal:
+        stdin = SimpleNamespace(isatty=lambda: True)
+        stdout = SimpleNamespace(isatty=lambda: True)
+
+        @property
+        def stderr(self):
+            return sys.stderr
+
+    monkeypatch.setattr(cli, "sys", TestTerminal())
     return path, source, target, bundle, tmp_path / "transfer.json"
 
 
@@ -149,3 +161,29 @@ def test_export_refuses_existing_symlink(local, monkeypatch, tmp_path):
     approve(monkeypatch, "export", bundle)
     assert cli.main(export_args(local)) == 2
     assert existing.read_text() == "untouched"
+
+
+@pytest.mark.parametrize("action", ["export", "import"])
+def test_real_cli_refuses_piped_consent(local, action):
+    _, _, _, bundle, output = local
+    if action == "import":
+        output.write_text(json.dumps(bundle), encoding="utf-8")
+    args = export_args(local) if action == "export" else import_args(local)
+    result = subprocess.run(
+        [sys.executable, "-m", "memory_server.passport_cli", *args],
+        input=action + " " + bundle["digest"] + "\n", text=True,
+        capture_output=True, timeout=30,
+    )
+    assert result.returncode == 2
+    assert "requires a trusted interactive local terminal" in result.stderr
+    assert "Synthetic first" not in result.stdout
+    if action == "export":
+        assert not output.exists()
+    else:
+        path, _, target, _, _ = local
+        db = MemoryDB(str(path))
+        try:
+            with pytest.raises(ValueError):
+                passport(CognitiveStore(db), target, asset_ids=["chosen"])
+        finally:
+            db.close()
