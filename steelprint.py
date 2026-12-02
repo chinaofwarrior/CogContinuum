@@ -25,6 +25,16 @@ def _hash(*parts: Any) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _stamp_digest(memory_id: str, revision: int, content: str, evidence_id: str,
+                  span_hash: str, subject: str, predicate: str, obj: str,
+                  support_type: str) -> str:
+    # Structured encoding avoids delimiter ambiguity and binds the revision.
+    payload = json.dumps([memory_id, revision, content, evidence_id, span_hash,
+                          subject, predicate, obj, support_type],
+                         ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 def _tokens(text: str) -> set[str]:
     tokens = {
         token.casefold() for token in _WORD_RE.findall(text or "") if len(token) > 1
@@ -227,8 +237,9 @@ class MemorySteelprint:
             resolved.append(evidence)
         for evidence in resolved:
             evidence_id = evidence["id"]
-            stamp_hash = _hash(
-                memory_id, memory["content"], evidence_id, evidence["content_hash"],
+            stamp_hash = _stamp_digest(
+                memory_id, memory["steelprint_revision"], memory["content"],
+                evidence_id, evidence["content_hash"],
                 claim_subject, claim_predicate, claim_object, support_type,
             )
             stamp_id = _uid()
@@ -236,13 +247,13 @@ class MemorySteelprint:
                 """INSERT OR IGNORE INTO memory_steelprints
                    (id, memory_id, evidence_id, claim_subject, claim_predicate,
                     claim_object, support_type, entailment_score, steelprint_hash,
-                    created_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                    memory_revision, created_at)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     stamp_id, memory_id, evidence_id, claim_subject, claim_predicate,
                     claim_object, support_type,
                     max(0.0, min(1.0, _finite_float(entailment_score, 1.0))),
-                    stamp_hash, _now(),
+                    stamp_hash, memory["steelprint_revision"], _now(),
                 ),
             )
         self.db.conn.commit()
@@ -260,12 +271,14 @@ class MemorySteelprint:
             """SELECT ms.*, e.quoted_text, e.page_number, e.paragraph_number,
                       e.section_title, e.line_start, e.line_end, e.locator,
                       s.uri, s.title AS source_title, s.version, s.trust_score,
-                      e.content_hash AS span_content_hash
+                      e.content_hash AS span_content_hash,
+                       m.content AS memory_content
                FROM memory_steelprints ms
                JOIN memories m ON m.id=ms.memory_id
                JOIN evidence_spans e ON e.id=ms.evidence_id
                JOIN provenance_sources s ON s.id=e.source_id
                WHERE ms.memory_id=? AND s.project_id=m.project_id
+                  AND ms.memory_revision=m.steelprint_revision
                ORDER BY ms.created_at""",
             (memory_id,),
         ).fetchall()
@@ -273,7 +286,17 @@ class MemorySteelprint:
         for row in rows:
             item = dict(row)
             digest = item.pop("span_content_hash")
-            if isinstance(item["quoted_text"], str) and _hash(item["quoted_text"]) == digest:
+            content = item.pop("memory_content")
+            if not isinstance(item["quoted_text"], str) or _hash(item["quoted_text"]) != digest:
+                continue
+            claim = (item["claim_subject"], item["claim_predicate"],
+                     item["claim_object"], item["support_type"])
+            expected = _stamp_digest(memory_id, item["memory_revision"], content,
+                                     item["evidence_id"], digest, *claim)
+            # Legacy hashes are accepted only for the migration baseline.
+            legacy = item["memory_revision"] == 0 and item["steelprint_hash"] == _hash(
+                memory_id, content, item["evidence_id"], digest, *claim)
+            if item["steelprint_hash"] == expected or legacy:
                 evidence.append(item)
         return {"memory_id": memory_id, "evidence": evidence}
 
@@ -304,7 +327,10 @@ class MemorySteelprint:
             f"""SELECT a.memory_id AS memory_id_a, b.memory_id AS memory_id_b,
                        a.claim_subject, a.claim_predicate,
                        a.claim_object AS object_a, b.claim_object AS object_b,
-                       a.evidence_id AS evidence_id_a, b.evidence_id AS evidence_id_b
+                       a.evidence_id AS evidence_id_a, b.evidence_id AS evidence_id_b,
+                       a.id AS stamp_id_a, b.id AS stamp_id_b,
+                       a.memory_revision AS memory_revision_a,
+                       b.memory_revision AS memory_revision_b
                 FROM memory_steelprints a
                 JOIN memories ma ON ma.id=a.memory_id
                 JOIN memory_steelprints b
@@ -314,24 +340,29 @@ class MemorySteelprint:
                 JOIN memories mb ON mb.id=b.memory_id
                 WHERE ma.project_id=? AND mb.project_id=ma.project_id
                   AND ma.status='active' AND mb.status='active'
+                  AND a.memory_revision=ma.steelprint_revision
+                  AND b.memory_revision=mb.steelprint_revision
                   AND a.claim_subject<>'' AND a.claim_predicate<>'' {scope}
                 ORDER BY a.memory_id, b.memory_id, a.claim_subject, a.claim_predicate,
                          a.id, b.id""",
             params,
         ).fetchall()
         detected = []
-        valid_evidence: dict[str, bool] = {}
+        valid_stamps: dict[str, set[str]] = {}
         for row in rows:
             item = dict(row)
             if not self._objects_conflict(item["object_a"], item["object_b"]):
                 continue
-            ids = (item["evidence_id_a"], item["evidence_id_b"])
-            for evidence_id in ids:
-                if evidence_id not in valid_evidence:
-                    valid_evidence[evidence_id] = bool(
-                        self._project_evidence(project_id, evidence_id)
-                    )
-            if not all(valid_evidence[evidence_id] for evidence_id in ids):
+            valid = True
+            for side in ("a", "b"):
+                mid = item["memory_id_" + side]
+                if mid not in valid_stamps:
+                    valid_stamps[mid] = {
+                        stamp["id"] for stamp in self.get_memory_steelprint(mid)["evidence"]
+                    }
+                if item["stamp_id_" + side] not in valid_stamps[mid]:
+                    valid = False
+            if not valid:
                 continue
             explanation = (
                 f"{item['claim_subject']} / {item['claim_predicate']} has incompatible "
@@ -343,7 +374,8 @@ class MemorySteelprint:
     @staticmethod
     def _conflict_key(item: dict) -> tuple:
         return (item["memory_id_a"], item["memory_id_b"],
-                item["claim_subject"], item["claim_predicate"])
+                item["claim_subject"], item["claim_predicate"],
+                item["memory_revision_a"], item["memory_revision_b"])
 
     def detect_conflicts(self, project_id: str, memory_id: str | None = None) -> list[dict]:
         detected = []
@@ -351,16 +383,18 @@ class MemorySteelprint:
             self.db.conn.execute(
                 """INSERT OR IGNORE INTO memory_conflicts
                    (id, project_id, memory_id_a, memory_id_b, claim_subject,
-                    claim_predicate, severity, explanation, detected_at)
-                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                    claim_predicate, severity, explanation, detected_at,
+                    memory_revision_a, memory_revision_b)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     _uid(), project_id, item["memory_id_a"], item["memory_id_b"],
                     item["claim_subject"], item["claim_predicate"],
                     item["severity"], item["explanation"], _now(),
+                    item["memory_revision_a"], item["memory_revision_b"],
                 ),
             )
             detected.append({k: v for k, v in item.items()
-                             if k not in {"evidence_id_a", "evidence_id_b"}})
+                             if k not in {"evidence_id_a", "evidence_id_b", "stamp_id_a", "stamp_id_b"}})
         self.db.conn.commit()
         return detected
 
