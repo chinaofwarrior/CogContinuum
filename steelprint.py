@@ -187,6 +187,22 @@ class MemorySteelprint:
         ).fetchone()
         return dict(row) if row else {}
 
+    def _project_evidence(self, project_id: str, evidence_id: str) -> dict:
+        """Resolve an intact local span; foreign, missing and damaged spans are unusable."""
+        row = self.db.conn.execute(
+            """SELECT e.*, s.uri, s.title AS source_title, s.version,
+                      s.trust_score, s.content_hash AS source_content_hash
+               FROM evidence_spans e
+               JOIN provenance_sources s ON s.id=e.source_id
+               WHERE e.id=? AND s.project_id=?""",
+            (evidence_id, project_id),
+        ).fetchone()
+        if row is None or not isinstance(row["quoted_text"], str):
+            return {}
+        if _hash(row["quoted_text"]) != row["content_hash"]:
+            return {}
+        return dict(row)
+
     def stamp_memory(
         self,
         memory_id: str,
@@ -202,11 +218,15 @@ class MemorySteelprint:
             raise ValueError(f"Unknown memory '{memory_id}'.")
         if not evidence_ids:
             raise ValueError("At least one evidence_id is required.")
-        stamps = []
+        # Validate the entire batch before writing any stamp.
+        resolved = []
         for evidence_id in evidence_ids:
-            evidence = self.get_evidence(evidence_id)
+            evidence = self._project_evidence(memory["project_id"], evidence_id)
             if not evidence:
-                raise ValueError(f"Unknown evidence '{evidence_id}'.")
+                raise ValueError("Evidence unavailable in the memory project.")
+            resolved.append(evidence)
+        for evidence in resolved:
+            evidence_id = evidence["id"]
             stamp_hash = _hash(
                 memory_id, memory["content"], evidence_id, evidence["content_hash"],
                 claim_subject, claim_predicate, claim_object, support_type,
@@ -239,15 +259,23 @@ class MemorySteelprint:
         rows = self.db.conn.execute(
             """SELECT ms.*, e.quoted_text, e.page_number, e.paragraph_number,
                       e.section_title, e.line_start, e.line_end, e.locator,
-                      s.uri, s.title AS source_title, s.version, s.trust_score
+                      s.uri, s.title AS source_title, s.version, s.trust_score,
+                      e.content_hash AS span_content_hash
                FROM memory_steelprints ms
+               JOIN memories m ON m.id=ms.memory_id
                JOIN evidence_spans e ON e.id=ms.evidence_id
                JOIN provenance_sources s ON s.id=e.source_id
-               WHERE ms.memory_id=?
+               WHERE ms.memory_id=? AND s.project_id=m.project_id
                ORDER BY ms.created_at""",
             (memory_id,),
         ).fetchall()
-        return {"memory_id": memory_id, "evidence": [dict(row) for row in rows]}
+        evidence = []
+        for row in rows:
+            item = dict(row)
+            digest = item.pop("span_content_hash")
+            if isinstance(item["quoted_text"], str) and _hash(item["quoted_text"]) == digest:
+                evidence.append(item)
+        return {"memory_id": memory_id, "evidence": evidence}
 
     @staticmethod
     def _objects_conflict(left: str, right: str) -> bool:
@@ -333,9 +361,7 @@ class MemorySteelprint:
         ).fetchone()
         return dict(row) if row else {}
 
-    def _verify_claim(self, text: str, evidence_ids: list[str]) -> dict:
-        evidence = [self.get_evidence(eid) for eid in evidence_ids]
-        evidence = [item for item in evidence if item]
+    def _verify_claim(self, text: str, evidence: list[dict]) -> dict:
         if not evidence:
             return {
                 "status": "unsupported", "support_score": 0.0,
@@ -368,7 +394,7 @@ class MemorySteelprint:
             "evidence": evidence,
         }
 
-    def _evidence_conflict_score(self, evidence_ids: list[str]) -> float:
+    def _evidence_conflict_score(self, project_id: str, evidence_ids: list[str]) -> float:
         if not evidence_ids:
             return 0.0
         placeholders = ",".join("?" for _ in evidence_ids)
@@ -377,8 +403,9 @@ class MemorySteelprint:
                 FROM memory_steelprints ms
                 JOIN memory_conflicts c
                   ON (c.memory_id_a=ms.memory_id OR c.memory_id_b=ms.memory_id)
-                WHERE ms.evidence_id IN ({placeholders}) AND c.status='open'""",
-            evidence_ids,
+                WHERE ms.evidence_id IN ({placeholders}) AND c.status='open'
+                  AND c.project_id=?""",
+            [*evidence_ids, project_id],
         ).fetchone()
         return float(row["severity"] or 0.0) if row else 0.0
 
@@ -453,15 +480,21 @@ class MemorySteelprint:
             if not isinstance(raw_evidence_ids, (list, tuple, set)):
                 raw_evidence_ids = []
             evidence_ids = [str(item) for item in raw_evidence_ids if str(item).strip()]
+            evidence = [self._project_evidence(project_id, eid) for eid in evidence_ids]
+            valid_evidence = [item for item in evidence if item]
+            valid_ids = [item["id"] for item in valid_evidence]
             verification = (
-                self._verify_claim(text, evidence_ids)
+                self._verify_claim(text, valid_evidence)
                 if factual else {
                     "status": "not_factual", "support_score": 1.0,
                     "contradiction_score": 0.0, "reason": "Marked non-factual.",
                     "evidence": [],
                 }
             )
-            evidence_conflict = self._evidence_conflict_score(evidence_ids)
+            if factual and len(valid_evidence) != len(evidence_ids):
+                verification.update(status="unsupported", support_score=0.0,
+                                    reason="One or more citations are unavailable in the project.")
+            evidence_conflict = self._evidence_conflict_score(project_id, valid_ids)
             if factual and evidence_conflict > 0:
                 verification["status"] = "conflicted"
                 verification["contradiction_score"] = max(
@@ -470,7 +503,7 @@ class MemorySteelprint:
                 verification["reason"] = "Cited evidence is attached to an open memory conflict."
             if factual:
                 factual_count += 1
-                cited_count += int(bool(evidence_ids))
+                cited_count += int(bool(valid_ids))
                 support_scores.append(verification["support_score"])
                 contradiction_scores.append(verification["contradiction_score"])
             try:
@@ -490,20 +523,19 @@ class MemorySteelprint:
                     verification["contradiction_score"], verification["reason"], _now(),
                 ),
             )
-            for evidence_id in evidence_ids:
-                if self.get_evidence(evidence_id):
-                    self.db.conn.execute(
-                        """INSERT OR IGNORE INTO answer_citations
-                           (id, claim_id, evidence_id, citation_label, created_at)
-                           VALUES (?,?,?,?,?)""",
-                        (_uid(), claim_id, evidence_id, f"S{sentence_index + 1}", _now()),
-                    )
+            for evidence_id in valid_ids:
+                self.db.conn.execute(
+                    """INSERT OR IGNORE INTO answer_citations
+                       (id, claim_id, evidence_id, citation_label, created_at)
+                       VALUES (?,?,?,?,?)""",
+                    (_uid(), claim_id, evidence_id, f"S{sentence_index + 1}", _now()),
+                )
             verified_claims.append({
                 "claim_id": claim_id,
                 "sentence_index": sentence_index,
                 "text": text,
                 "factual": factual,
-                "evidence_ids": evidence_ids,
+                "evidence_ids": valid_ids,
                 **{key: value for key, value in verification.items() if key != "evidence"},
             })
         coverage = cited_count / factual_count if factual_count else 1.0

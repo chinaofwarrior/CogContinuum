@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from memory_server.db import MemoryDB
 from memory_server.steelprint import MemorySteelprint
 
@@ -187,4 +189,66 @@ def test_hallucination_evaluation_reports_quantitative_metrics(tmp_path):
     assert result["metrics"]["decision_accuracy"] == 1.0
     assert result["metrics"]["refusal_rate"] == 0.5
     assert service.list_evaluations(project["id"])[0]["name"] == "steelprint-baseline"
+    db.close()
+
+
+@pytest.mark.parametrize("invalid_kind", ["foreign", "missing", "damaged"])
+def test_steelprint_rejects_unavailable_evidence(tmp_path, invalid_kind):
+    db, project, service, source, local = _setup(tmp_path)
+    pid = project["id"]
+    text = "The API requires authentication for every request."
+    foreign_project = db.create_project("synthetic-foreign")["id"]
+    foreign_source = service.register_source(
+        foreign_project, "synthetic://foreign", content=text)
+    foreign = service.add_evidence(foreign_source["id"], text)
+    damaged = service.add_evidence(source["id"], "Synthetic original quote")
+    with db.conn:
+        db.conn.execute("UPDATE evidence_spans SET quoted_text=? WHERE id=?",
+                        (text, damaged["id"]))
+    invalid = {"foreign": foreign["id"], "missing": "missing-synthetic",
+               "damaged": damaged["id"]}[invalid_kind]
+    memory = db.write_memory(project_id=pid, memory_type="fact",
+                             title="Synthetic test", content=text)
+    with pytest.raises(ValueError, match="Evidence unavailable"):
+        service.stamp_memory(memory["id"], [local["id"], invalid])
+    assert db.conn.execute(
+        "SELECT COUNT(*) FROM memory_steelprints WHERE memory_id=?",
+        (memory["id"],)).fetchone()[0] == 0
+
+    for ids in ([invalid], [local["id"], invalid]):
+        result = service.verify_answer(pid, "Authentication?", text,
+            claims=[{"text": text, "evidence_ids": ids}])
+        assert result["status"] == "refused"
+        assert result["claims"][0]["status"] == "unsupported"
+        assert result["claims"][0]["support_score"] == 0.0
+        assert result["citation_coverage"] == float(local["id"] in ids)
+        assert invalid not in result["claims"][0]["evidence_ids"]
+    assert db.conn.execute(
+        "SELECT COUNT(*) FROM answer_citations WHERE evidence_id=?",
+        (invalid,)).fetchone()[0] == 0
+
+    valid = service.verify_answer(pid, "Authentication?", text,
+        claims=[{"text": text, "evidence_ids": [local["id"]]}])
+    assert valid["status"] == "grounded"
+    assert service.stamp_memory(memory["id"], [local["id"]])["steelprinted"]
+    with db.conn:
+        db.conn.execute("UPDATE evidence_spans SET quoted_text=? WHERE id=?",
+                        ("Synthetic changed quote", local["id"]))
+    assert service.get_memory_steelprint(memory["id"])["evidence"] == []
+    db.close()
+
+
+def test_legacy_cross_project_stamp_does_not_expose_foreign_quote(tmp_path):
+    db, project, service, source, local = _setup(tmp_path)
+    foreign_project = db.create_project("synthetic-foreign")["id"]
+    foreign_source = service.register_source(foreign_project, "synthetic://foreign")
+    foreign = service.add_evidence(foreign_source["id"], "Foreign synthetic quote")
+    memory = db.write_memory(project_id=project["id"], memory_type="fact",
+                             title="Synthetic", content="Synthetic")
+    service.stamp_memory(memory["id"], [local["id"]])
+    # Simulate an existing legacy row without weakening current write checks.
+    with db.conn:
+        db.conn.execute("UPDATE memory_steelprints SET evidence_id=? WHERE memory_id=?",
+                        (foreign["id"], memory["id"]))
+    assert service.get_memory_steelprint(memory["id"])["evidence"] == []
     db.close()
