@@ -11,7 +11,7 @@ from memory_server.db import MemoryDB
 
 
 @pytest.fixture
-def local(tmp_path, monkeypatch):
+def local(tmp_path, monkeypatch, capsys):
     path = tmp_path / "memory.db"
     db = MemoryDB(str(path))
     source = db.create_project("synthetic-source")["id"]
@@ -119,3 +119,33 @@ def test_duplicate_keys_and_terminal_controls(local):
     assert "测试" in preview
     assert "\x1b" not in preview and "\u202e" not in preview
     assert "\\u202e" in preview
+
+
+def test_export_uses_reviewed_revision_even_if_source_advances(local, monkeypatch):
+    path, source, _, bundle, output = local
+
+    def advance_after_preview(_):
+        db = MemoryDB(str(path))
+        try:
+            CognitiveStore(db).put(source, "chosen", "method", "Newer fixture",
+                                   "Example", ["reference"], 2)
+        finally:
+            db.close()
+        return "export " + bundle["digest"]
+
+    monkeypatch.setattr("builtins.input", advance_after_preview)
+    assert cli.main(export_args(local)) == 0
+    assert json.loads(output.read_text()) == bundle
+
+
+def test_export_refuses_existing_symlink(local, monkeypatch, tmp_path):
+    _, _, _, bundle, output = local
+    existing = tmp_path / "existing.txt"
+    existing.write_text("untouched")
+    try:
+        output.symlink_to(existing)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable")
+    approve(monkeypatch, "export", bundle)
+    assert cli.main(export_args(local)) == 2
+    assert existing.read_text() == "untouched"
