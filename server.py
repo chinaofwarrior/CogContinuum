@@ -53,6 +53,7 @@ from .steelprint import MemorySteelprint
 from .service_lock import ServiceLockError, acquire_service_lock, exit_for_lock_error
 from .profiles import compose_profile_from_presets, score_memory_with_profile, score_retrieval_with_profile
 from .stdio import run_fastmcp_stdio
+from .http_boundary import TOKEN_ENV, local_bind_host, validate_owner_token, protect_http_app
 
 logging.getLogger("numexpr").setLevel(logging.WARNING)
 logging.getLogger("numexpr.utils").setLevel(logging.WARNING)
@@ -1945,9 +1946,14 @@ def main(
     """Run either an exclusive stdio instance or a shared HTTP singleton."""
     if transport not in {"stdio", "streamable-http"}:
         raise ValueError("transport must be 'stdio' or 'streamable-http'.")
+    owner_token = None
+    if transport == "streamable-http":
+        host = local_bind_host(host)
+        owner_token = validate_owner_token(os.environ.get(TOKEN_ENV))
     normalized_path = "/" + path.strip("/") if path.strip("/") else "/mcp"
+    url_host = f"[{host}]" if ":" in host else host
     endpoint = (
-        f"http://{host}:{port}{normalized_path}"
+        f"http://{url_host}:{port}{normalized_path}"
         if transport == "streamable-http" else None
     )
     metadata = {
@@ -1970,6 +1976,13 @@ def main(
         mcp.settings.streamable_http_path = normalized_path
         mcp.settings.json_response = bool(json_response)
         mcp.settings.stateless_http = bool(stateless_http)
-        mcp.run(transport="streamable-http")
+        if owner_token is None:
+            mcp.run(transport="streamable-http")
+        else:
+            # Wrap the complete SDK ASGI app before any MCP session handling.
+            import uvicorn
+            uvicorn.run(protect_http_app(mcp.streamable_http_app(), owner_token),
+                        host=host, port=int(port), log_level=mcp.settings.log_level.lower(),
+                        proxy_headers=False)
     finally:
         service_lock.release()
