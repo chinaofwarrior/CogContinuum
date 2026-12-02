@@ -877,6 +877,28 @@ class MemoryDB:
                            claim_object, support_type, entailment_score, steelprint_hash, created_at
                     FROM memory_steelprints
                 """)
+                # A legacy stamp that no longer matches current content must not
+                # block a fresh stamp under the old uniqueness key. Conservatively
+                # advance the affected memory as a whole; retain all old rows.
+                from .steelprint import _hash
+                stale_memories = set()
+                for row in self.conn.execute("""
+                    SELECT ms.*, m.content AS memory_content,
+                           e.content_hash AS span_hash
+                    FROM memory_steelprints_v2 ms
+                    JOIN memories m ON m.id=ms.memory_id
+                    JOIN evidence_spans e ON e.id=ms.evidence_id
+                """):
+                    expected = _hash(row["memory_id"], row["memory_content"],
+                                     row["evidence_id"], row["span_hash"],
+                                     row["claim_subject"], row["claim_predicate"],
+                                     row["claim_object"], row["support_type"])
+                    if expected != row["steelprint_hash"]:
+                        stale_memories.add(row["memory_id"])
+                self.conn.executemany(
+                    "UPDATE memories SET steelprint_revision=1 WHERE id=? AND steelprint_revision=0",
+                    [(mid,) for mid in stale_memories],
+                )
                 self.conn.execute("DROP TABLE memory_steelprints")
                 self.conn.execute("ALTER TABLE memory_steelprints_v2 RENAME TO memory_steelprints")
             if "memory_revision_a" not in self._table_columns("memory_conflicts"):
