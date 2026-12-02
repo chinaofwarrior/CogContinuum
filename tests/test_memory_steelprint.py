@@ -302,3 +302,89 @@ def test_contradiction_score_uses_only_opposing_evidence(tmp_path):
     assert mixed["claims"][0]["contradiction_score"] == alone["claims"][0]["contradiction_score"]
     assert 0.25 <= mixed["claims"][0]["contradiction_score"] < 0.8
     db.close()
+
+
+@pytest.mark.parametrize("invalid_kind", ["foreign", "damaged", "inactive"])
+def test_open_conflict_requires_two_live_local_evidence_spans(tmp_path, invalid_kind):
+    db, project, service, source, evidence = _setup(tmp_path)
+    pid = project["id"]
+    text = evidence["quoted_text"]
+    other = service.add_evidence(source["id"], "Remote access is disabled.")
+    a = db.write_memory(project_id=pid, memory_type="fact", title="Allow",
+                        content="Remote access is enabled.")
+    b = db.write_memory(project_id=pid, memory_type="fact", title="Deny",
+                        content="Remote access is disabled.")
+    for memory, span, value in ((a, evidence, "enabled"), (b, other, "disabled")):
+        service.stamp_memory(memory["id"], [span["id"]],
+                             claim_subject="remote access", claim_predicate="state",
+                             claim_object=value)
+    opened = service.list_conflicts(pid)
+    assert len(opened) == 1
+    conflict_id = opened[0]["id"]
+
+    def verify():
+        return service.verify_answer(pid, "Authentication?", text,
+            claims=[{"text": text, "evidence_ids": [evidence["id"]]}])
+
+    assert verify()["claims"][0]["status"] == "conflicted"
+    if invalid_kind == "foreign":
+        foreign = db.create_project("synthetic-foreign")["id"]
+        foreign_source = service.register_source(foreign, "synthetic://foreign")
+        foreign_span = service.add_evidence(foreign_source["id"], other["quoted_text"])
+        with db.conn:
+            db.conn.execute("UPDATE memory_steelprints SET evidence_id=? WHERE memory_id=?",
+                            (foreign_span["id"], b["id"]))
+    elif invalid_kind == "damaged":
+        with db.conn:
+            db.conn.execute("UPDATE evidence_spans SET quoted_text=? WHERE id=?",
+                            ("Tampered synthetic span", other["id"]))
+    else:
+        with db.conn:
+            db.conn.execute("UPDATE memories SET status='archived' WHERE id=?", (b["id"],))
+
+    assert service.detect_conflicts(pid) == []
+    assert service.list_conflicts(pid) == []
+    assert verify()["status"] == "grounded"
+    # A stale open record is not deleted or silently marked resolved.
+    assert db.conn.execute("SELECT status FROM memory_conflicts WHERE id=?",
+                           (conflict_id,)).fetchone()[0] == "open"
+    with db.conn:
+        if invalid_kind == "foreign":
+            db.conn.execute("UPDATE memory_steelprints SET evidence_id=? WHERE memory_id=?",
+                            (other["id"], b["id"]))
+        elif invalid_kind == "damaged":
+            db.conn.execute("UPDATE evidence_spans SET quoted_text=? WHERE id=?",
+                            (other["quoted_text"], other["id"]))
+        else:
+            db.conn.execute("UPDATE memories SET status='active' WHERE id=?", (b["id"],))
+    assert service.list_conflicts(pid)[0]["id"] == conflict_id
+    assert verify()["claims"][0]["status"] == "conflicted"
+    service.resolve_conflict(conflict_id)
+    assert service.list_conflicts(pid) == []
+    assert service.list_conflicts(pid, status="resolved")[0]["id"] == conflict_id
+    assert verify()["status"] == "grounded"
+    db.close()
+
+
+def test_unrelated_stamp_on_conflicted_memory_does_not_penalize_citation(tmp_path):
+    db, project, service, source, evidence = _setup(tmp_path)
+    pid = project["id"]
+    a = db.write_memory(project_id=pid, memory_type="fact", title="Allow",
+                        content="Remote access is enabled.")
+    b = db.write_memory(project_id=pid, memory_type="fact", title="Deny",
+                        content="Remote access is disabled.")
+    for memory, value in ((a, "enabled"), (b, "disabled")):
+        span = service.add_evidence(source["id"], "Remote access is " + value + ".")
+        service.stamp_memory(memory["id"], [span["id"]],
+                             claim_subject="remote access", claim_predicate="state",
+                             claim_object=value)
+    service.stamp_memory(a["id"], [evidence["id"]],
+                         claim_subject="authentication", claim_predicate="required",
+                         claim_object="true")
+    assert len(service.list_conflicts(pid)) == 1
+    text = evidence["quoted_text"]
+    result = service.verify_answer(pid, "Authentication?", text,
+        claims=[{"text": text, "evidence_ids": [evidence["id"]]}])
+    assert result["status"] == "grounded"
+    assert result["claims"][0]["status"] == "supported"
+    db.close()
