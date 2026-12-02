@@ -109,6 +109,34 @@ regression evaluation, not an assessment of any external model's reasoning,
 instruction following or behavior. There is no network client, model
 execution, automatic export or new MCP permission.
 
+## Local HTTP owner boundary
+
+Direct streamable HTTP binds only to numeric loopback addresses or
+`localhost` (normalized to IPv4 loopback). Public and LAN binds are
+rejected at startup. Existing stdio and trusted local HTTP clients retain
+their behavior. Loopback alone does not protect against other local
+processes or users: on a shared machine use a private OS account and set
+`MEMERY_HTTP_TOKEN` through a trusted local secret mechanism before starting
+the server. Use a cryptographically random token of at least 32 URL-safe
+ASCII characters (letters, digits, underscore or hyphen); never commit it
+or place it in a URL or command-line argument.
+
+When configured, every HTTP request, including health and every MCP
+session request, must supply `Authorization: Bearer <token>`. Missing,
+malformed, duplicate or wrong credentials are rejected before SDK
+dispatch. Invalid explicit configuration refuses startup. The server
+does not generate credentials or grant any model the ability to set one.
+Restart with a replacement token to revoke the previous token for new
+requests (restart also terminates existing streams).
+
+This is a single-owner service with full access to the selected local
+database, not tenant authentication or project ACLs. Never share the
+owner token with an untrusted caller. For remote use, a separately
+configured trusted TLS gateway must protect the local backend and its
+credential; no automatic gateway, remote grants or remote transfer is
+provided. Use separate databases and OS permissions for distinct owners.
+The unconfigured loopback mode is only for a trusted local host.
+
 ## Local Passport transfer
 
 Use a trusted local interactive terminal, with an existing database and
