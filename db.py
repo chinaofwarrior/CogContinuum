@@ -184,6 +184,7 @@ class MemoryDB:
             memory_type TEXT NOT NULL,
             title TEXT NOT NULL,
             content TEXT NOT NULL,
+            steelprint_revision INTEGER NOT NULL DEFAULT 0,
             -- Confidence: EXTRACTED | INFERRED | AMBIGUOUS
             confidence_label TEXT DEFAULT 'INFERRED',
             confidence_score REAL DEFAULT 0.5,
@@ -428,10 +429,11 @@ class MemoryDB:
             support_type TEXT NOT NULL DEFAULT 'supports',
             entailment_score REAL DEFAULT 1.0,
             steelprint_hash TEXT NOT NULL,
+            memory_revision INTEGER NOT NULL DEFAULT 0,
             created_at TEXT DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (memory_id) REFERENCES memories(id) ON DELETE CASCADE,
             FOREIGN KEY (evidence_id) REFERENCES evidence_spans(id) ON DELETE CASCADE,
-            UNIQUE(memory_id, evidence_id, claim_subject, claim_predicate, claim_object)
+            UNIQUE(memory_id, evidence_id, claim_subject, claim_predicate, claim_object, memory_revision)
         );
         CREATE INDEX IF NOT EXISTS idx_steelprint_memory ON memory_steelprints(memory_id);
         CREATE INDEX IF NOT EXISTS idx_steelprint_claim
@@ -450,10 +452,12 @@ class MemoryDB:
             status TEXT DEFAULT 'open',
             detected_at TEXT DEFAULT CURRENT_TIMESTAMP,
             resolved_at TEXT,
+            memory_revision_a INTEGER NOT NULL DEFAULT 0,
+            memory_revision_b INTEGER NOT NULL DEFAULT 0,
             FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
             FOREIGN KEY (memory_id_a) REFERENCES memories(id) ON DELETE CASCADE,
             FOREIGN KEY (memory_id_b) REFERENCES memories(id) ON DELETE CASCADE,
-            UNIQUE(memory_id_a, memory_id_b, claim_subject, claim_predicate)
+            UNIQUE(memory_id_a, memory_id_b, claim_subject, claim_predicate, memory_revision_a, memory_revision_b)
         );
         CREATE INDEX IF NOT EXISTS idx_conflicts_project_status
             ON memory_conflicts(project_id, status, severity DESC);
@@ -579,6 +583,7 @@ class MemoryDB:
             self.conn.executescript(schema_sql)
 
         self._migrate_existing_schema()
+        self._migrate_steelprint_versions()
         self.conn.execute(
             """INSERT OR IGNORE INTO project_revisions(project_id, revision)
                SELECT id, 0 FROM projects"""
@@ -695,6 +700,7 @@ class MemoryDB:
             "memory_type": "TEXT DEFAULT 'fact'",
             "title": "TEXT DEFAULT ''",
             "content": "TEXT DEFAULT ''",
+            "steelprint_revision": "INTEGER NOT NULL DEFAULT 0",
             "confidence_label": "TEXT DEFAULT 'INFERRED'",
             "confidence_score": "REAL DEFAULT 0.5",
             "tags": "TEXT DEFAULT '[]'",
@@ -836,6 +842,87 @@ class MemoryDB:
             )
         self._seed_default_profiles()
         self.conn.commit()
+
+    def _migrate_steelprint_versions(self) -> None:
+        """Preserve old rows and IDs while extending their uniqueness to revisions.
+
+        Legacy rows are assigned baseline revision zero. Their content hashes
+        still need revalidation by Steelprint; pre-upgrade edit history is unknown.
+        DDL and copies are transactional, with foreign keys enabled throughout.
+        """
+        with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            if "memory_revision" not in self._table_columns("memory_steelprints"):
+                self.conn.execute("""CREATE TABLE memory_steelprints_v2 (
+            id TEXT PRIMARY KEY,
+            memory_id TEXT NOT NULL,
+            evidence_id TEXT NOT NULL,
+            claim_subject TEXT DEFAULT '',
+            claim_predicate TEXT DEFAULT '',
+            claim_object TEXT DEFAULT '',
+            support_type TEXT NOT NULL DEFAULT 'supports',
+            entailment_score REAL DEFAULT 1.0,
+            steelprint_hash TEXT NOT NULL,
+            memory_revision INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (memory_id) REFERENCES memories(id) ON DELETE CASCADE,
+            FOREIGN KEY (evidence_id) REFERENCES evidence_spans(id) ON DELETE CASCADE,
+            UNIQUE(memory_id, evidence_id, claim_subject, claim_predicate, claim_object, memory_revision)
+        );""")
+                self.conn.execute("""
+                    INSERT INTO memory_steelprints_v2
+                    (id, memory_id, evidence_id, claim_subject, claim_predicate,
+                     claim_object, support_type, entailment_score, steelprint_hash, created_at)
+                    SELECT id, memory_id, evidence_id, claim_subject, claim_predicate,
+                           claim_object, support_type, entailment_score, steelprint_hash, created_at
+                    FROM memory_steelprints
+                """)
+                self.conn.execute("DROP TABLE memory_steelprints")
+                self.conn.execute("ALTER TABLE memory_steelprints_v2 RENAME TO memory_steelprints")
+            if "memory_revision_a" not in self._table_columns("memory_conflicts"):
+                self.conn.execute("""CREATE TABLE memory_conflicts_v2 (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            memory_id_a TEXT NOT NULL,
+            memory_id_b TEXT NOT NULL,
+            claim_subject TEXT DEFAULT '',
+            claim_predicate TEXT DEFAULT '',
+            conflict_type TEXT NOT NULL DEFAULT 'contradiction',
+            severity REAL DEFAULT 0.5,
+            explanation TEXT DEFAULT '',
+            status TEXT DEFAULT 'open',
+            detected_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            resolved_at TEXT,
+            memory_revision_a INTEGER NOT NULL DEFAULT 0,
+            memory_revision_b INTEGER NOT NULL DEFAULT 0,
+            FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+            FOREIGN KEY (memory_id_a) REFERENCES memories(id) ON DELETE CASCADE,
+            FOREIGN KEY (memory_id_b) REFERENCES memories(id) ON DELETE CASCADE,
+            UNIQUE(memory_id_a, memory_id_b, claim_subject, claim_predicate, memory_revision_a, memory_revision_b)
+        );""")
+                self.conn.execute("""
+                    INSERT INTO memory_conflicts_v2
+                    (id, project_id, memory_id_a, memory_id_b, claim_subject, claim_predicate,
+                     conflict_type, severity, explanation, status, detected_at, resolved_at)
+                    SELECT id, project_id, memory_id_a, memory_id_b, claim_subject, claim_predicate,
+                           conflict_type, severity, explanation, status, detected_at, resolved_at
+                    FROM memory_conflicts
+                """)
+                self.conn.execute("DROP TABLE memory_conflicts")
+                self.conn.execute("ALTER TABLE memory_conflicts_v2 RENAME TO memory_conflicts")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_steelprint_memory ON memory_steelprints(memory_id)")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_steelprint_claim ON memory_steelprints(claim_subject, claim_predicate)")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_conflicts_project_status ON memory_conflicts(project_id, status, severity DESC)")
+            self.conn.execute("""
+                CREATE TRIGGER IF NOT EXISTS trg_steelprint_memory_revision
+                AFTER UPDATE OF content, title, project_id, memory_type ON memories
+                WHEN NEW.content IS NOT OLD.content OR NEW.title IS NOT OLD.title
+                  OR NEW.project_id IS NOT OLD.project_id OR NEW.memory_type IS NOT OLD.memory_type
+                BEGIN
+                    UPDATE memories SET steelprint_revision = OLD.steelprint_revision + 1
+                    WHERE id = NEW.id;
+                END
+            """)
 
     def _ensure_default_wings(self) -> None:
         if not self._table_exists("projects") or not self._table_exists("wings"):
