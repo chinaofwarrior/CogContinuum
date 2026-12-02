@@ -19,7 +19,11 @@ def local_bind_host(host: str) -> str:
         address = ipaddress.ip_address(host)
     except ValueError:
         raise ValueError("HTTP requires a numeric loopback address or localhost") from None
-    if not address.is_loopback or "%" in host:
+    # Python versions differ in their treatment of IPv4-mapped IPv6.
+    # Accept only native loopback addresses, never mapped or scoped forms.
+    if (not address.is_loopback or "%" in host
+            or (isinstance(address, ipaddress.IPv6Address)
+                and address.ipv4_mapped is not None)):
         raise ValueError("Direct HTTP must bind to loopback; use a trusted TLS gateway")
     return str(address)
 
