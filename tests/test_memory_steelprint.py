@@ -252,3 +252,53 @@ def test_legacy_cross_project_stamp_does_not_expose_foreign_quote(tmp_path):
                         (foreign["id"], memory["id"]))
     assert service.get_memory_steelprint(memory["id"])["evidence"] == []
     db.close()
+
+@pytest.mark.parametrize("claimed_index", [0, 1, "1"])
+def test_sentence_index_cannot_hide_unverified_answer_text(tmp_path, claimed_index):
+    db, project, service, source, evidence = _setup(tmp_path)
+    supported = "The API requires authentication for every request."
+    unsupported = "Anonymous access is enabled."
+    # The supported claim must not stand in for different answer text,
+    # even if its index is in range.
+    result = service.verify_answer(
+        project["id"], "Authentication?", supported + " " + unsupported,
+        claims=[{"sentence_index": claimed_index, "text": supported,
+                 "evidence_ids": [evidence["id"]]}],
+    )
+    assert result["status"] == "refused"
+    assert result["citation_coverage"] == 0.5
+    assert result["verification"]["unsupported_claims"] == 1
+    assert any(c["text"] == unsupported and c["status"] == "unsupported"
+               for c in result["claims"])
+
+    # A matching claim still works with or without an explicit index.
+    valid = service.verify_answer(
+        project["id"], "Authentication?", supported,
+        claims=[{"sentence_index": 0, "text": supported,
+                 "evidence_ids": [evidence["id"]]}],
+    )
+    assert valid["status"] == "grounded"
+    db.close()
+
+
+def test_contradiction_score_uses_only_opposing_evidence(tmp_path):
+    db, project, service, source, evidence = _setup(tmp_path)
+    text = "The API requires authentication for every request."
+    opposing = service.add_evidence(
+        source["id"], "The API does not require authentication."
+    )
+    alone = service.verify_answer(
+        project["id"], "Authentication?", text,
+        claims=[{"text": text, "evidence_ids": [opposing["id"]]}],
+    )
+    mixed = service.verify_answer(
+        project["id"], "Authentication?", text,
+        claims=[{"text": text, "evidence_ids": [evidence["id"], opposing["id"]]}],
+    )
+    assert alone["claims"][0]["status"] == "contradicted"
+    assert mixed["claims"][0]["status"] == "contradicted"
+    assert mixed["status"] == "refused"
+    assert mixed["claims"][0]["support_score"] > alone["claims"][0]["support_score"]
+    assert mixed["claims"][0]["contradiction_score"] == alone["claims"][0]["contradiction_score"]
+    assert 0.25 <= mixed["claims"][0]["contradiction_score"] < 0.8
+    db.close()
