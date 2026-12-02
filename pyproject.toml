@@ -34,7 +34,8 @@ classifiers = [
   "Topic :: Software Development :: Libraries :: Python Modules"
 ]
 dependencies = [
-  "mcp>=1.0.0",
+  # The server and stdio transport use the MCP SDK 1.x API.
+  "mcp>=1.0.0,<2",
   "lancedb>=0.4.0",
   "numpy>=1.21.0",
   "pyarrow>=10.0.0",
