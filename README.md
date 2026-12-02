@@ -83,6 +83,32 @@ private data to an external model. No network calls or automatic transfer
 are performed. This tool assumes the existing trusted local MCP boundary;
 it is not multi-user authentication or a token-budget guarantee.
 
+## Local structural cognitive replay
+
+The trusted local host can call `cognitive_replay.evaluate_replay(store,
+project_id, cases)` with explicit `ReplayCase` fixtures. The caller must
+already have permission to read the project. Each fixture supplies its own
+expected constraint and relevant asset identities (asset ID, revision,
+digest), and conflict tuples (status, reference, challenger identity,
+target identity or None, current target identity or None). Expectations
+must come from an independent oracle, not from the compiler output.
+
+The evaluator exercises the real compiler, checks exact constraint and
+context membership, conflict preservation, asset digests, charter,
+serialization, byte budget and repeatability, and reports precision and
+recall on versioned identities. Budget and integrity refusals count as
+successful only when explicitly expected. Unexpected operational errors
+propagate. Run on a quiescent fixture. Use non-sensitive case labels: the
+report contains those labels, counts and booleans, not retrieved texts or
+asset identities.
+
+Synthetic tests exercise migration between separate SQLite databases,
+both compilation formats, stale revisions, missing conflicts, omitted
+assets, foreign project exclusion and refusal behavior. This is structural
+regression evaluation, not an assessment of any external model's reasoning,
+instruction following or behavior. There is no network client, model
+execution, automatic export or new MCP permission.
+
 ## Local Passport transfer
 
 Use a trusted local interactive terminal, with an existing database and
