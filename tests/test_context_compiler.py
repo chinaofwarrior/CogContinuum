@@ -1,0 +1,129 @@
+"""Synthetic regressions for the local cognitive context compiler."""
+import hashlib
+import json
+import os
+import subprocess
+import sys
+
+import pytest
+
+from memory_server.context_compiler import ContextBudgetError, compile_context
+from memory_server.cognitive_store import CognitiveIntegrityError, CognitiveStore
+from memory_server.db import MemoryDB
+from memory_server.steelprint import MemorySteelprint
+
+
+@pytest.fixture
+def projects(tmp_path):
+    db = MemoryDB(str(tmp_path / "compiler.db"))
+    p = db.create_project("synthetic-one")["id"]
+    q = db.create_project("synthetic-two")["id"]
+    try:
+        yield CognitiveStore(db), p, q
+    finally:
+        db.close()
+
+
+def put(store, p, key, text, kind="method", refs=None):
+    return store.put(p, key, kind, text, "Synthetic rationale",
+                     refs or ["synthetic-reference"])
+
+
+def decode(result):
+    raw = result["serialized_context"].encode("utf-8")
+    assert len(raw) == result["bytes"]
+    assert hashlib.sha256(raw).hexdigest() == result["digest"]
+    data = json.loads(raw)
+    if result["format"] == "chat_messages":
+        assert len(data) == 1
+        assert data[0]["role"] == "user"
+        data = json.loads(data[0]["content"])
+    return data
+
+
+@pytest.mark.parametrize("fmt", ["json", "chat_messages"])
+def test_deterministic_unicode_and_exact_budget(projects, fmt):
+    store, p, _ = projects
+    put(store, p, "rule", "不可省略的约束", "constraint")
+    put(store, p, "method", "事务回滚")
+    full = compile_context(store, p, "事务回滚", output_format=fmt)
+    data = decode(full)
+    assert data["charter"] and data["constraints"][0]["statement"] == "不可省略的约束"
+    assert data["context"][0]["statement"] == "事务回滚"
+    assert full == compile_context(store, p, "事务回滚", output_format=fmt,
+                                   max_bytes=full["bytes"])
+    short = compile_context(store, p, "事务回滚", output_format=fmt,
+                            max_bytes=full["bytes"] - 1)
+    assert decode(short)["context"] == []
+    assert short["omitted_due_to_budget"] == 1
+    with pytest.raises(ContextBudgetError):
+        compile_context(store, p, "事务回滚", output_format=fmt,
+                        max_bytes=short["bytes"] - 1)
+
+
+def test_skip_oversized_optional_without_partial_claim(projects):
+    store, p, _ = projects
+    put(store, p, "alpha", "rollback " * 2000)
+    put(store, p, "beta", "rollback")
+    result = compile_context(store, p, "rollback", max_bytes=4000)
+    assert [a["asset_id"] for a in decode(result)["context"]] == ["beta"]
+    assert result["omitted_due_to_budget"] == 1
+
+
+def test_required_conflicts_and_evidence_minimization(projects):
+    store, p, q = projects
+    steel = MemorySteelprint(store.db)
+    source = steel.register_source(p, "synthetic://private-uri", content="example")
+    span = steel.add_evidence(source["id"], "synthetic-quote-never-compiled")
+    target = put(store, p, "rule", "Boundary", "constraint", [span["id"]])
+    link = "cognitive:{asset_id}@{revision}:{digest}".format(**target)
+    put(store, p, "challenge", "Synthetic challenge", "counterexample", [link])
+    put(store, q, "foreign", "synthetic-foreign-content")
+    result = compile_context(store, p, "foreign", candidate_limit=0)
+    payload = decode(result)
+    assert payload["context"] == []
+    assert payload["conflicts"][0]["status"] == "declared_challenge"
+    assert payload["constraints"][0]["evidence_details"][0]["status"] == "registered_local_span"
+    assert "synthetic-quote-never-compiled" not in result["serialized_context"]
+    assert "synthetic://private-uri" not in result["serialized_context"]
+    assert "synthetic-foreign-content" not in result["serialized_context"]
+    with pytest.raises(ContextBudgetError):
+        compile_context(store, p, "foreign", candidate_limit=0, max_bytes=result["bytes"] - 1)
+
+
+def test_invalid_parameters_and_corruption_fail_closed(projects):
+    store, p, _ = projects
+    put(store, p, "rule", "Boundary", "constraint")
+    for kwargs in ({"max_bytes": True}, {"max_bytes": 0}, {"max_bytes": 1048577},
+                   {"candidate_limit": -1}, {"candidate_limit": 101},
+                   {"output_format": "system"}):
+        with pytest.raises(ValueError):
+            compile_context(store, p, "task", **kwargs)
+    with pytest.raises(ValueError):
+        compile_context(store, "missing", "task")
+    with store.db.conn:
+        store.db.conn.execute("UPDATE cognitive_revisions SET digest=? WHERE project_id=?",
+                              ("0" * 64, p))
+    with pytest.raises(CognitiveIntegrityError):
+        compile_context(store, p, "task")
+
+
+def test_mcp_tool_uses_real_store_and_fails_closed(tmp_path):
+    # Fresh process with no access to the user's configured data directory.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("MEMERY_")}
+    env.update(HOME=str(tmp_path), USERPROFILE=str(tmp_path),
+               MEMERY_DB_PATH=str(tmp_path / "mcp.db"),
+               MEMERY_DATA_DIR=str(tmp_path / "data"))
+    script = """
+import json
+from memory_server import server
+p = server.db.create_project("synthetic-mcp")["id"]
+server.cognitive_store.put(p, "rule", "constraint", "Required", "Reason", ["ref"])
+result = server.compile_cognitive_context("synthetic-mcp", "task")
+assert json.loads(result["serialized_context"])["constraints"][0]["statement"] == "Required"
+assert set(server.compile_cognitive_context("synthetic-mcp", "task", max_bytes=1)) == {"error"}
+assert set(server.compile_cognitive_context("missing", "task")) == {"error"}
+server.db.close()
+"""
+    subprocess.run([sys.executable, "-c", script], env=env, check=True,
+                   capture_output=True, text=True, timeout=60)
