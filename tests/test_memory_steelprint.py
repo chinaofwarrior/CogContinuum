@@ -442,3 +442,112 @@ def test_strict_label_cannot_hide_contradiction_and_non_strict_opt_out_remains(t
         assert editorial["claims"][0]["status"] == "not_factual"
         assert editorial["verification"]["factual_claims"] == 0
     db.close()
+
+
+def test_revision_invalidates_stamps_without_reviving_on_content_restore(tmp_path):
+    db, project, service, source, evidence = _setup(tmp_path)
+    text = evidence["quoted_text"]
+    m = db.write_memory(project_id=project["id"], memory_type="fact",
+                        title="API rule", content=text)
+    mid = m["id"]
+    def stamp():
+        return service.stamp_memory(mid, [evidence["id"]],
+            claim_subject="API", claim_predicate="authentication", claim_object="required"
+        )["evidence"][0]
+    first = stamp()
+    assert stamp()["id"] == first["id"]
+    db.update_memory(mid, importance=0.9)
+    assert service.get_memory_steelprint(mid)["evidence"][0]["id"] == first["id"]
+    db.update_memory(mid, content="Authentication is optional.")
+    assert service.get_memory_steelprint(mid)["evidence"] == []
+    db.update_memory(mid, content=text)
+    assert service.get_memory_steelprint(mid)["evidence"] == []
+    second = stamp()
+    assert second["id"] != first["id"]
+    assert second["memory_revision"] == first["memory_revision"] + 2
+    assert db.conn.execute("SELECT COUNT(*) FROM memory_steelprints WHERE memory_id=?",
+                           (mid,)).fetchone()[0] == 2
+    with db.conn:
+        db.conn.execute("UPDATE memory_steelprints SET claim_object=? WHERE id=?",
+                        ("optional", second["id"]))
+    assert service.get_memory_steelprint(mid)["evidence"] == []
+    db.close()
+
+
+def test_new_memory_revision_does_not_inherit_conflict_resolution(tmp_path):
+    db, project, service, source, evidence = _setup(tmp_path)
+    pid = project["id"]
+    a = db.write_memory(project_id=pid, memory_type="fact", title="Allow",
+                        content="Remote access is enabled.")
+    b = db.write_memory(project_id=pid, memory_type="fact", title="Deny",
+                        content="Remote access is disabled.")
+    other = service.add_evidence(source["id"], b["content"])
+    def stamp(memory, span, value):
+        service.stamp_memory(memory["id"], [span["id"]],
+            claim_subject="remote access", claim_predicate="state", claim_object=value)
+    stamp(a, evidence, "enabled")
+    stamp(b, other, "disabled")
+    first = service.list_conflicts(pid)[0]
+    service.resolve_conflict(first["id"])
+    assert not service.list_conflicts(pid)
+    db.update_memory(b["id"], content="Remote access is disabled under the new policy.")
+    assert not service.detect_conflicts(pid)
+    stamp(b, other, "disabled")
+    current = service.list_conflicts(pid)
+    assert len(current) == 1 and current[0]["id"] != first["id"]
+    assert service.list_conflicts(pid, status="resolved")[0]["id"] == first["id"]
+    assert service.verify_answer(pid, "Authentication?", evidence["quoted_text"],
+        claims=[{"text": evidence["quoted_text"], "evidence_ids": [evidence["id"]]}]
+    )["claims"][0]["status"] == "conflicted"
+    db.close()
+
+
+def test_legacy_steelprint_schema_migrates_existing_rows(tmp_path):
+    from memory_server.steelprint import _hash
+
+    db, project, service, source, evidence = _setup(tmp_path)
+    pid = project["id"]
+    a = db.write_memory(project_id=pid, memory_type="fact", title="Allow",
+                        content="Remote access is enabled.")
+    b = db.write_memory(project_id=pid, memory_type="fact", title="Deny",
+                        content="Remote access is disabled.")
+    for m, value in ((a, "enabled"), (b, "disabled")):
+        service.stamp_memory(m["id"], [evidence["id"]],
+            claim_subject="remote access", claim_predicate="state", claim_object=value)
+        with db.conn:
+            db.conn.execute("UPDATE memory_steelprints SET steelprint_hash=? WHERE memory_id=?",
+                (_hash(m["id"], m["content"], evidence["id"], evidence["content_hash"],
+                       "remote access", "state", value, "supports"), m["id"]))
+    old = service.list_conflicts(pid)[0]
+    db_path = db.db_path
+    # Reconstruct the exact pre-version table constraints, retaining populated rows.
+    with db.conn:
+        for table, columns, old_unique, new_unique in (
+            ("memory_steelprints", ("memory_revision",),
+             "claim_object, memory_revision)", "claim_object)"),
+            ("memory_conflicts", ("memory_revision_a", "memory_revision_b"),
+             "claim_predicate, memory_revision_a, memory_revision_b)", "claim_predicate)"),
+        ):
+            sql = db.conn.execute("SELECT sql FROM sqlite_master WHERE name=?", (table,)).fetchone()[0]
+            for column in columns:
+                sql = "\n".join(line for line in sql.splitlines()
+                                if column + " INTEGER" not in line)
+            sql = sql.replace(old_unique, new_unique)
+            fields = [row["name"] for row in db.conn.execute(f"PRAGMA table_info({table})")
+                      if row["name"] not in columns]
+            names = ", ".join(fields)
+            db.conn.execute(f"ALTER TABLE {table} RENAME TO old_{table}")
+            db.conn.execute(sql)
+            db.conn.execute(f"INSERT INTO {table} ({names}) SELECT {names} FROM old_{table}")
+            db.conn.execute(f"DROP TABLE old_{table}")
+        db.conn.execute("DROP TRIGGER trg_steelprint_memory_revision")
+    db.close()
+    db = MemoryDB(db_path)
+    service = MemorySteelprint(db)
+    assert service.list_conflicts(pid)[0]["id"] == old["id"]
+    assert len(service.get_memory_steelprint(a["id"])["evidence"]) == 1
+    assert not db.conn.execute("PRAGMA foreign_key_check").fetchall()
+    db.update_memory(a["id"], content="Revised remote access rule.")
+    assert not service.list_conflicts(pid)
+    assert not service.get_memory_steelprint(a["id"])["evidence"]
+    db.close()
