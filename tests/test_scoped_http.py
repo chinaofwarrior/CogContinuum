@@ -119,8 +119,26 @@ def run(app, **kwargs):
                 denied = json.dumps(call(name, project_name=requested, task="rule"))
                 assert "Project access denied" in denied
                 assert "REPLACEMENT_SENTINEL" not in denied and "ALLOWED_SYNTHETIC" not in denied
+        # Restore the original identity/name before deletion so this checks
+        # deletion independently of the preceding rename denial.
         with server.db.conn:
+            server.db.conn.execute("UPDATE projects SET name=?, slug=? WHERE id=?",
+                                   ("replacement-project", "replacement-project", replacement))
+            server.db.conn.execute("UPDATE projects SET name=?, slug=? WHERE id=?",
+                                   ("allowed-project", "allowed-project", p))
+        for name in ("recall_cognitive_assets", "compile_cognitive_context"):
+            ok = json.dumps(call(name, project_name="allowed-project", task="rule"))
+            assert "ALLOWED_SYNTHETIC" in ok and "REPLACEMENT_SENTINEL" not in ok
+
+        # create_project creates a default wing with a non-cascading FK.
+        # Remove only that fixture's dependent wings; keep foreign keys on.
+        with server.db.conn:
+            assert server.db.conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+            server.db.conn.execute("DELETE FROM wings WHERE project_id=?", (p,))
             server.db.conn.execute("DELETE FROM projects WHERE id=?", (p,))
+        assert server.db.get_project(p) is None
+        assert server.db.get_project(replacement) is not None
+        assert not server.db.conn.execute("PRAGMA foreign_key_check").fetchall()
         for name in ("recall_cognitive_assets", "compile_cognitive_context"):
             denied = json.dumps(call(name, project_name="allowed-project", task="rule"))
             assert "Project access denied" in denied and "REPLACEMENT_SENTINEL" not in denied
