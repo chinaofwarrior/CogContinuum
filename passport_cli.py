@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import sqlite3
 from pathlib import Path
 import sys
 
@@ -112,7 +113,7 @@ def main(argv=None):
                                      expected_digest=bundle["digest"])
             print(json.dumps(result, ensure_ascii=True))
         return 0
-    except (OSError, ValueError, RecursionError) as exc:
+    except (OSError, ValueError, RecursionError, sqlite3.Error) as exc:
         # Avoid printing exception details that can include private paths/data.
         print("Passport operation failed (" + type(exc).__name__ + ").", file=sys.stderr)
         return 2
