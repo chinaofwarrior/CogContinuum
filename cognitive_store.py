@@ -30,7 +30,7 @@ class CognitiveIntegrityError(ValueError):
     """Stored cognitive history failed integrity checks."""
 
 
-def _verified_history(conn, project_id, asset_id=None):
+def _verified_history(conn, project_id, asset_id=None, *, revision_index=None):
     """Verify a project's selected histories before returning any cognition.
 
     A corrupt constraint must not silently disappear or fall back to an
@@ -60,6 +60,8 @@ def _verified_history(conn, project_id, asset_id=None):
             if not isinstance(row["digest"], str) or not hmac.compare_digest(expected, row["digest"]):
                 raise ValueError("Invalid digest")
             latest[key] = dict(asset_id=key, revision=rev, digest=row["digest"], **payload)
+            if revision_index is not None:
+                revision_index[(key, rev)] = latest[key]
         except (ValueError, TypeError, UnicodeError, RecursionError) as exc:
             raise CognitiveIntegrityError("Cognitive history integrity check failed") from None
     return latest
@@ -138,6 +140,62 @@ def _resolve_evidence(conn, project_id, refs):
     return results
 
 
+# A counterexample may explicitly challenge an exact cognitive revision.
+# These links are declarations, not verified semantic contradictions.
+_COGNITIVE_REF = re.compile(r"cognitive:([A-Za-z0-9_.-]{1,128})@([1-9][0-9]{0,18}):([0-9a-f]{64})")
+
+
+def _revision_identity(asset):
+    return {key: asset[key] for key in ("asset_id", "revision", "digest")}
+
+
+def _declared_conflicts(assets, revision_index, selected_ids):
+    """Expose relevant explicit challenges without overriding any cognition.
+
+    Check exact historical revision and digest in the same project. A challenge
+    to a superseded revision remains visible for review, never automatically
+    applies to its successor. Unselected challengers disclose only identity.
+    """
+    latest = {asset["asset_id"]: asset for asset in assets}
+    notices = []
+    for challenger in sorted(assets, key=lambda a: a["asset_id"]):
+        if challenger["kind"] != "counterexample":
+            continue
+        for ref in sorted(set(challenger["evidence"])):
+            if not ref.startswith("cognitive:"):
+                continue
+            match = _COGNITIVE_REF.fullmatch(ref)
+            target = None
+            if match:
+                key, revision, expected = match.groups()
+                candidate = revision_index.get((key, int(revision)))
+                if (key != challenger["asset_id"] and candidate is not None
+                        and hmac.compare_digest(candidate["digest"], expected)):
+                    target = candidate
+            if target is None:
+                if challenger["asset_id"] in selected_ids:
+                    notices.append({"challenger": _revision_identity(challenger),
+                                    "reference": ref, "status": "unresolved"})
+                continue
+            if not ({target["asset_id"], challenger["asset_id"]} & selected_ids):
+                continue
+            current = latest[target["asset_id"]]
+            notices.append({"challenger": _revision_identity(challenger),
+                            "target": _revision_identity(target),
+                            "current_target": _revision_identity(current),
+                            "status": ("declared_challenge" if target["revision"] == current["revision"]
+                                       else "target_revised"),
+                            "reference": ref})
+    return notices
+
+
+def _lineage(asset, revision_index):
+    prior = revision_index.get((asset["asset_id"], asset["revision"] - 1))
+    fields = ("kind", "statement", "rationale", "evidence")
+    return {"parent": _revision_identity(prior) if prior else None,
+            "changed_fields": [field for field in fields if prior is None or prior[field] != asset[field]]}
+
+
 class CognitiveStore:
     def __init__(self, db):
         self.db = db
@@ -171,7 +229,9 @@ class CognitiveStore:
 
     def recall(self, project_id, task, limit=10):
         self._init()
-        assets = list(_verified_history(self.db.conn, project_id).values())
+        revision_index = {}
+        assets = list(_verified_history(self.db.conn, project_id,
+                                        revision_index=revision_index).values())
         required = sorted((a for a in assets if a["kind"]=="constraint"),key=lambda a:a["asset_id"])
         query_terms = _terms(task)
         ranked = []
@@ -183,7 +243,12 @@ class CognitiveStore:
                 ranked.append((score, asset))
         ranked.sort(key=lambda pair: (*(-n for n in pair[0]), pair[1]["asset_id"]))
         optional = [asset for _, asset in ranked[:max(0, min(100, limit))]]
-        for asset in required + optional:
+        selected = required + optional
+        conflicts = _declared_conflicts(assets, revision_index, {a["asset_id"] for a in selected})
+        for asset in selected:
+            asset["revision_lineage"] = _lineage(asset, revision_index)
             asset["evidence_details"] = _resolve_evidence(self.db.conn, project_id, asset["evidence"])
         return {"constraints": required, "context": optional,
+                "conflicts": conflicts,
+                "conflict_status": "explicit counterexample links only; semantic contradiction and resolution are not verified",
                 "evidence_status": "local span integrity checked; source authenticity and claim entailment are not verified"}
