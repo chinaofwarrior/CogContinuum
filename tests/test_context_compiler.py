@@ -125,5 +125,7 @@ assert set(server.compile_cognitive_context("synthetic-mcp", "task", max_bytes=1
 assert set(server.compile_cognitive_context("missing", "task")) == {"error"}
 server.db.close()
 """
+    # Inherit pytest-captured stdout/stderr so a failing child exposes its
+    # traceback in CI instead of only reporting CalledProcessError.
     subprocess.run([sys.executable, "-c", script], env=env, check=True,
-                   capture_output=True, text=True, timeout=60)
+                   text=True, timeout=60)
