@@ -17,6 +17,41 @@ unresolved; matching evidence is not source authentication or entailment.
 A Passport still carries declared references, not the underlying evidence
 documents. Import never grants access to another project's evidence.
 
+## Cognitive conflict review and revision lineage
+
+A counterexample can explicitly challenge an exact, already recorded
+cognitive revision. Use an evidence reference of the form
+`cognitive:<asset-id>@<revision>:<64-character-lowercase-digest>`
+in a `counterexample` asset recorded through the existing tool. Use the
+identity, revision and digest returned by the original record operation.
+Other references can still point to Steelprint spans.
+
+Both cognitive recall and task recall expose `conflicts` metadata for
+selected claims and selected counterexamples. A linked counterexample is
+reported even if it did not qualify for optional lexical recall; its
+identity is included, but not its unselected text. Recall it by exact
+asset ID for review. The statuses are:
+
+- `declared_challenge`: an explicit link to the current verified revision.
+- `target_revised`: a verified link to an older revision, requiring review
+  before it can be applied to the successor.
+- `unresolved`: invalid, self-referential, absent or non-matching local
+  target, reported only for a selected counterexample.
+
+Every selected asset also includes `revision_lineage`, with the verified
+immediate predecessor identity and fields changed since that revision.
+For an initial revision the predecessor is null. The lineage is derived
+from existing history; no schema or Passport format changes are needed.
+Existing optimistic revision checks still apply to updates.
+
+These are explicitly declared challenges, not automatic semantic conflict
+detection, verified entailment, authority, or a resolution decision.
+A challenge does not suppress constraints or modify any asset. References
+resolve only in the active project, including after an authorized import.
+A matching digest identifies content, not a person's identity or consent.
+The separate Steelprint evidence status continues to describe only local
+registered spans, not cognitive links.
+
 ## Local Passport transfer
 
 Use a trusted local interactive terminal, with an existing database and
