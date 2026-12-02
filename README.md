@@ -137,6 +137,37 @@ credential; no automatic gateway, remote grants or remote transfer is
 provided. Use separate databases and OS permissions for distinct owners.
 The unconfigured loopback mode is only for a trusted local host.
 
+## Optional project-scoped HTTP cognitive reader
+
+For a delegated reader, a trusted host can set `MEMERY_HTTP_PROJECT_ID`
+to the exact existing local project ID and `MEMERY_HTTP_TOKEN` to a
+separate random reader credential before starting streamable HTTP.
+Use a dedicated process/configuration; never reuse the owner credential.
+A configured project scope with no valid token, an unknown or empty ID,
+or a non-HTTP transport fails closed rather than opening the owner app.
+
+This mode builds a separate MCP registry containing only
+`recall_cognitive_assets`, `compile_cognitive_context` and
+`get_cognitive_charter`. The two project-specific tools require the
+authorized project name, but their database queries use the project ID
+fixed at startup. A foreign or unknown requested project is denied
+without looking it up. Deletion or renaming of the authorized project
+invalidates access. Global tools, raw memory-ID lookups, graph queries,
+Passport inspection and all mutation tools are absent from this registry.
+The bearer boundary applies to all session requests in either MCP mode.
+The health endpoint exposes only basic service status in scoped mode.
+
+The grant allows reading the selected project's cognitive data, including
+registered evidence quotations when using recall. The host must decide
+whether all such data can be shared with that reader. This is not
+asset-level redaction, write authorization, multi-tenant identity, or
+consent to onward external-model transfer. One running service has one
+scope and one credential; use separate OS accounts/databases for
+independent trust domains. Existing owner and stdio modes remain
+unchanged when the scope variable is absent. Revoke the reader by stopping
+the service or restarting with a new token. No remote grant provisioning
+is provided.
+
 ## Local Passport transfer
 
 Use a trusted local interactive terminal, with an existing database and
