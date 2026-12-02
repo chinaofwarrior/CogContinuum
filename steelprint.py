@@ -291,7 +291,10 @@ class MemorySteelprint:
         }
         return any(x in a and y in b or y in a and x in b for x, y in exclusive)
 
-    def detect_conflicts(self, project_id: str, memory_id: str | None = None) -> list[dict]:
+    def _live_conflict_candidates(
+        self, project_id: str, memory_id: str | None = None,
+    ) -> list[dict]:
+        """Only active, project-local pairs with intact cited spans can conflict."""
         params: list[Any] = [project_id]
         scope = ""
         if memory_id:
@@ -300,7 +303,8 @@ class MemorySteelprint:
         rows = self.db.conn.execute(
             f"""SELECT a.memory_id AS memory_id_a, b.memory_id AS memory_id_b,
                        a.claim_subject, a.claim_predicate,
-                       a.claim_object AS object_a, b.claim_object AS object_b
+                       a.claim_object AS object_a, b.claim_object AS object_b,
+                       a.evidence_id AS evidence_id_a, b.evidence_id AS evidence_id_b
                 FROM memory_steelprints a
                 JOIN memories ma ON ma.id=a.memory_id
                 JOIN memory_steelprints b
@@ -310,42 +314,81 @@ class MemorySteelprint:
                 JOIN memories mb ON mb.id=b.memory_id
                 WHERE ma.project_id=? AND mb.project_id=ma.project_id
                   AND ma.status='active' AND mb.status='active'
-                  AND a.claim_subject<>'' AND a.claim_predicate<>'' {scope}""",
+                  AND a.claim_subject<>'' AND a.claim_predicate<>'' {scope}
+                ORDER BY a.memory_id, b.memory_id, a.claim_subject, a.claim_predicate,
+                         a.id, b.id""",
             params,
         ).fetchall()
         detected = []
+        valid_evidence: dict[str, bool] = {}
         for row in rows:
             item = dict(row)
             if not self._objects_conflict(item["object_a"], item["object_b"]):
+                continue
+            ids = (item["evidence_id_a"], item["evidence_id_b"])
+            for evidence_id in ids:
+                if evidence_id not in valid_evidence:
+                    valid_evidence[evidence_id] = bool(
+                        self._project_evidence(project_id, evidence_id)
+                    )
+            if not all(valid_evidence[evidence_id] for evidence_id in ids):
                 continue
             explanation = (
                 f"{item['claim_subject']} / {item['claim_predicate']} has incompatible "
                 f"values: {item['object_a']} <> {item['object_b']}."
             )
-            conflict_id = _uid()
+            detected.append({**item, "severity": 0.9, "explanation": explanation})
+        return detected
+
+    @staticmethod
+    def _conflict_key(item: dict) -> tuple:
+        return (item["memory_id_a"], item["memory_id_b"],
+                item["claim_subject"], item["claim_predicate"])
+
+    def detect_conflicts(self, project_id: str, memory_id: str | None = None) -> list[dict]:
+        detected = []
+        for item in self._live_conflict_candidates(project_id, memory_id):
             self.db.conn.execute(
                 """INSERT OR IGNORE INTO memory_conflicts
                    (id, project_id, memory_id_a, memory_id_b, claim_subject,
                     claim_predicate, severity, explanation, detected_at)
                    VALUES (?,?,?,?,?,?,?,?,?)""",
                 (
-                    conflict_id, project_id, item["memory_id_a"], item["memory_id_b"],
-                    item["claim_subject"], item["claim_predicate"], 0.9,
-                    explanation, _now(),
+                    _uid(), project_id, item["memory_id_a"], item["memory_id_b"],
+                    item["claim_subject"], item["claim_predicate"],
+                    item["severity"], item["explanation"], _now(),
                 ),
             )
-            detected.append({**item, "severity": 0.9, "explanation": explanation})
+            detected.append({k: v for k, v in item.items()
+                             if k not in {"evidence_id_a", "evidence_id_b"}})
         self.db.conn.commit()
         return detected
 
-    def list_conflicts(self, project_id: str, status: str = "open") -> list[dict]:
+    def _stored_conflicts(self, project_id: str, status: str) -> list[dict]:
         rows = self.db.conn.execute(
-            """SELECT * FROM memory_conflicts
-               WHERE project_id=? AND status=?
-               ORDER BY severity DESC, detected_at DESC""",
+            """SELECT c.* FROM memory_conflicts c
+               JOIN memories ma ON ma.id=c.memory_id_a
+               JOIN memories mb ON mb.id=c.memory_id_b
+               WHERE c.project_id=? AND c.status=?
+                 AND ma.project_id=c.project_id AND mb.project_id=c.project_id
+               ORDER BY c.severity DESC, c.detected_at DESC""",
             (project_id, status),
         ).fetchall()
         return [dict(row) for row in rows]
+
+    def list_conflicts(self, project_id: str, status: str = "open") -> list[dict]:
+        rows = self._stored_conflicts(project_id, status)
+        if status != "open" or not rows:
+            return rows
+        # Keep historical records and explicit review decisions unchanged.
+        # An open conflict is actionable only while a valid pair still exists.
+        live = {}
+        for candidate in self._live_conflict_candidates(project_id):
+            live.setdefault(self._conflict_key(candidate), candidate)
+        return [
+            {**row, "explanation": live[self._conflict_key(row)]["explanation"]}
+            for row in rows if self._conflict_key(row) in live
+        ]
 
     def resolve_conflict(self, conflict_id: str, status: str = "resolved") -> dict:
         if status not in {"resolved", "dismissed", "open"}:
@@ -397,17 +440,18 @@ class MemorySteelprint:
     def _evidence_conflict_score(self, project_id: str, evidence_ids: list[str]) -> float:
         if not evidence_ids:
             return 0.0
-        placeholders = ",".join("?" for _ in evidence_ids)
-        row = self.db.conn.execute(
-            f"""SELECT MAX(c.severity) AS severity
-                FROM memory_steelprints ms
-                JOIN memory_conflicts c
-                  ON (c.memory_id_a=ms.memory_id OR c.memory_id_b=ms.memory_id)
-                WHERE ms.evidence_id IN ({placeholders}) AND c.status='open'
-                  AND c.project_id=?""",
-            [*evidence_ids, project_id],
-        ).fetchone()
-        return float(row["severity"] or 0.0) if row else 0.0
+        opened = {self._conflict_key(row): row["severity"]
+                  for row in self._stored_conflicts(project_id, "open")}
+        if not opened:
+            return 0.0
+        cited = set(evidence_ids)
+        return max(
+            (float(opened[self._conflict_key(item)] or 0.0)
+             for item in self._live_conflict_candidates(project_id)
+             if self._conflict_key(item) in opened
+             and cited.intersection((item["evidence_id_a"], item["evidence_id_b"]))),
+            default=0.0,
+        )
 
     def verify_answer(
         self,
