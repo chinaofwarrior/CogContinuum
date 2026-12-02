@@ -1057,6 +1057,10 @@ def recall_for_task(project_name: str, task: str, limit: int = 10) -> dict:
     active_profile = db.get_active_profile_for_project(project_id)
 
     limit = _bounded_limit(limit, 10, 100)
+    try:
+        cognitive_context = cognitive_store.recall(project_id, task, limit)
+    except CognitiveIntegrityError as exc:
+        return {"error": str(exc)}
     sr = vector_store.search(task, project_id=project_id, limit=limit)
     kr = db.search_memories(project_id=project_id, keyword=task, limit=limit)
 
@@ -1084,7 +1088,7 @@ def recall_for_task(project_name: str, task: str, limit: int = 10) -> dict:
         "active_profile": active_profile,
         "relevant_memories": combined[:limit],
         "cognitive_charter": charter(),
-        "cognitive_context": cognitive_store.recall(project_id, task, limit),
+        "cognitive_context": cognitive_context,
     }
 
 
@@ -1870,7 +1874,7 @@ def list_task_snapshots(project_name: str, limit: int = 50) -> dict:
 # ── Main entry point ───────────────────────────────────────────────────
 
 
-from .cognitive_store import CognitiveStore
+from .cognitive_store import CognitiveStore, CognitiveIntegrityError
 from .cognitive_continuity import charter, passport, validate_passport
 cognitive_store = CognitiveStore(db)
 
@@ -1891,7 +1895,10 @@ def recall_cognitive_assets(project_name: str, task: str, limit: int = 10) -> di
     project = _ensure_project(project_name)
     if "error" in project:
         return project
-    return cognitive_store.recall(project["id"], task, limit)
+    try:
+        return cognitive_store.recall(project["id"], task, limit)
+    except CognitiveIntegrityError as exc:
+        return {"error": str(exc)}
 
 
 @mcp.tool()
