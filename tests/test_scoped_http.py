@@ -22,7 +22,12 @@ from memory_server import server
 
 p = server.db.create_project("allowed-project")["id"]
 q = server.db.create_project("denied-project")["id"]
-server.cognitive_store.put(p, "rule", "constraint", "ALLOWED_SYNTHETIC", "reason", ["ref"])
+local = server.steelprint.register_source(p, "synthetic://local", content="local fixture")
+foreign = server.steelprint.register_source(q, "synthetic://FOREIGN_URI_SENTINEL", content="foreign fixture")
+span = server.steelprint.add_evidence(local["id"], "LOCAL_QUOTE_SENTINEL")
+secret = server.steelprint.add_evidence(foreign["id"], "FOREIGN_QUOTE_SENTINEL")
+server.cognitive_store.put(p, "rule", "constraint", "ALLOWED_SYNTHETIC", "reason",
+                           [span["id"], secret["id"], "missing-span"])
 server.cognitive_store.put(q, "rule", "constraint", "DENIED_SYNTHETIC", "reason", ["ref"])
 token = "synthetic_" + "q" * 32
 os.environ["MEMERY_HTTP_PROJECT_ID"] = p
@@ -81,6 +86,12 @@ def run(app, **kwargs):
         for name in ("recall_cognitive_assets","compile_cognitive_context"):
             ok = json.dumps(call(name, project_name="allowed-project", task="rule"))
             assert "ALLOWED_SYNTHETIC" in ok and "DENIED_SYNTHETIC" not in ok
+            assert "FOREIGN_QUOTE_SENTINEL" not in ok and "FOREIGN_URI_SENTINEL" not in ok
+            if name == "recall_cognitive_assets":
+                assert "LOCAL_QUOTE_SENTINEL" in ok and "registered_local_span" in ok
+                assert "unresolved" in ok
+            else:
+                assert "LOCAL_QUOTE_SENTINEL" not in ok
             denied = json.dumps(call(name, project_name="denied-project", task="rule"))
             missing = json.dumps(call(name, project_name="missing-project", task="rule"))
             assert denied == missing
@@ -95,6 +106,24 @@ def run(app, **kwargs):
         bare = {k:v for k,v in h.items() if k != "Authorization"}
         assert c.post("/mcp", headers=bare, json={
             "jsonrpc":"2.0","id":3,"method":"tools/list"}).status_code == 401
+
+        # A valid session and token must not follow a recycled project name.
+        with server.db.conn:
+            server.db.conn.execute("UPDATE projects SET name=?, slug=? WHERE id=?",
+                                   ("renamed-project", "renamed-project", p))
+        replacement = server.db.create_project("allowed-project")["id"]
+        server.cognitive_store.put(replacement, "rule", "constraint",
+                                   "REPLACEMENT_SENTINEL", "reason", ["ref"])
+        for name in ("recall_cognitive_assets", "compile_cognitive_context"):
+            for requested in ("allowed-project", "renamed-project"):
+                denied = json.dumps(call(name, project_name=requested, task="rule"))
+                assert "Project access denied" in denied
+                assert "REPLACEMENT_SENTINEL" not in denied and "ALLOWED_SYNTHETIC" not in denied
+        with server.db.conn:
+            server.db.conn.execute("DELETE FROM projects WHERE id=?", (p,))
+        for name in ("recall_cognitive_assets", "compile_cognitive_context"):
+            denied = json.dumps(call(name, project_name="allowed-project", task="rule"))
+            assert "Project access denied" in denied and "REPLACEMENT_SENTINEL" not in denied
 
 uvicorn.run = run
 server.main(transport="streamable-http", host="localhost",
