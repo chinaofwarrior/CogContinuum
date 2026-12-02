@@ -388,3 +388,57 @@ def test_unrelated_stamp_on_conflicted_memory_does_not_penalize_citation(tmp_pat
     assert result["status"] == "grounded"
     assert result["claims"][0]["status"] == "supported"
     db.close()
+
+
+@pytest.mark.parametrize("label", [False, None, 0, "", "false"])
+def test_strict_policy_does_not_trust_caller_factual_exemptions(tmp_path, label):
+    db, project, service, source, evidence = _setup(tmp_path)
+    pid = project["id"]
+    unsupported = "Anonymous access is permitted."
+    supported = evidence["quoted_text"]
+    result = service.verify_answer(
+        pid, "Authentication?", supported + " " + unsupported,
+        claims=[
+            {"text": supported, "evidence_ids": [evidence["id"]]},
+            {"text": unsupported, "factual": label, "evidence_ids": []},
+        ],
+    )
+    assert result["status"] == "refused"
+    assert not result["allowed"]
+    assert result["citation_coverage"] == 0.5
+    assert result["verification"]["factual_claims"] == 2
+    assert result["claims"][1]["factual"] is True
+    assert result["claims"][1]["status"] == "unsupported"
+    stored = db.conn.execute(
+        "SELECT factual FROM answer_claims WHERE id=?",
+        (result["claims"][1]["claim_id"],),
+    ).fetchone()
+    assert stored[0] == 1
+    db.close()
+
+
+def test_strict_label_cannot_hide_contradiction_and_non_strict_opt_out_remains(tmp_path):
+    db, project, service, source, evidence = _setup(tmp_path)
+    pid = project["id"]
+    text = "The API does not require authentication for every request."
+    result = service.verify_answer(
+        pid, "Authentication?", text,
+        claims=[{"text": text, "factual": False, "evidence_ids": [evidence["id"]]}],
+    )
+    assert result["status"] == "refused"
+    assert result["claims"][0]["status"] == "contradicted"
+    supported = evidence["quoted_text"]
+    valid = service.verify_answer(
+        pid, "Authentication?", supported,
+        claims=[{"text": supported, "factual": False, "evidence_ids": [evidence["id"]]}],
+    )
+    assert valid["status"] == "grounded"
+    assert valid["claims"][0]["factual"] is True
+    for policy in ("balanced", "permissive"):
+        editorial = service.verify_answer(
+            pid, "Greeting?", "Welcome.",
+            claims=[{"text": "Welcome.", "factual": False}], policy=policy,
+        )
+        assert editorial["claims"][0]["status"] == "not_factual"
+        assert editorial["verification"]["factual_claims"] == 0
+    db.close()

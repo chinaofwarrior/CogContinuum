@@ -513,7 +513,9 @@ class MemorySteelprint:
             text = str(claim.get("text", "")).strip()
             if not text:
                 continue
-            factual = bool(claim.get("factual", True))
+            # Strict verification cannot trust an answer author's own exemption.
+            # Non-strict policies retain explicit opt-out for editorial content.
+            factual = policy == "strict" or claim.get("factual", True) is not False
             raw_evidence_ids = claim.get("evidence_ids", [])
             if isinstance(raw_evidence_ids, str):
                 raw_evidence_ids = [raw_evidence_ids]
