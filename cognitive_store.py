@@ -1,5 +1,6 @@
 """Versioned, project-scoped cognitive assets. No network or model dependency."""
 import hashlib
+import hmac
 import json
 import re
 import unicodedata
@@ -8,6 +9,60 @@ KINDS = {"principle", "method", "mental_model", "decision", "failure", "countere
 
 def canonical(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _validate_asset_payload(payload):
+    if not isinstance(payload, dict) or set(payload) != {"kind", "statement", "rationale", "evidence"}:
+        raise ValueError("Invalid asset payload fields")
+    if not isinstance(payload["kind"], str) or payload["kind"] not in KINDS:
+        raise ValueError("Invalid asset kind")
+    for key in ("statement", "rationale"):
+        if not isinstance(payload[key], str) or not payload[key].strip():
+            raise ValueError("Statement and rationale required")
+    evidence = payload["evidence"]
+    if not isinstance(evidence, list) or not evidence or not all(
+        isinstance(ref, str) and ref.strip() for ref in evidence
+    ):
+        raise ValueError("Source references required")
+
+
+class CognitiveIntegrityError(ValueError):
+    """Stored cognitive history failed integrity checks."""
+
+
+def _verified_history(conn, project_id, asset_id=None):
+    """Verify a project's selected histories before returning any cognition.
+
+    A corrupt constraint must not silently disappear or fall back to an
+    older revision. Hashes detect inconsistency, not malicious re-signing.
+    """
+    sql = ("SELECT asset_id,revision,payload,digest FROM cognitive_revisions "
+           "WHERE project_id=?")
+    params = (project_id,)
+    if asset_id is not None:
+        sql += " AND asset_id=?"
+        params += (asset_id,)
+    rows = conn.execute(sql + " ORDER BY asset_id,revision", params)
+    latest = {}
+    for row in rows:
+        try:
+            key, rev = row["asset_id"], row["revision"]
+            if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", key):
+                raise ValueError("Invalid identity")
+            prior = latest.get(key)
+            if type(rev) is not int or rev != (prior["revision"] if prior else 0) + 1:
+                raise ValueError("Invalid revision sequence")
+            payload = json.loads(row["payload"])
+            _validate_asset_payload(payload)
+            if canonical(payload) != row["payload"]:
+                raise ValueError("Noncanonical payload")
+            expected = hashlib.sha256(canonical([key, rev, payload]).encode("utf-8")).hexdigest()
+            if not isinstance(row["digest"], str) or not hmac.compare_digest(expected, row["digest"]):
+                raise ValueError("Invalid digest")
+            latest[key] = dict(asset_id=key, revision=rev, digest=row["digest"], **payload)
+        except (ValueError, TypeError, UnicodeError, RecursionError) as exc:
+            raise CognitiveIntegrityError("Cognitive history integrity check failed") from None
+    return latest
 
 
 # Lexical matching is deliberately deterministic and local. It is not an
@@ -98,14 +153,15 @@ class CognitiveStore:
     def put(self, project_id, asset_id, kind, statement, rationale, evidence, expected_revision=0):
         if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", asset_id) or kind not in KINDS:
             raise ValueError("Invalid asset identity or kind")
-        if not statement.strip() or not rationale.strip() or not isinstance(evidence, list) or not evidence or not all(isinstance(x,str) and x.strip() for x in evidence):
-            raise ValueError("Statement, rationale and source references required")
-        payload = canonical(dict(kind=kind, statement=statement, rationale=rationale, evidence=evidence))
+        fields = dict(kind=kind, statement=statement, rationale=rationale, evidence=evidence)
+        _validate_asset_payload(fields)
+        payload = canonical(fields)
         self._init()
         conn = self.db.conn
         with conn:
             conn.execute("BEGIN IMMEDIATE")
-            current = conn.execute("SELECT COALESCE(MAX(revision),0) FROM cognitive_revisions WHERE project_id=? AND asset_id=?", (project_id,asset_id)).fetchone()[0]
+            prior = _verified_history(conn, project_id, asset_id).get(asset_id)
+            current = prior["revision"] if prior else 0
             if current != expected_revision:
                 raise ValueError("Revision conflict")
             revision = current + 1
@@ -115,10 +171,7 @@ class CognitiveStore:
 
     def recall(self, project_id, task, limit=10):
         self._init()
-        rows = self.db.conn.execute("""SELECT a.* FROM cognitive_revisions a JOIN
-            (SELECT asset_id,MAX(revision) AS rev FROM cognitive_revisions WHERE project_id=? GROUP BY asset_id) b
-            ON a.asset_id=b.asset_id AND a.revision=b.rev WHERE a.project_id=?""",(project_id,project_id)).fetchall()
-        assets = [dict(asset_id=r["asset_id"],revision=r["revision"],digest=r["digest"],**json.loads(r["payload"])) for r in rows]
+        assets = list(_verified_history(self.db.conn, project_id).values())
         required = sorted((a for a in assets if a["kind"]=="constraint"),key=lambda a:a["asset_id"])
         query_terms = _terms(task)
         ranked = []

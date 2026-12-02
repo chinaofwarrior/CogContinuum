@@ -3,7 +3,7 @@ import hashlib
 import hmac
 import json
 import re
-from .cognitive_store import KINDS, canonical
+from .cognitive_store import canonical, _validate_asset_payload, _verified_history
 
 CHARTER = (
     ("love", "Respect life and human dignity; avoid harm."),
@@ -31,21 +31,6 @@ def _matches_digest(expected, actual):
         and re.fullmatch(r"[0-9a-f]{64}", actual) is not None
         and hmac.compare_digest(expected, actual)
     )
-
-
-def _validate_asset_payload(payload):
-    if not isinstance(payload, dict) or set(payload) != {"kind", "statement", "rationale", "evidence"}:
-        raise ValueError("Invalid asset payload fields")
-    if not isinstance(payload["kind"], str) or payload["kind"] not in KINDS:
-        raise ValueError("Invalid asset kind")
-    for key in ("statement", "rationale"):
-        if not isinstance(payload[key], str) or not payload[key].strip():
-            raise ValueError("Statement and rationale required")
-    evidence = payload["evidence"]
-    if not isinstance(evidence, list) or not evidence or not all(
-        isinstance(ref, str) and ref.strip() for ref in evidence
-    ):
-        raise ValueError("Source references required")
 
 
 def validate_passport(bundle):
@@ -150,6 +135,8 @@ def import_passport(store, project_id, bundle, *, expected_digest):
     with conn:
         conn.execute("BEGIN IMMEDIATE")
         _require_project(conn, project_id)
+        for key in sorted({a["asset_id"] for a in snapshot["payload"]["assets"]}):
+            _verified_history(conn, project_id, key)
         for a in snapshot["payload"]["assets"]:
             key, rev = a["asset_id"], a["revision"]
             payload = canonical(a["payload"])
