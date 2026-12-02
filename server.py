@@ -1642,6 +1642,8 @@ def verify_grounded_answer(
     claims is a JSON array of:
     {"text": "...", "factual": true, "evidence_ids": ["..."]}.
     Strict policy refuses answers containing uncited, weak, or contradicted claims.
+    It treats all nonempty claims as factual candidates, regardless of the
+    caller's factual label. Only non-strict policies honor explicit false.
     """
     project = _ensure_project(project_name)
     if "error" in project:
