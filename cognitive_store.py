@@ -314,6 +314,51 @@ def _dependency_network(root, index, latest, direction, max_depth, max_nodes, ma
             "truncated": truncated}
 
 
+def _dependency_review(conn, project_id, graph, index, latest):
+    """Structural review of visible exact revisions, not a truth judgment."""
+    def key(identity):
+        return (identity["asset_id"], identity["revision"], identity["digest"])
+
+    targets = {key(node["identity"]) for node in graph["nodes"]}
+    counts = {}
+    for notice in _declared_conflicts(list(latest.values()), index, set(), targets):
+        target = key(notice["target"])
+        counts[target] = counts.get(target, 0) + 1
+    missing = {key(item["source"]): item["count"] for item in graph["unresolved"]}
+    reviews = []
+    for node in graph["nodes"]:
+        identity = node["identity"]
+        asset = index[(identity["asset_id"], identity["revision"])]
+        pinned = {"registered_local_span": 0, "unresolved": 0, "integrity_mismatch": 0}
+        other = dict(pinned)
+        refs = sorted({ref for ref in asset["evidence"] if not ref.startswith("cognitive:")})
+        for detail in _resolve_evidence(conn, project_id, refs):
+            bucket = pinned if _span_reference(detail["reference"])[1] is not None else other
+            bucket[detail["status"]] += 1
+        challenges = counts.get(key(identity), 0)
+        unresolved = missing.get(key(identity), 0)
+        reasons = []
+        if identity != node["current"]:
+            reasons.append("superseded")
+        if unresolved:
+            reasons.append("unresolved_dependency")
+        if challenges:
+            reasons.append("declared_challenge")
+        if pinned["integrity_mismatch"] or other["integrity_mismatch"]:
+            reasons.append("evidence_integrity_mismatch")
+        if pinned["unresolved"]:
+            reasons.append("unresolved_pinned_evidence")
+        if other["unresolved"]:
+            reasons.append("unresolved_other_evidence")
+        reviews.append({"identity": identity, "challenge_count": challenges,
+                        "unresolved_dependencies": unresolved, "pinned_evidence": pinned,
+                        "other_evidence": other, "reasons": reasons})
+    return {"status": ("review_required" if graph["truncated"] or any(r["reasons"] for r in reviews)
+                       else "no_structural_alert"),
+            "graph_truncated": graph["truncated"], "nodes": reviews,
+            "semantic_validity": "not_assessed"}
+
+
 class CognitiveStore:
     def __init__(self, db):
         self.db = db
@@ -453,7 +498,7 @@ class CognitiveStore:
                     "dependencies": dependencies}
 
     def dependency_network(self, project_id, reference, *, direction="dependencies",
-                           max_depth=4, max_nodes=100, max_edges=300):
+                           max_depth=4, max_nodes=100, max_edges=300, include_review=False):
         """Inspect exact declared links in one authorized local project.
 
         Edges always point from the declaring revision to its referenced
@@ -461,7 +506,13 @@ class CognitiveStore:
         are never substituted by current ones. Only identities are returned;
         this is structural impact discovery, not proof of semantic invalidity.
         Bounds apply to the output, not verification of the project history.
+        Opt-in forward review reports structural alerts for returned nodes
+        without disclosing their evidence text or granting mutation authority.
         """
+        if type(include_review) is not bool:
+            raise ValueError("include_review must be boolean")
+        if include_review and direction != "dependencies":
+            raise ValueError("Review requires forward dependency traversal")
         if direction not in ("dependencies", "dependents"):
             raise ValueError("Unknown dependency direction")
         for value, lower, upper in ((max_depth, 0, 16), (max_nodes, 1, 256),
@@ -480,8 +531,11 @@ class CognitiveStore:
             if root is None:
                 return None
 
-            return _dependency_network(root, index, latest, direction,
-                                       max_depth, max_nodes, max_edges)
+            graph = _dependency_network(root, index, latest, direction,
+                                        max_depth, max_nodes, max_edges)
+            if include_review:
+                graph["review"] = _dependency_review(conn, project_id, graph, index, latest)
+            return graph
 
     def recall(self, project_id, task, limit=10, *, include_dependencies=False, network_depth=None):
         if type(include_dependencies) is not bool:

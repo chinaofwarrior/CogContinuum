@@ -531,3 +531,113 @@ def test_passport_history_only_does_not_resolve_foreign_pinned_evidence(projects
     detail = store.recall_revision(q, reference(reviewed))["asset"]["evidence_details"][1]
     assert detail["status"] == "unresolved"
     assert set(detail) == {"reference", "status"}
+
+
+@pytest.mark.parametrize("damage", ["quote", "source"])
+def test_dependency_review_exact_historical_pins_and_challenges(projects, damage):
+    from hashlib import sha256
+    store, p, q = projects
+    target, challenge, evidence, span = reviewed_fixture(store, p, q)
+    pin = "{reference}@{span_digest}:{source_digest}".format(**evidence[0])
+    base = put(store, p, "base", "Synthetic private premise", refs=[pin, pin])
+    clean = store.dependency_network(p, reference(base), include_review=True)
+    baseline = store.dependency_network(p, reference(base))
+    assert {k: v for k, v in clean.items() if k != "review"} == baseline
+    assert clean["review"]["status"] == "no_structural_alert"
+    assert clean["review"]["semantic_validity"] == "not_assessed"
+    assert clean["review"]["nodes"][0]["pinned_evidence"] == {
+        "registered_local_span": 1, "unresolved": 0, "integrity_mismatch": 0}
+    root = put(store, p, "root", "Synthetic consumer", refs=[reference(base)])
+    assert store.dependency_network(p, reference(root), include_review=True)["review"]["status"] == "no_structural_alert"
+    truncated = store.dependency_network(p, reference(root), include_review=True, max_depth=0)["review"]
+    assert truncated["graph_truncated"] and truncated["nodes"][0]["reasons"] == []
+    assert truncated["status"] == "review_required"
+    latest = put(store, p, "base", "Synthetic newer premise", refs=[pin], rev=1)
+    put(store, p, "old-challenge", "Synthetic old dispute", kind="counterexample",
+        refs=[reference(base), reference(base)])
+    put(store, p, "new-challenge", "Synthetic newer dispute", kind="counterexample",
+        refs=[reference(latest)])
+    put(store, q, "foreign-challenge", "Synthetic foreign dispute", kind="counterexample",
+        refs=[reference(base)])
+    with store.db.conn:
+        if damage == "quote":
+            quote = "Synthetic replaced quotation"
+            store.db.conn.execute(
+                "UPDATE evidence_spans SET quoted_text=?,content_hash=? WHERE id=?",
+                (quote, sha256(quote.encode()).hexdigest(), span["id"]))
+        else:
+            store.db.conn.execute(
+                "UPDATE provenance_sources SET content_hash=? WHERE id=(SELECT source_id FROM evidence_spans WHERE id=?)",
+                ("0" * 64, span["id"]))
+    result = store.dependency_network(p, reference(root), include_review=True)
+    review = result["review"]
+    assert review["status"] == "review_required"
+    assert not review["graph_truncated"]
+    assert review["nodes"][0]["identity"] == root
+    assert review["nodes"][0]["reasons"] == []
+    premise = review["nodes"][1]
+    assert premise["identity"] == base
+    assert premise["challenge_count"] == 1
+    assert premise["pinned_evidence"]["integrity_mismatch"] == 1
+    assert premise["reasons"] == ["superseded", "declared_challenge", "evidence_integrity_mismatch"]
+    assert "Synthetic" not in str(result)
+    assert span["id"] not in str(review)
+    assert "foreign-challenge" not in str(result)
+
+
+def test_dependency_review_missing_evidence_and_truncation_after_passport(projects, tmp_path):
+    store, p, q = projects
+    _, _, evidence, span = reviewed_fixture(store, p, q)
+    pin = "{reference}@{span_digest}:{source_digest}".format(**evidence[0])
+    base = put(store, p, "base", "Synthetic hidden premise", refs=[pin, "synthetic-opaque"])
+    root = put(store, p, "root", "Synthetic root", refs=[reference(base), "cognitive:malformed"])
+    bundle = passport(store, p, asset_ids=["base", "root"])
+    import_passport(store, q, bundle, expected_digest=bundle["digest"])
+    result = store.dependency_network(q, reference(root), include_review=True)
+    review = result["review"]
+    assert review["status"] == "review_required"
+    assert review["nodes"][0]["unresolved_dependencies"] == 1
+    assert review["nodes"][0]["reasons"] == ["unresolved_dependency"]
+    assert review["nodes"][1]["pinned_evidence"]["unresolved"] == 1
+    assert review["nodes"][1]["other_evidence"]["unresolved"] == 1
+    assert review["nodes"][1]["reasons"] == ["unresolved_pinned_evidence", "unresolved_other_evidence"]
+    assert span["id"] not in str(result)
+    assert "malformed" not in str(result)
+    assert "synthetic-opaque" not in str(result)
+    short = store.dependency_network(q, reference(root), max_depth=0, include_review=True)
+    assert short["review"]["graph_truncated"]
+    assert short["review"]["status"] == "review_required"
+    assert len(short["review"]["nodes"]) == 1
+    evidence_bundle = passport(store, p, asset_ids=["base"], evidence_ids=[span["id"]])
+    other = MemoryDB(str(tmp_path / "review-destination.db"))
+    try:
+        dest = other.create_project("synthetic-destination")["id"]
+        remote = CognitiveStore(other)
+        import_passport(remote, dest, bundle, expected_digest=bundle["digest"])
+        assert remote.dependency_network(dest, reference(root), include_review=True) == result
+        import_passport(remote, dest, evidence_bundle, expected_digest=evidence_bundle["digest"])
+        recovered = remote.dependency_network(dest, reference(root), include_review=True)["review"]
+        assert recovered["nodes"][1]["pinned_evidence"]["registered_local_span"] == 1
+        assert recovered["nodes"][1]["reasons"] == ["unresolved_other_evidence"]
+        assert recovered["nodes"][0]["reasons"] == ["unresolved_dependency"]
+    finally:
+        other.close()
+
+
+def test_dependency_review_is_opt_in_and_preserves_host_transaction(projects):
+    store, p, q = projects
+    root = put(store, p, "root", "Synthetic root")
+    assert "review" not in store.dependency_network(p, reference(root))
+    assert store.dependency_network(q, reference(root), include_review=True) is None
+    with pytest.raises(ValueError, match="boolean"):
+        store.dependency_network(p, reference(root), include_review=1)
+    with pytest.raises(ValueError, match="forward"):
+        store.dependency_network(p, reference(root), direction="dependents", include_review=True)
+    conn = store.db.conn
+    conn.execute("BEGIN")
+    try:
+        with pytest.raises(ValueError, match="own transaction"):
+            store.dependency_network(p, reference(root), include_review=True)
+        assert conn.in_transaction
+    finally:
+        conn.rollback()
