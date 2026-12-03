@@ -216,3 +216,55 @@ def test_required_dependency_projection_cannot_be_stripped_to_fit(projects):
     with pytest.raises(ContextBudgetError):
         compile_context(store, p, "unmatched", candidate_limit=0,
                         include_dependencies=True, max_bytes=result["bytes"] - 1)
+
+
+@pytest.mark.parametrize("fmt", ["json", "chat_messages"])
+def test_network_context_preserves_transitive_historical_identity_and_budget(projects, fmt):
+    store, p, q = projects
+    ref = lambda a: "cognitive:{asset_id}@{revision}:{digest}".format(**a)
+    base = put(store, p, "base", "Synthetic private historical basis")
+    mid = put(store, p, "mid", "Synthetic private intermediate", refs=[ref(base)])
+    foreign = put(store, q, "foreign", "Synthetic foreign body")
+    root = put(store, p, "consumer", "Synthetic consumer", refs=[ref(mid), ref(foreign)])
+    latest = store.put(p, "base", "method", "Synthetic new basis",
+                       "Synthetic rationale", ["synthetic-reference"], expected_revision=1)
+    v2 = decode(compile_context(store, p, "consumer", include_dependencies=True))
+    assert v2["schema"] == "cogcontinuum/context/2"
+    assert "dependency_network" not in v2["context"][0]
+    kwargs = dict(include_dependencies=True, network_depth=2, output_format=fmt)
+    result = compile_context(store, p, "consumer", **kwargs)
+    data = decode(result)
+    assert data["schema"] == "cogcontinuum/context/3"
+    graph = data["context"][0]["dependency_network"]
+    assert graph == store.dependency_network(p, ref(root), max_depth=2)
+    assert [(n["identity"], n["current"], n["depth"]) for n in graph["nodes"]] == [
+        (root, root, 0), (mid, mid, 1), (base, latest, 2)]
+    assert graph["edges"] == [{"source": root, "target": mid}, {"source": mid, "target": base}]
+    assert graph["unresolved"] == [{"source": root, "count": 1}]
+    assert not graph["truncated"]
+    for body in ("Synthetic private historical basis", "Synthetic private intermediate",
+                 "Synthetic new basis", "Synthetic foreign body"):
+        assert body not in result["serialized_context"]
+    assert compile_context(store, p, "consumer", max_bytes=result["bytes"], **kwargs) == result
+    short = compile_context(store, p, "consumer", max_bytes=result["bytes"] - 1, **kwargs)
+    assert decode(short)["context"] == []
+    shallow = decode(compile_context(store, p, "consumer", include_dependencies=True, network_depth=1))
+    assert shallow["context"][0]["dependency_network"]["truncated"]
+    assert len(shallow["context"][0]["dependency_network"]["nodes"]) == 2
+
+
+def test_network_required_and_explicit_opt_in(projects):
+    store, p, _ = projects
+    base = put(store, p, "base", "Synthetic private basis")
+    put(store, p, "rule", "Required boundary", "constraint",
+        ["cognitive:{asset_id}@{revision}:{digest}".format(**base)])
+    with pytest.raises(ValueError, match="requires include_dependencies"):
+        compile_context(store, p, "rule", network_depth=1)
+    for depth in (-1, 17, True, "1"):
+        with pytest.raises(ValueError, match="network_depth"):
+            compile_context(store, p, "rule", include_dependencies=True, network_depth=depth)
+    kwargs = dict(include_dependencies=True, network_depth=1, candidate_limit=0)
+    result = compile_context(store, p, "unused", **kwargs)
+    assert len(decode(result)["constraints"][0]["dependency_network"]["nodes"]) == 2
+    with pytest.raises(ContextBudgetError):
+        compile_context(store, p, "unused", max_bytes=result["bytes"] - 1, **kwargs)

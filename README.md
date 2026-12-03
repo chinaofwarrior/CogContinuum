@@ -116,6 +116,26 @@ links; None keeps context/1. The replay verifies the exact oracle and
 nested identity allowlists and returns counts/checks only.
 External disclosure still requires separate host consent.
 
+### Opt-in local multi-hop dependency context
+
+Trusted local callers may additionally set `network_depth=0..16` together
+with `include_dependencies=True` to select context/3. Context/1 and /2
+remain unchanged. Each selected asset carries its forward dependency graph
+from the same verified recall snapshot (at most 100 nodes and 300 edges per
+root), including exact historical/current identities, edges, unresolved
+counts and an explicit truncation flag. No intermediate body or citation
+quotation is added. Graphs are structural, not semantic validity claims.
+The entire asset, graph and relevant notices must fit the existing byte
+budget. The host must authorize the project and separate external disclosure;
+the MCP interface does not expose this new option.
+
+Independent replay requires `network_depth`, the direct dependency oracle,
+and `ReplayCase.networks` as ordered (declaring identity, expected graph
+dictionary) pairs for the included assets. Supply the expected graph from
+independent fixtures, not compiler output. Replay checks topology, identity
+allowlists, bounds and exact oracle equality; its report contains counts
+and checks only.
+
 ### Explicit local counterexample revision
 
 Trusted local applications may call
