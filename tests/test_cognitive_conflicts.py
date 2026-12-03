@@ -109,3 +109,78 @@ def test_passport_reconstructs_links_without_granting_foreign_access(projects):
     with pytest.raises(CognitiveIntegrityError):
         store.recall(q, "challenge")
     assert store.recall(p, "target")["conflicts"][0]["status"] == "declared_challenge"
+
+
+def reviewed_fixture(store, p, q, *, foreign=False, kind="method"):
+    from memory_server.steelprint import Steelprint
+    service = Steelprint(store.db)
+    source = service.register_source(q if foreign else p, "synthetic://revision",
+                                     content="Synthetic observation")
+    span = service.add_evidence(source["id"], "Synthetic observation")
+    target = put(store, p, "target", "Original claim", kind=kind)
+    ref = "steelprint:" + span["id"]
+    challenge = put(store, p, "challenge", "Disputed claim", kind="counterexample",
+                    refs=[reference(target), ref])
+    evidence = [{"reference": ref, "span_digest": span["content_hash"],
+                 "source_digest": source["content_hash"]}]
+    return target, challenge, evidence, span
+
+
+def test_reviewed_revision_roundtrip(projects, tmp_path):
+    store, p, q = projects
+    target, challenge, evidence, span = reviewed_fixture(store, p, q)
+    result = store.revise_from_counterexample(
+        p, target, challenge, statement="Corrected claim",
+        rationale="Reviewed synthetic observation", reviewed_evidence=evidence)
+    current = store.recall(p, "target", 1)
+    asset = current["context"][0]
+    assert result["revision"] == 2
+    assert asset["revision_lineage"]["parent"] == target
+    assert asset["evidence"] == [reference(challenge), evidence[0]["reference"]]
+    assert asset["evidence_details"][1]["status"] == "registered_local_span"
+    assert current["conflicts"][0]["status"] == "target_revised"
+    bundle = passport(store, p, asset_ids=["target", "challenge"],
+                      evidence_ids=[span["id"]])
+    other = MemoryDB(str(tmp_path / "reviewed-target.db"))
+    try:
+        dest = other.create_project("synthetic-destination")["id"]
+        remote = CognitiveStore(other)
+        import_passport(remote, dest, bundle, expected_digest=bundle["digest"])
+        assert remote.recall(dest, "target", 1) == current
+    finally:
+        other.close()
+
+
+@pytest.mark.parametrize("failure", ["stale_target", "stale_challenger", "wrong_digest",
+                                    "foreign", "damaged", "constraint", "unlinked",
+                                    "changed_source", "no_change"])
+def test_reviewed_revision_fails_closed(projects, failure):
+    store, p, q = projects
+    target, challenge, evidence, span = reviewed_fixture(
+        store, p, q, foreign=failure == "foreign",
+        kind="constraint" if failure == "constraint" else "method")
+    if failure == "stale_target":
+        put(store, p, "target", "New claim", rev=1)
+    elif failure == "stale_challenger":
+        put(store, p, "challenge", "New dispute", kind="counterexample", rev=1)
+    elif failure == "wrong_digest":
+        target = dict(target, digest="0" * 64)
+    elif failure == "unlinked":
+        challenge = put(store, p, "challenge", "Unlinked dispute",
+                        kind="counterexample", refs=[evidence[0]["reference"]], rev=1)
+    elif failure == "damaged":
+        with store.db.conn:
+            store.db.conn.execute("UPDATE evidence_spans SET quoted_text=? WHERE id=?",
+                                  ("Changed observation", span["id"]))
+    elif failure == "changed_source":
+        with store.db.conn:
+            store.db.conn.execute("UPDATE provenance_sources SET content_hash=? WHERE id=?",
+                                  ("0" * 64, span["source_id"]))
+    before = passport(store, p, asset_ids=["target", "challenge"])
+    with pytest.raises(ValueError):
+        store.revise_from_counterexample(
+            p, target, challenge,
+            statement="Original claim" if failure == "no_change" else "Corrected claim",
+            rationale="Synthetic rationale", reviewed_evidence=evidence)
+    assert not store.db.conn.in_transaction
+    assert passport(store, p, asset_ids=["target", "challenge"]) == before
