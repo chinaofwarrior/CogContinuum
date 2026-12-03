@@ -642,3 +642,85 @@ def test_behavior_rejects_bad_or_duplicate_oracles_and_unknown_responses():
         evaluate_behavior([good], {"unknown": "Synthetic private response"})
     with pytest.raises(ValueError):
         evaluate_behavior([], {})
+
+
+def test_paired_behavior_separates_answer_gain_from_citation_access():
+    from memory_server.cognitive_replay import BehaviorCase, compare_behavior
+
+    ident = ("synthetic-asset", 2, "a" * 64)
+    cases = [
+        BehaviorCase("shared", "understanding", "A", "explain", (ident,)),
+        BehaviorCase("improved", "application", "B", "apply", (ident,)),
+        BehaviorCase("regressed", "application", "B", "apply", (ident,)),
+        BehaviorCase("neither", "correction", "C", "revise", (ident,)),
+        BehaviorCase("abstain", "generalization", "D", "abstain", ()),
+    ]
+    baseline = {
+        "shared": _behavior_wire("shared", "A", "explain", ()),
+        "improved": _behavior_wire("improved", "A", "apply", ()),
+        "regressed": _behavior_wire("regressed", "B", "apply", (ident,)),
+        "abstain": _behavior_wire("abstain", "D", "abstain", ()),
+    }
+    inherited = {
+        "shared": _behavior_wire("shared", "A", "explain", (ident,)),
+        "improved": _behavior_wire("improved", "B", "apply", (ident,)),
+        "regressed": _behavior_wire("regressed", "A", "apply", (ident,)),
+        "neither": '{"private":"Synthetic private content"',
+        "abstain": _behavior_wire("abstain", "D", "abstain", ()),
+    }
+    report = compare_behavior(iter(cases), baseline, inherited)
+    assert report["scope"] == "local_supplied_paired_behavior_only"
+    assert report["overall"]["cases"] == 5
+    m = report["overall"]["metrics"]
+    assert m["answer_decision"] == {
+        "both_pass": 2, "baseline_only": 1, "inherited_only": 1,
+        "neither_pass": 1, "baseline_passed": 3, "inherited_passed": 3,
+        "baseline_rate": .6, "inherited_rate": .6, "delta_rate": 0.,
+    }
+    assert m["citations_exact"]["delta_rate"] == pytest.approx(.4)
+    assert m["full_exact"]["delta_rate"] == pytest.approx(.2)
+    assert m["response_valid"]["neither_pass"] == 1
+    assert m["response_valid"]["both_pass"] == 4
+    assert report["dimensions"]["application"]["metrics"]["answer_decision"]["delta_rate"] == 0
+    assert report["dimensions"]["understanding"]["metrics"]["answer_decision"]["delta_rate"] == 0
+    assert report["dimensions"]["understanding"]["metrics"]["citations_exact"]["delta_rate"] == 1
+    for group in (report["overall"], *report["dimensions"].values()):
+        for counts in group["metrics"].values():
+            assert sum(counts[k] for k in ("both_pass", "baseline_only",
+                                           "inherited_only", "neither_pass")) == group["cases"]
+    serialized = json.dumps(report)
+    for private in ("Synthetic private content", "synthetic-asset", ident[2],
+                    "shared", "regressed", "improved"):
+        assert private not in serialized
+
+
+def test_paired_behavior_retains_missing_and_invalid_responses_in_denominator():
+    from memory_server.cognitive_replay import BehaviorCase, compare_behavior
+
+    cases = [BehaviorCase("trial", "application", "A", "apply", ())]
+    raw = _behavior_wire("trial", "A", "apply", ())
+    report = compare_behavior(cases, {}, {"trial": raw})
+    for counts in report["overall"]["metrics"].values():
+        assert counts["inherited_only"] == 1
+        assert counts["delta_rate"] == 1
+    report = compare_behavior(cases, {"trial": raw}, {"trial": "malformed"})
+    for counts in report["overall"]["metrics"].values():
+        assert counts["baseline_only"] == 1
+        assert counts["delta_rate"] == -1
+    report = compare_behavior(cases, {}, {})
+    for counts in report["overall"]["metrics"].values():
+        assert counts["neither_pass"] == 1
+        assert counts["baseline_rate"] == counts["inherited_rate"] == 0
+
+
+@pytest.mark.parametrize("side", ["baseline", "inherited"])
+def test_paired_behavior_rejects_unknown_case_on_either_side(side):
+    from memory_server.cognitive_replay import BehaviorCase, compare_behavior
+
+    cases = [BehaviorCase("trial", "application", "A", "apply", ())]
+    invalid = {"unknown": "Synthetic private response"}
+    with pytest.raises(ValueError, match="Unexpected behavior response case"):
+        compare_behavior(cases, invalid if side == "baseline" else {},
+                         invalid if side == "inherited" else {})
+    with pytest.raises(ValueError):
+        compare_behavior([], {}, {})
