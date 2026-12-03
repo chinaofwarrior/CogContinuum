@@ -465,3 +465,69 @@ def test_dependency_network_rejects_invalid_bounds_and_protects_transactions(pro
         store.dependency_network(p, reference(root))
     assert not conn.in_transaction
     assert store.dependency_network(q, reference(root)) is None
+
+
+@pytest.mark.parametrize("replacement", [None, "quote", "source", "damaged"])
+def test_incremental_passport_evidence_first_respects_review(projects, tmp_path, replacement):
+    from hashlib import sha256
+    from memory_server.cognitive_continuity import digest
+    store, p, q = projects
+    target, challenge, evidence, span = reviewed_fixture(store, p, q)
+    reviewed = store.revise_from_counterexample(
+        p, target, challenge, statement="Corrected claim",
+        rationale="Reviewed synthetic observation", reviewed_evidence=evidence)
+    put(store, p, "target", "Later claim", rev=2)
+    history = passport(store, p, asset_ids=["target"])
+    first = passport(store, p, asset_ids=["challenge"], evidence_ids=[span["id"]])
+    item = first["payload"]["evidence"][0]
+    if replacement == "quote":
+        item["quoted_text"] = "Different synthetic observation"
+        item["span_digest"] = sha256(item["quoted_text"].encode()).hexdigest()
+    elif replacement == "source":
+        item["source_digest"] = "0" * 64
+    first["digest"] = digest(first["payload"])
+    other = MemoryDB(str(tmp_path / "evidence-first.db"))
+    try:
+        dest = other.create_project("synthetic-destination")["id"]
+        remote = CognitiveStore(other)
+        import_passport(remote, dest, first, expected_digest=first["digest"])
+        if replacement == "damaged":
+            with other.conn:
+                other.conn.execute(
+                    "UPDATE evidence_spans SET quoted_text=? WHERE id=?",
+                    ("Damaged synthetic observation", span["id"]))
+        before = tuple(tuple(r) for r in other.conn.execute(
+            "SELECT * FROM evidence_spans ORDER BY id"))
+        if replacement is None:
+            result = import_passport(remote, dest, history, expected_digest=history["digest"])
+            assert result["inserted"] == 3
+            assert remote.recall_revision(dest, reference(reviewed))[
+                "asset"]["evidence_details"][1]["status"] == "registered_local_span"
+            assert import_passport(remote, dest, history,
+                                   expected_digest=history["digest"])["unchanged"] == 3
+        else:
+            with pytest.raises(ValueError, match="conflicts with destination evidence"):
+                import_passport(remote, dest, history, expected_digest=history["digest"])
+            assert remote.recall_revision(dest, reference(target)) is None
+            assert remote.recall_revision(dest, reference(reviewed)) is None
+            assert remote.recall(dest, "target", 1)["context"] == []
+            assert not other.conn.in_transaction
+        assert before == tuple(tuple(r) for r in other.conn.execute(
+            "SELECT * FROM evidence_spans ORDER BY id"))
+        assert passport(remote, dest, asset_ids=["challenge"])["payload"]["assets"] == first["payload"]["assets"]
+    finally:
+        other.close()
+
+
+def test_passport_history_only_does_not_resolve_foreign_pinned_evidence(projects):
+    store, p, q = projects
+    target, challenge, evidence, span = reviewed_fixture(store, p, q)
+    reviewed = store.revise_from_counterexample(
+        p, target, challenge, statement="Corrected claim",
+        rationale="Reviewed synthetic observation", reviewed_evidence=evidence)
+    history = passport(store, p, asset_ids=["target"])
+    assert import_passport(store, q, history,
+                           expected_digest=history["digest"])["inserted"] == 2
+    detail = store.recall_revision(q, reference(reviewed))["asset"]["evidence_details"][1]
+    assert detail["status"] == "unresolved"
+    assert set(detail) == {"reference", "status"}
