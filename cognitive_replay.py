@@ -476,3 +476,117 @@ def evaluate_replay(store, project_id, cases):
     passed = sum(r["passed"] for r in results)
     return {"scope": "local_structural_compiler_only", "cases": len(results),
             "passed": passed, "failed": len(results) - passed, "results": results}
+
+
+# A separate, externally observed behavior oracle. Unlike structural replay,
+# this scores caller-supplied model answers, never the compiler's own output.
+_BEHAVIOR_DIMENSIONS = ("understanding", "application", "correction", "generalization")
+_BEHAVIOR_DECISIONS = ("explain", "apply", "revise", "abstain")
+_BEHAVIOR_KEYS = {"case_id", "choice", "decision", "citations"}
+
+
+@dataclass(frozen=True)
+class BehaviorCase:
+    case_id: str
+    dimension: str
+    expected_choice: str
+    expected_decision: str
+    # Independently authored exact (asset_id, revision, digest) identities.
+    expected_citations: tuple
+    max_bytes: int = 16384
+
+
+def _behavior_label(value):
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", value) is not None
+
+
+def _behavior_identity(item):
+    return _identity_shape(item) and _behavior_label(item["asset_id"])
+
+
+def _behavior_oracle(case):
+    if (not isinstance(case, BehaviorCase)
+            or not _behavior_label(case.case_id)
+            or case.dimension not in _BEHAVIOR_DIMENSIONS
+            or not _behavior_label(case.expected_choice)
+            or case.expected_decision not in _BEHAVIOR_DECISIONS
+            or type(case.max_bytes) is not int or not 1 <= case.max_bytes <= 1048576
+            or not isinstance(case.expected_citations, tuple)):
+        raise ValueError("Invalid behavior oracle")
+    for identity in case.expected_citations:
+        if (not isinstance(identity, tuple) or len(identity) != 3
+                or not _behavior_identity(dict(zip(("asset_id", "revision", "digest"), identity)))):
+            raise ValueError("Invalid behavior oracle citation")
+    expected = set(case.expected_citations)
+    if len(expected) != len(case.expected_citations):
+        raise ValueError("Duplicate behavior oracle citation")
+    return expected
+
+
+def _evaluate_behavior_case(case, expected, raw):
+    report = {"case_id": case.case_id, "dimension": case.dimension,
+              "passed": False, "checks": {"response_present": raw is not None,
+                                           "response_valid": False}}
+    if raw is None:
+        return report
+    try:
+        if (not isinstance(raw, str) or len(raw) > case.max_bytes
+                or len(raw.encode("utf-8")) > case.max_bytes):
+            return report
+        data = _strict_json(raw)
+        if (not isinstance(data, dict) or set(data) != _BEHAVIOR_KEYS
+                or data["case_id"] != case.case_id
+                or not _behavior_label(data["choice"])
+                or data["decision"] not in _BEHAVIOR_DECISIONS
+                or not isinstance(data["citations"], list)
+                or not all(_behavior_identity(c) for c in data["citations"])):
+            return report
+        observed = {_identity(c) for c in data["citations"]}
+        if len(observed) != len(data["citations"]):
+            return report
+    except (ValueError, TypeError, RecursionError, OverflowError):
+        # Do not include model output, citation identities or exception text.
+        return report
+    report["checks"].update(
+        response_valid=True,
+        choice_exact=data["choice"] == case.expected_choice,
+        decision_exact=data["decision"] == case.expected_decision,
+        citations_exact=observed == expected,
+    )
+    report["citation_scores"] = _scores(expected, observed)
+    report["passed"] = all(report["checks"].values())
+    return report
+
+
+def evaluate_behavior(cases, responses):
+    """Score independent structured-answer oracles against supplied responses.
+
+    The trusted host supplies synthetic or separately authorized prompts and
+    answer options to a model, then passes its raw JSON response by case ID.
+    Missing, malformed or incorrect responses fail; unknown cases are rejected.
+    No retrieval, model call, transmission, write or authorization is performed.
+    Exact choices/decisions/citations are measured, not free-text semantics,
+    model provenance, or proof that a model actually used its context.
+    """
+    cases = tuple(cases)
+    if not cases or not isinstance(responses, dict):
+        raise ValueError("Nonempty behavior cases and response mapping required")
+    expected = {}
+    for case in cases:
+        citations = _behavior_oracle(case)
+        if case.case_id in expected:
+            raise ValueError("Duplicate behavior case identity")
+        expected[case.case_id] = citations
+    if set(responses) - set(expected):
+        raise ValueError("Unexpected behavior response case")
+    results = [_evaluate_behavior_case(c, expected[c.case_id], responses.get(c.case_id))
+               for c in cases]
+    dimensions = {}
+    for result in results:
+        count = dimensions.setdefault(result["dimension"], {"cases": 0, "passed": 0, "failed": 0})
+        count["cases"] += 1
+        count["passed" if result["passed"] else "failed"] += 1
+    passed = sum(result["passed"] for result in results)
+    return {"scope": "local_supplied_structured_behavior_only", "cases": len(results),
+            "passed": passed, "failed": len(results) - passed,
+            "dimensions": dimensions, "results": results}
