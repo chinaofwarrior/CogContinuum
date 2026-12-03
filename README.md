@@ -196,3 +196,26 @@ clients, or protection against another process with the same OS rights.
 After approval, local copies cannot be remotely revoked. Cancel before
 approval to deny the operation. A digest is not proof of source identity
 or evidence truth. No network transfer is performed by this command.
+
+
+### Optional referenced evidence (Passport v2)
+
+The default export remains v1 (asset histories and reference strings only).
+To include a quotation, add `--evidence-id SPAN_ID` to the export command;
+repeat for each explicitly selected span. Every selected span must be
+referenced by a selected asset revision, belong to the source project and
+pass the stored quote digest check. The preview and approval cover the
+quotation, locator, source URI, version and digests as well as all revisions.
+Inspect URI and locator values for sensitive data before approving.
+
+V2 import retains asset revision digests and exact span/source IDs, in the
+same transaction as the asset histories. It never overwrites existing rows.
+Use a separate destination database: any ID collision with a different
+project or different stored contents aborts the entire import. Existing v1
+bundles remain supported. Other references may remain unresolved.
+
+Only explicitly selected quotation records and minimal source descriptors
+are included, not arbitrary source metadata, full documents, memory stamps
+or conflict review decisions. Newly imported sources start with zero source
+trust; transport does not establish source authenticity, claim entailment
+or permission for onward transfer.
