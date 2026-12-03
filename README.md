@@ -123,9 +123,11 @@ Export history without that evidence rather than substituting a new span.
 Incremental v2 imports also check incoming spans against every verified
 revision in the destination project, including superseded revisions and
 histories omitted from the incoming bundle. A mismatch rolls back the
-whole import. History-only transfers still preserve references without
-asserting that locally registered evidence matches them. This check does
-not inspect other projects or grant trust to imported evidence.
+whole import. History-only transfers (v1 or v2) also check incoming pinned references
+against already registered spans in the destination project, even for
+superseded revisions. A mismatch or damaged local quote rolls back the
+entire import; missing or foreign spans remain unresolved. Neither check
+inspects other projects' evidence or grants trust to imported evidence.
 Earlier unpinned histories remain readable but cannot retroactively prove
 which digests were reviewed. Constraints must use the separate existing
 explicit record path.
