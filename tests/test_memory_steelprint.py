@@ -502,7 +502,8 @@ def test_new_memory_revision_does_not_inherit_conflict_resolution(tmp_path):
     db.close()
 
 
-def test_legacy_steelprint_schema_migrates_existing_rows(tmp_path):
+@pytest.mark.parametrize("stale", [False, True])
+def test_legacy_steelprint_schema_migrates_existing_rows(tmp_path, stale):
     from memory_server.steelprint import _hash
 
     db, project, service, source, evidence = _setup(tmp_path)
@@ -541,11 +542,22 @@ def test_legacy_steelprint_schema_migrates_existing_rows(tmp_path):
             db.conn.execute(f"INSERT INTO {table} ({names}) SELECT {names} FROM old_{table}")
             db.conn.execute(f"DROP TABLE old_{table}")
         db.conn.execute("DROP TRIGGER trg_steelprint_memory_revision")
+        if stale:
+            db.conn.execute("UPDATE memories SET content=? WHERE id=?",
+                            ("Changed before migration.", a["id"]))
     db.close()
     db = MemoryDB(db_path)
     service = MemorySteelprint(db)
-    assert service.list_conflicts(pid)[0]["id"] == old["id"]
-    assert len(service.get_memory_steelprint(a["id"])["evidence"]) == 1
+    if stale:
+        assert not service.list_conflicts(pid)
+        assert not service.get_memory_steelprint(a["id"])["evidence"]
+        service.stamp_memory(a["id"], [evidence["id"]],
+            claim_subject="remote access", claim_predicate="state", claim_object="enabled")
+        assert service.get_memory_steelprint(a["id"])["evidence"][0]["memory_revision"] == 1
+        assert service.list_conflicts(pid)[0]["id"] != old["id"]
+    else:
+        assert service.list_conflicts(pid)[0]["id"] == old["id"]
+        assert len(service.get_memory_steelprint(a["id"])["evidence"]) == 1
     assert not db.conn.execute("PRAGMA foreign_key_check").fetchall()
     db.update_memory(a["id"], content="Revised remote access rule.")
     assert not service.list_conflicts(pid)
