@@ -286,6 +286,22 @@ def import_passport(store, project_id, bundle, *, expected_digest):
             )
             inserted += 1
         if "evidence" in snapshot["payload"]:
+            items = snapshot["payload"]["evidence"]
+            if items:
+                # An incremental transfer must also respect pins in histories
+                # already present at the destination, not only in this bundle.
+                # Read verified history in the same write transaction, including
+                # historical revisions and the assets just appended above.
+                revisions = {}
+                _verified_history(conn, project_id, revision_index=revisions)
+                pins = _pinned_digests(
+                    {"payload": asset} for asset in revisions.values())
+                for item in items:
+                    key = item["id"]
+                    if key in pins and pins[key] != {
+                        (item["span_digest"], item["source_digest"])
+                    }:
+                        raise ValueError("Passport evidence conflicts with destination reviewed revision")
             summary["evidence_inserted"] = _import_evidence(
-                conn, project_id, snapshot["payload"]["evidence"])
+                conn, project_id, items)
     return {**summary, "inserted": inserted, "unchanged": unchanged}

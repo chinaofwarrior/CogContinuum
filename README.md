@@ -79,6 +79,12 @@ pins without transferring the evidence. For v2, selected evidence must
 match every pin for that ID in the exported histories; conflicting
 historical pins cannot be represented by a single current evidence row.
 Export history without that evidence rather than substituting a new span.
+Incremental v2 imports also check incoming spans against every verified
+revision in the destination project, including superseded revisions and
+histories omitted from the incoming bundle. A mismatch rolls back the
+whole import. History-only transfers still preserve references without
+asserting that locally registered evidence matches them. This check does
+not inspect other projects or grant trust to imported evidence.
 Earlier unpinned histories remain readable but cannot retroactively prove
 which digests were reviewed. Constraints must use the separate existing
 explicit record path.
