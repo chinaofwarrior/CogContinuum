@@ -102,6 +102,16 @@ propagate. Run on a quiescent fixture. Use non-sensitive case labels: the
 report contains those labels, counts and booleans, not retrieved texts or
 asset identities.
 
+Replay also checks the evidence projection for each included asset: one
+ordered detail per original reference, no extra source fields, and valid
+local span identities and digest shapes. For an independent evidence oracle,
+set `ReplayCase.evidence` to an ordered tuple of `(asset identity, reference,
+status, span ID or None, span digest or None, source digest or None)` entries,
+following constraints then optional context and their original reference order.
+Use `None` to omit exact evidence comparison; projection checks still run.
+A local span match is not source authentication or semantic support. Reports
+contain no evidence identifiers or quotations.
+
 Synthetic tests exercise migration between separate SQLite databases,
 both compilation formats, stale revisions, missing conflicts, omitted
 assets, foreign project exclusion and refusal behavior. This is structural

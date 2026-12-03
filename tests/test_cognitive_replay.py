@@ -108,3 +108,77 @@ def test_invalid_or_duplicate_cases_and_unexpected_errors_are_not_passes(migrate
         evaluate_replay(store, p, [case, case])
     with pytest.raises(ValueError):
         evaluate_replay(store, "missing-project", [case])
+
+
+@pytest.mark.parametrize("fmt", ["json", "chat_messages"])
+def test_v2_evidence_replay_after_migration_and_damage(tmp_path, fmt):
+    from hashlib import sha256
+    from memory_server.steelprint import MemorySteelprint
+
+    source_db = MemoryDB(str(tmp_path / "v2-source.db"))
+    dest_db = MemoryDB(str(tmp_path / "v2-destination.db"))
+    try:
+        source, dest = CognitiveStore(source_db), CognitiveStore(dest_db)
+        p = source_db.create_project("synthetic-source")["id"]
+        q = dest_db.create_project("synthetic-target")["id"]
+        steel = MemorySteelprint(source_db)
+        doc = "Synthetic source content"
+        quote = "Synthetic evidence quotation"
+        provenance = steel.register_source(p, "synthetic://replay", content=doc)
+        span = steel.add_evidence(provenance["id"], quote, locator="synthetic locator")
+        omitted = steel.add_evidence(provenance["id"], "Synthetic omitted quote")
+        ref = "steelprint:" + span["id"]
+        omitted_ref = "steelprint:" + omitted["id"]
+        asset = source.put(p, "rule", "constraint", "Synthetic rule", "Synthetic rationale",
+                           [ref, omitted_ref])
+        aid = identity(asset)
+        bundle = passport(source, p, asset_ids=["rule"], evidence_ids=[span["id"]])
+        import_passport(dest, q, bundle, expected_digest=bundle["digest"])
+        unresolved = (aid, omitted_ref, "unresolved", None, None, None)
+        registered = (aid, ref, "registered_local_span", span["id"],
+                      sha256(quote.encode()).hexdigest(), sha256(doc.encode()).hexdigest())
+        good = ReplayCase("good", "rule", (aid,), (), (), output_format=fmt,
+                          evidence=(registered, unresolved))
+        wrong = ReplayCase("wrong", "rule", (aid,), (), (), output_format=fmt,
+                           evidence=(unresolved, registered))
+        report = evaluate_replay(dest, q, [good, wrong])
+        assert report["passed"] == 1 and report["failed"] == 1
+        assert not report["results"][1]["checks"]["evidence_exact"]
+        for secret in (quote, span["id"], omitted["id"], "synthetic://replay", "synthetic locator"):
+            assert secret not in json.dumps(report)
+        with dest_db.conn:
+            dest_db.conn.execute("UPDATE evidence_spans SET quoted_text=? WHERE id=?",
+                                 ("Synthetic damaged quote", span["id"]))
+        damaged = (aid, ref, "integrity_mismatch", None, None, None)
+        changed = ReplayCase("changed", "rule", (aid,), (), (), output_format=fmt,
+                             evidence=(damaged, unresolved))
+        report = evaluate_replay(dest, q, [good, changed])
+        assert report["passed"] == 1 and report["failed"] == 1
+        assert not report["results"][0]["checks"]["evidence_exact"]
+    finally:
+        source_db.close()
+        dest_db.close()
+
+
+def test_replay_rejects_extra_evidence_metadata_even_when_compiler_is_deterministic(migrated, monkeypatch):
+    import hashlib
+    import memory_server.cognitive_replay as replay
+
+    store, p, rule, _, current, conflict = migrated
+    original = replay.compile_context
+
+    def contaminated(*args, **kwargs):
+        result = original(*args, **kwargs)
+        data = json.loads(result["serialized_context"])
+        data["constraints"][0]["evidence_details"][0]["quoted_text"] = "Synthetic forbidden metadata"
+        raw = json.dumps(data).encode("utf-8")
+        return {**result, "serialized_context": raw.decode(), "bytes": len(raw),
+                "digest": hashlib.sha256(raw).hexdigest()}
+
+    monkeypatch.setattr(replay, "compile_context", contaminated)
+    report = evaluate_replay(store, p, [ReplayCase("privacy", "target", (rule,), (current,), (conflict,))])
+    assert report["failed"] == 1
+    checks = report["results"][0]["checks"]
+    assert checks["deterministic"] and checks["asset_digests"]
+    assert not checks["evidence_projection"]
+    assert "Synthetic forbidden metadata" not in json.dumps(report)

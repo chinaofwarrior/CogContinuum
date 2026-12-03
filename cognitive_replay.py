@@ -25,6 +25,9 @@ class ReplayCase:
     candidate_limit: int = 100
     output_format: str = "json"
     expected_refusal: str | None = None
+    # Optional independent oracle: ordered (asset identity, reference, status,
+    # span ID, span digest, source digest) tuples, including unresolved refs.
+    evidence: tuple | None = None
 
 
 def _identity(asset):
@@ -40,6 +43,48 @@ def _conflict_key(notice):
 def _asset_digest_matches(asset):
     payload = {key: asset[key] for key in ("kind", "statement", "rationale", "evidence")}
     return digest([asset["asset_id"], asset["revision"], payload]) == asset["digest"]
+
+
+_EVIDENCE_KEYS = {"reference", "status", "span_id", "span_digest", "source_digest"}
+
+
+def _evidence_key(asset, detail):
+    return (_identity(asset), detail["reference"], detail["status"],
+            detail.get("span_id"), detail.get("span_digest"), detail.get("source_digest"))
+
+
+def _evidence_checks(assets, expected):
+    # Validate the actual serialized context, not a second retrieval. No
+    # quotation, URI, locator, or extra source metadata may cross this boundary.
+    observed = []
+    shape = True
+    for asset in assets:
+        details = asset.get("evidence_details")
+        if not isinstance(details, list) or len(details) != len(asset["evidence"]):
+            shape = False
+            continue
+        for ref, detail in zip(asset["evidence"], details):
+            if not isinstance(detail, dict) or detail.get("reference") != ref:
+                shape = False
+                continue
+            status = detail.get("status")
+            if status == "registered_local_span":
+                valid = (set(detail) == _EVIDENCE_KEYS
+                         and detail["span_id"] == ref.removeprefix("steelprint:")
+                         and all(isinstance(detail[k], str) and len(detail[k]) == 64
+                                 and all(ch in "0123456789abcdef" for ch in detail[k])
+                                 for k in ("span_digest", "source_digest")))
+            else:
+                valid = (status in ("unresolved", "integrity_mismatch")
+                         and set(detail) == {"reference", "status"})
+            if not valid:
+                shape = False
+                continue
+            observed.append(_evidence_key(asset, detail))
+    checks = {"evidence_projection": shape}
+    if expected is not None:
+        checks["evidence_exact"] = tuple(observed) == expected
+    return checks
 
 
 def _scores(expected, observed):
@@ -98,6 +143,7 @@ def _evaluate_case(store, project_id, case):
         "byte_budget_and_digest": len(raw) == result["bytes"] <= case.max_bytes
                                   and hashlib.sha256(raw).hexdigest() == result["digest"],
         "deterministic": result == compile_context(store, project_id, case.task, **kwargs),
+        **_evidence_checks(all_assets, case.evidence),
     }
     return {"case_id": case.case_id, "passed": all(checks.values()), "refusal": None,
             "checks": checks, "constraints": _scores(expected_required, observed_required),
@@ -117,7 +163,8 @@ def evaluate_replay(store, project_id, cases):
     if not cases or not all(isinstance(c, ReplayCase) for c in cases):
         raise ValueError("Nonempty ReplayCase sequence required")
     if any(not isinstance(c.case_id, str) or not c.case_id.strip()
-           or c.expected_refusal not in (None, "budget", "integrity") for c in cases):
+           or c.expected_refusal not in (None, "budget", "integrity")
+           or (c.evidence is not None and not isinstance(c.evidence, tuple)) for c in cases):
         raise ValueError("Invalid replay case")
     if len({c.case_id for c in cases}) != len(cases):
         raise ValueError("Duplicate replay case identity")
