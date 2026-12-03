@@ -166,6 +166,19 @@ def _revision_identity(asset):
     return {key: asset[key] for key in ("asset_id", "revision", "digest")}
 
 
+def _resolve_cognitive_reference(ref, revision_index):
+    if not isinstance(ref, str):
+        return None
+    match = _COGNITIVE_REF.fullmatch(ref)
+    if not match:
+        return None
+    key, revision, expected = match.groups()
+    candidate = revision_index.get((key, int(revision)))
+    if candidate is not None and hmac.compare_digest(candidate["digest"], expected):
+        return candidate
+    return None
+
+
 def _declared_conflicts(assets, revision_index, selected_ids):
     """Expose relevant explicit challenges without overriding any cognition.
 
@@ -181,14 +194,9 @@ def _declared_conflicts(assets, revision_index, selected_ids):
         for ref in sorted(set(challenger["evidence"])):
             if not ref.startswith("cognitive:"):
                 continue
-            match = _COGNITIVE_REF.fullmatch(ref)
-            target = None
-            if match:
-                key, revision, expected = match.groups()
-                candidate = revision_index.get((key, int(revision)))
-                if (key != challenger["asset_id"] and candidate is not None
-                        and hmac.compare_digest(candidate["digest"], expected)):
-                    target = candidate
+            target = _resolve_cognitive_reference(ref, revision_index)
+            if target is not None and target["asset_id"] == challenger["asset_id"]:
+                target = None
             if target is None:
                 if challenger["asset_id"] in selected_ids:
                     notices.append({"challenger": _revision_identity(challenger),
@@ -324,6 +332,46 @@ class CognitiveStore:
             conn.execute("INSERT INTO cognitive_revisions VALUES (?,?,?,?,?)",
                          (project_id, key, revision, canonical(fields), digest))
         return dict(asset_id=key, revision=revision, digest=digest)
+
+    def recall_revision(self, project_id, reference):
+        """Read an exact revision and its direct dependency identities locally.
+
+        Trusted host must authorize project access. No automatic traversal,
+        substitution of the latest revision, or remote permission is implied.
+        Missing, malformed and digest-mismatched references return None.
+        Integrity failures in stored histories propagate instead.
+        """
+        if not isinstance(reference, str) or not _COGNITIVE_REF.fullmatch(reference):
+            return None
+        self._init()
+        conn = self.db.conn
+        with conn:
+            conn.execute("BEGIN")
+            index = {}
+            latest = _verified_history(conn, project_id, revision_index=index)
+            asset = _resolve_cognitive_reference(reference, index)
+            if asset is None:
+                return None
+            dependencies = []
+            for ref in asset["evidence"]:
+                if not ref.startswith("cognitive:"):
+                    continue
+                target = _resolve_cognitive_reference(ref, index)
+                detail = {"reference": ref, "status": "unresolved"}
+                if target is not None and _revision_identity(target) != _revision_identity(asset):
+                    current = latest[target["asset_id"]]
+                    detail.update(
+                        status=("current" if target["revision"] == current["revision"]
+                                else "superseded"),
+                        target=_revision_identity(target),
+                        current_target=_revision_identity(current),
+                    )
+                dependencies.append(detail)
+            return {"asset": {**asset,
+                              "revision_lineage": _lineage(asset, index),
+                              "evidence_details": _resolve_evidence(conn, project_id, asset["evidence"])},
+                    "current": _revision_identity(latest[asset["asset_id"]]),
+                    "dependencies": dependencies}
 
     def recall(self, project_id, task, limit=10):
         self._init()
