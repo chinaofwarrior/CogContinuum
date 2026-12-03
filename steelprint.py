@@ -401,7 +401,8 @@ class MemorySteelprint:
     def _conflict_key(item: dict) -> tuple:
         return (item["memory_id_a"], item["memory_id_b"],
                 item["claim_subject"], item["claim_predicate"],
-                item["memory_revision_a"], item["memory_revision_b"])
+                item["memory_revision_a"], item["memory_revision_b"],
+                item["stamp_id_a"], item["stamp_id_b"])
 
     def detect_conflicts(self, project_id: str, memory_id: str | None = None) -> list[dict]:
         with self._conflict_write_transaction():
@@ -416,28 +417,33 @@ class MemorySteelprint:
                 """INSERT OR IGNORE INTO memory_conflicts
                    (id, project_id, memory_id_a, memory_id_b, claim_subject,
                     claim_predicate, severity, explanation, detected_at,
-                    memory_revision_a, memory_revision_b)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                    memory_revision_a, memory_revision_b, stamp_id_a, stamp_id_b)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     _uid(), project_id, item["memory_id_a"], item["memory_id_b"],
                     item["claim_subject"], item["claim_predicate"],
                     item["severity"], item["explanation"], _now(),
                     item["memory_revision_a"], item["memory_revision_b"],
+                    item["stamp_id_a"], item["stamp_id_b"],
                 ),
             )
             detected.append({k: v for k, v in item.items()
-                             if k not in {"evidence_id_a", "evidence_id_b", "stamp_id_a", "stamp_id_b"}})
+                             if k not in {"evidence_id_a", "evidence_id_b"}})
         return detected
 
     def _stored_conflicts(self, project_id: str, status: str) -> list[dict]:
+        # Legacy rows retain their original status, but cannot authorize
+        # or suppress a specific pair. They are available for historical review.
+        condition = "c.stamp_id_a='' AND c.stamp_id_b=''" if status == "legacy" else "c.status=?"
+        params = (project_id,) if status == "legacy" else (project_id, status)
         rows = self.db.conn.execute(
-            """SELECT c.* FROM memory_conflicts c
+            f"""SELECT c.* FROM memory_conflicts c
                JOIN memories ma ON ma.id=c.memory_id_a
                JOIN memories mb ON mb.id=c.memory_id_b
-               WHERE c.project_id=? AND c.status=?
+               WHERE c.project_id=? AND {condition}
                  AND ma.project_id=c.project_id AND mb.project_id=c.project_id
                ORDER BY c.severity DESC, c.detected_at DESC""",
-            (project_id, status),
+            params,
         ).fetchall()
         return [dict(row) for row in rows]
 

@@ -454,10 +454,12 @@ class MemoryDB:
             resolved_at TEXT,
             memory_revision_a INTEGER NOT NULL DEFAULT 0,
             memory_revision_b INTEGER NOT NULL DEFAULT 0,
+            stamp_id_a TEXT NOT NULL DEFAULT '',
+            stamp_id_b TEXT NOT NULL DEFAULT '',
             FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
             FOREIGN KEY (memory_id_a) REFERENCES memories(id) ON DELETE CASCADE,
             FOREIGN KEY (memory_id_b) REFERENCES memories(id) ON DELETE CASCADE,
-            UNIQUE(memory_id_a, memory_id_b, claim_subject, claim_predicate, memory_revision_a, memory_revision_b)
+            UNIQUE(memory_id_a, memory_id_b, claim_subject, claim_predicate, memory_revision_a, memory_revision_b, stamp_id_a, stamp_id_b)
         );
         CREATE INDEX IF NOT EXISTS idx_conflicts_project_status
             ON memory_conflicts(project_id, status, severity DESC);
@@ -932,6 +934,52 @@ class MemoryDB:
                 """)
                 self.conn.execute("DROP TABLE memory_conflicts")
                 self.conn.execute("ALTER TABLE memory_conflicts_v2 RENAME TO memory_conflicts")
+            if "stamp_id_a" not in self._table_columns("memory_conflicts"):
+                # The old key did not identify the evidence pair that was reviewed.
+                # Preserve all old rows/decisions, but never infer their pair.
+                projects = [row[0] for row in self.conn.execute(
+                    "SELECT DISTINCT project_id FROM memory_conflicts"
+                )]
+                self.conn.execute("""CREATE TABLE memory_conflicts_v3 (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            memory_id_a TEXT NOT NULL,
+            memory_id_b TEXT NOT NULL,
+            claim_subject TEXT DEFAULT '',
+            claim_predicate TEXT DEFAULT '',
+            conflict_type TEXT NOT NULL DEFAULT 'contradiction',
+            severity REAL DEFAULT 0.5,
+            explanation TEXT DEFAULT '',
+            status TEXT DEFAULT 'open',
+            detected_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            resolved_at TEXT,
+            memory_revision_a INTEGER NOT NULL DEFAULT 0,
+            memory_revision_b INTEGER NOT NULL DEFAULT 0,
+            stamp_id_a TEXT NOT NULL DEFAULT '',
+            stamp_id_b TEXT NOT NULL DEFAULT '',
+            FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+            FOREIGN KEY (memory_id_a) REFERENCES memories(id) ON DELETE CASCADE,
+            FOREIGN KEY (memory_id_b) REFERENCES memories(id) ON DELETE CASCADE,
+            UNIQUE(memory_id_a, memory_id_b, claim_subject, claim_predicate, memory_revision_a, memory_revision_b, stamp_id_a, stamp_id_b)
+        );""")
+                self.conn.execute("""
+                    INSERT INTO memory_conflicts_v3
+                    (id, project_id, memory_id_a, memory_id_b, claim_subject, claim_predicate,
+                     conflict_type, severity, explanation, status, detected_at, resolved_at,
+                     memory_revision_a, memory_revision_b)
+                    SELECT id, project_id, memory_id_a, memory_id_b, claim_subject, claim_predicate,
+                           conflict_type, severity, explanation, status, detected_at, resolved_at,
+                           memory_revision_a, memory_revision_b
+                    FROM memory_conflicts
+                """)
+                self.conn.execute("DROP TABLE memory_conflicts")
+                self.conn.execute("ALTER TABLE memory_conflicts_v3 RENAME TO memory_conflicts")
+                # Re-evaluate live pairs inside the same migration transaction.
+                # Legacy resolutions remain historical; new pairs start open.
+                from .steelprint import MemorySteelprint
+                service = MemorySteelprint(self)
+                for project_id in projects:
+                    service._detect_conflicts_in_transaction(project_id)
             self.conn.execute("CREATE INDEX IF NOT EXISTS idx_steelprint_memory ON memory_steelprints(memory_id)")
             self.conn.execute("CREATE INDEX IF NOT EXISTS idx_steelprint_claim ON memory_steelprints(claim_subject, claim_predicate)")
             self.conn.execute("CREATE INDEX IF NOT EXISTS idx_conflicts_project_status ON memory_conflicts(project_id, status, severity DESC)")
