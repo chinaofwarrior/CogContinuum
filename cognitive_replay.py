@@ -31,6 +31,9 @@ class ReplayCase:
     evidence: tuple | None = None
     # Ordered (asset identity, parent identity or None, changed fields).
     lineage: tuple | None = None
+    # Opt in to context/2 with an independent ordered oracle:
+    # (declaring identity, reference, status, target identity, current identity).
+    dependencies: tuple | None = None
 
 
 def _identity(asset):
@@ -113,6 +116,42 @@ def _identity_shape(item):
             and all(c in "0123456789abcdef" for c in item["digest"]))
 
 
+def _dependency_checks(assets, expected):
+    observed = []
+    shape = True
+    for asset in assets:
+        refs = [ref for ref in asset["evidence"] if ref.startswith("cognitive:")]
+        details = asset.get("dependencies")
+        if not isinstance(details, list) or len(details) != len(refs):
+            shape = False
+            continue
+        for ref, detail in zip(refs, details):
+            if not isinstance(detail, dict) or detail.get("reference") != ref:
+                shape = False
+                continue
+            status = detail.get("status")
+            if status == "unresolved":
+                valid = set(detail) == {"reference", "status"}
+                target = current = None
+            else:
+                target, current = detail.get("target"), detail.get("current_target")
+                valid = (status in ("current", "superseded")
+                         and set(detail) == {"reference", "status", "target", "current_target"}
+                         and _identity_shape(target) and _identity_shape(current)
+                         and ref == "cognitive:{asset_id}@{revision}:{digest}".format(**target)
+                         and _identity(target) != _identity(asset)
+                         and target["asset_id"] == current["asset_id"]
+                         and (target == current if status == "current"
+                              else target["revision"] < current["revision"]))
+            if not valid:
+                shape = False
+                continue
+            observed.append((_identity(asset), ref, status,
+                             _identity(target) if target else None,
+                             _identity(current) if current else None))
+    return {"dependency_projection": shape, "dependencies_exact": tuple(observed) == expected}
+
+
 def _projection_checks(data, result, case, assets, notices):
     # Independent allowlists: valid digests cannot authorize extra fields.
     envelope = (
@@ -162,11 +201,13 @@ def _projection_checks(data, result, case, assets, notices):
         ):
             conflict_shape = False
     checks = {"context_envelope": envelope,
-              "asset_projection": all(set(a) == _ASSET_KEYS for a in assets),
+              "asset_projection": all(set(a) == (_ASSET_KEYS | {"dependencies"} if case.dependencies is not None else _ASSET_KEYS) for a in assets),
               "lineage_projection": lineage_shape,
               "conflict_projection": conflict_shape}
     if case.lineage is not None:
         checks["lineage_exact"] = tuple(observed) == case.lineage
+    if case.dependencies is not None:
+        checks.update(_dependency_checks(assets, case.dependencies))
     return checks
 
 
@@ -184,6 +225,8 @@ def _scores(expected, observed):
 def _evaluate_case(store, project_id, case):
     kwargs = dict(max_bytes=case.max_bytes, candidate_limit=case.candidate_limit,
                   output_format=case.output_format)
+    if case.dependencies is not None:
+        kwargs["include_dependencies"] = True
     try:
         result = compile_context(store, project_id, case.task, **kwargs)
     except (ContextBudgetError, CognitiveIntegrityError) as exc:
@@ -222,7 +265,7 @@ def _evaluate_case(store, project_id, case):
                                 and all(a["kind"] != "constraint" for a in optional),
         "asset_digests": all(_asset_digest_matches(a) for a in all_assets),
         "charter_exact": data["charter"] == charter(),
-        "format_and_schema": format_valid and data["schema"] == "cogcontinuum/context/1",
+        "format_and_schema": format_valid and data["schema"] == ("cogcontinuum/context/2" if case.dependencies is not None else "cogcontinuum/context/1"),
         "byte_budget_and_digest": len(raw) == result["bytes"] <= case.max_bytes
                                   and hashlib.sha256(raw).hexdigest() == result["digest"],
         "deterministic": result == compile_context(store, project_id, case.task, **kwargs),
@@ -249,7 +292,8 @@ def evaluate_replay(store, project_id, cases):
     if any(not isinstance(c.case_id, str) or not c.case_id.strip()
            or c.expected_refusal not in (None, "budget", "integrity")
            or (c.evidence is not None and not isinstance(c.evidence, tuple))
-           or (c.lineage is not None and not isinstance(c.lineage, tuple)) for c in cases):
+           or (c.lineage is not None and not isinstance(c.lineage, tuple))
+           or (c.dependencies is not None and not isinstance(c.dependencies, tuple)) for c in cases):
         raise ValueError("Invalid replay case")
     if len({c.case_id for c in cases}) != len(cases):
         raise ValueError("Duplicate replay case identity")
