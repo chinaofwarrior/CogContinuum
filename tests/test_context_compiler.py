@@ -304,3 +304,75 @@ def test_transitive_counterexample_exact_scope_and_budget(projects, fmt):
     with pytest.raises(ContextBudgetError):
         compile_context(store, p, "unused", candidate_limit=0,
                         max_bytes=required["bytes"] - 1, **kwargs)
+
+
+@pytest.mark.parametrize("fmt", ["json", "chat_messages"])
+def test_review_context_transitive_missing_pin_and_budget(projects, fmt):
+    store, p, q = projects
+    ref = lambda a: "cognitive:{asset_id}@{revision}:{digest}".format(**a)
+    pin = "steelprint:synthetic-missing@" + "a" * 64 + ":" + "b" * 64
+    base = put(store, p, "base", "Synthetic private premise", refs=[pin, pin])
+    middle = put(store, p, "middle", "Synthetic private intermediate", refs=[ref(base)])
+    root = put(store, p, "consumer", "Synthetic consumer", refs=[ref(middle)])
+    put(store, q, "foreign-challenge", "Synthetic foreign challenge",
+        "counterexample", [ref(base)])
+    put(store, p, "challenge", "Synthetic private counterexample", "counterexample", [ref(base)])
+    kwargs = dict(include_dependencies=True, network_depth=2, output_format=fmt, include_review=True)
+    result = compile_context(store, p, "consumer", **kwargs)
+    payload = decode(result)
+    assert payload["schema"] == "cogcontinuum/context/4"
+    graph = payload["context"][0]["dependency_network"]
+    assert graph == store.dependency_network(p, ref(root), max_depth=2, include_review=True)
+    review = graph["review"]
+    assert review["status"] == "review_required"
+    assert review["semantic_validity"] == "not_assessed"
+    assert review["nodes"][2]["identity"] == base
+    assert review["nodes"][2]["challenge_count"] == 1
+    assert review["nodes"][2]["pinned_evidence"]["unresolved"] == 1
+    assert review["nodes"][2]["reasons"] == ["declared_challenge", "unresolved_pinned_evidence"]
+    for private in (pin, "Synthetic private", "foreign-challenge"):
+        assert private not in result["serialized_context"]
+    previous = decode(compile_context(store, p, "consumer", **{**kwargs, "include_review": False}))
+    assert previous["schema"] == "cogcontinuum/context/3"
+    assert "review" not in previous["context"][0]["dependency_network"]
+    shallow = decode(compile_context(store, p, "consumer", **{**kwargs, "network_depth": 0}))
+    assert shallow["context"][0]["dependency_network"]["review"]["status"] == "review_required"
+    assert compile_context(store, p, "consumer", max_bytes=result["bytes"], **kwargs) == result
+    short = decode(compile_context(store, p, "consumer", max_bytes=result["bytes"] - 1, **kwargs))
+    assert short["context"] == [] and short["conflicts"] == []
+    put(store, p, "rule", "Synthetic required boundary", "constraint", [ref(middle)])
+    required = compile_context(store, p, "unused", candidate_limit=0, **kwargs)
+    with pytest.raises(ContextBudgetError):
+        compile_context(store, p, "unused", candidate_limit=0, max_bytes=required["bytes"] - 1, **kwargs)
+
+
+def test_review_projection_only_accepts_structural_signals(projects, monkeypatch):
+    store, p, _ = projects
+    put(store, p, "root", "Synthetic root")
+    kwargs = dict(include_dependencies=True, network_depth=1, include_review=True)
+    baseline = compile_context(store, p, "root", **kwargs)
+    original = store.recall
+
+    def contaminated(*args, **kw):
+        data = original(*args, **kw)
+        review = data["context"][0]["dependency_network"]["review"]
+        review["private"] = "Synthetic forbidden metadata"
+        review["nodes"][0]["identity"]["private"] = "Synthetic forbidden metadata"
+        review["nodes"][0]["other_evidence"]["private"] = "Synthetic forbidden metadata"
+        return data
+
+    monkeypatch.setattr(store, "recall", contaminated)
+    assert compile_context(store, p, "root", **kwargs) == baseline
+
+    def bad_status(*args, **kw):
+        data = original(*args, **kw)
+        data["context"][0]["dependency_network"]["review"]["status"] = "no_structural_alert"
+        return data
+
+    monkeypatch.setattr(store, "recall", bad_status)
+    with pytest.raises(ValueError, match="Invalid dependency review status"):
+        compile_context(store, p, "root", **kwargs)
+    with pytest.raises(ValueError, match="requires network_depth"):
+        compile_context(store, p, "root", include_review=True)
+    with pytest.raises(ValueError, match="boolean"):
+        compile_context(store, p, "root", **{**kwargs, "include_review": 1})

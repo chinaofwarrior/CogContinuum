@@ -37,6 +37,8 @@ class ReplayCase:
     network_depth: int | None = None
     # Independent ordered (declaring identity, graph dictionary) oracle.
     networks: tuple | None = None
+    # Context/4: each expected graph includes an independently authored review.
+    include_review: bool = False
 
 
 def _identity(asset):
@@ -155,13 +157,63 @@ def _dependency_checks(assets, expected):
     return {"dependency_projection": shape, "dependencies_exact": tuple(observed) == expected}
 
 
+def _review_shape(graph):
+    """Independently verify review metadata, not the compiler's projection."""
+    review = graph.get("review")
+    if (not isinstance(review, dict)
+            or set(review) != {"status", "graph_truncated", "nodes", "semantic_validity"}
+            or review["semantic_validity"] != "not_assessed"
+            or review["graph_truncated"] is not graph["truncated"]
+            or not isinstance(review["nodes"], list)
+            or len(review["nodes"]) != len(graph["nodes"])):
+        return False
+    missing = {_identity(u["source"]): u["count"] for u in graph["unresolved"]}
+    alerts = graph["truncated"]
+    for item, node in zip(review["nodes"], graph["nodes"]):
+        if (not isinstance(item, dict)
+                or set(item) != {"identity", "challenge_count", "unresolved_dependencies",
+                                 "pinned_evidence", "other_evidence", "reasons"}
+                or not _identity_shape(item["identity"]) or item["identity"] != node["identity"]
+                or type(item["challenge_count"]) is not int or item["challenge_count"] < 0
+                or type(item["unresolved_dependencies"]) is not int
+                or item["unresolved_dependencies"] != missing.get(_identity(node["identity"]), 0)):
+            return False
+        for bucket in (item["pinned_evidence"], item["other_evidence"]):
+            if (not isinstance(bucket, dict)
+                    or set(bucket) != {"registered_local_span", "unresolved", "integrity_mismatch"}
+                    or any(type(v) is not int or v < 0 for v in bucket.values())):
+                return False
+        pinned, other = item["pinned_evidence"], item["other_evidence"]
+        reasons = []
+        if node["identity"] != node["current"]:
+            reasons.append("superseded")
+        if item["unresolved_dependencies"]:
+            reasons.append("unresolved_dependency")
+        if item["challenge_count"]:
+            reasons.append("declared_challenge")
+        if pinned["integrity_mismatch"] or other["integrity_mismatch"]:
+            reasons.append("evidence_integrity_mismatch")
+        if pinned["unresolved"]:
+            reasons.append("unresolved_pinned_evidence")
+        if other["unresolved"]:
+            reasons.append("unresolved_other_evidence")
+        if item["reasons"] != reasons:
+            return False
+        alerts = alerts or bool(reasons)
+    return review["status"] == ("review_required" if alerts else "no_structural_alert")
+
+
 def _network_checks(assets, case):
     observed = []
     shape = True
+    review_shape = True
+    keys = {"root", "direction", "nodes", "edges", "unresolved", "truncated"}
+    if case.include_review:
+        keys.add("review")
     for asset in assets:
         graph = asset.get("dependency_network")
         if (not isinstance(graph, dict)
-                or set(graph) != {"root", "direction", "nodes", "edges", "unresolved", "truncated"}
+                or set(graph) != keys
                 or not _identity_shape(graph["root"]) or _identity(graph["root"]) != _identity(asset)
                 or graph["direction"] != "dependencies" or type(graph["truncated"]) is not bool
                 or not all(isinstance(graph[k], list) for k in ("nodes", "edges", "unresolved"))
@@ -213,8 +265,13 @@ def _network_checks(assets, case):
         if not valid:
             shape = False
             continue
+        if case.include_review and not _review_shape(graph):
+            review_shape = False
         observed.append((root, graph))
-    return {"network_projection": shape, "networks_exact": tuple(observed) == case.networks}
+    checks = {"network_projection": shape, "networks_exact": tuple(observed) == case.networks}
+    if case.include_review:
+        checks["review_projection"] = shape and review_shape
+    return checks
 
 
 def _projection_checks(data, result, case, assets, notices):
@@ -299,6 +356,8 @@ def _evaluate_case(store, project_id, case):
         kwargs["include_dependencies"] = True
     if case.network_depth is not None:
         kwargs["network_depth"] = case.network_depth
+    if case.include_review:
+        kwargs["include_review"] = True
     try:
         result = compile_context(store, project_id, case.task, **kwargs)
     except (ContextBudgetError, CognitiveIntegrityError) as exc:
@@ -337,7 +396,7 @@ def _evaluate_case(store, project_id, case):
                                 and all(a["kind"] != "constraint" for a in optional),
         "asset_digests": all(_asset_digest_matches(a) for a in all_assets),
         "charter_exact": data["charter"] == charter(),
-        "format_and_schema": format_valid and data["schema"] == ("cogcontinuum/context/3" if case.network_depth is not None else "cogcontinuum/context/2" if case.dependencies is not None else "cogcontinuum/context/1"),
+        "format_and_schema": format_valid and data["schema"] == ("cogcontinuum/context/4" if case.include_review else "cogcontinuum/context/3" if case.network_depth is not None else "cogcontinuum/context/2" if case.dependencies is not None else "cogcontinuum/context/1"),
         "byte_budget_and_digest": len(raw) == result["bytes"] <= case.max_bytes
                                   and hashlib.sha256(raw).hexdigest() == result["digest"],
         "deterministic": result == compile_context(store, project_id, case.task, **kwargs),
@@ -366,6 +425,8 @@ def evaluate_replay(store, project_id, cases):
            or (c.evidence is not None and not isinstance(c.evidence, tuple))
            or (c.lineage is not None and not isinstance(c.lineage, tuple))
            or (c.dependencies is not None and not isinstance(c.dependencies, tuple))
+           or type(c.include_review) is not bool
+           or (c.include_review and c.network_depth is None)
            or (c.network_depth is None and c.networks is not None)
            or (c.network_depth is not None and (type(c.network_depth) is not int
                or not 0 <= c.network_depth <= 16 or c.dependencies is None

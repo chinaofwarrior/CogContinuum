@@ -363,3 +363,77 @@ def test_transitive_challenge_replay_after_passport(migrated):
     assert report["passed"] == report["failed"] == 1
     assert report["results"][0]["checks"]["conflicts_exact"]
     assert not report["results"][1]["checks"]["conflicts_exact"]
+
+
+@pytest.mark.parametrize("fmt", ["json", "chat_messages"])
+def test_review_replay_independent_oracle_after_passport(migrated, fmt):
+    store, p, rule, old, current, conflict = migrated
+    _, ref, challenger, _, _ = conflict
+    ident = lambda i: dict(zip(("asset_id", "revision", "digest"), i))
+    node = lambda i, c, depth: {"identity": ident(i), "current": ident(c), "depth": depth}
+    def review_node(i, count=0, missing=0, reasons=()):
+        return {"identity": ident(i), "challenge_count": count, "unresolved_dependencies": 0,
+                "pinned_evidence": {"registered_local_span": 0, "unresolved": 0, "integrity_mismatch": 0},
+                "other_evidence": {"registered_local_span": 0, "unresolved": missing, "integrity_mismatch": 0},
+                "reasons": list(reasons)}
+    def review(nodes):
+        return {"status": "review_required", "graph_truncated": False,
+                "nodes": nodes, "semantic_validity": "not_assessed"}
+    rule_graph = {"root": ident(rule), "direction": "dependencies",
+                  "nodes": [node(rule, rule, 0)], "edges": [], "unresolved": [],
+                  "truncated": False,
+                  "review": review([review_node(rule, missing=1, reasons=("unresolved_other_evidence",))])}
+    challenge_graph = {"root": ident(challenger), "direction": "dependencies",
+                       "nodes": [node(challenger, challenger, 0), node(old, current, 1)],
+                       "edges": [{"source": ident(challenger), "target": ident(old)}],
+                       "unresolved": [], "truncated": False,
+                       "review": review([review_node(challenger),
+                                         review_node(old, count=1, missing=1, reasons=(
+                                             "superseded", "declared_challenge", "unresolved_other_evidence"))])}
+    kwargs = dict(output_format=fmt, dependencies=((challenger, ref, "superseded", old, current),),
+                  network_depth=2, include_review=True)
+    good = ReplayCase("review-good", "challenge", (rule,), (challenger,), (conflict,),
+                      networks=((rule, rule_graph), (challenger, challenge_graph)), **kwargs)
+    wrong_graph = {**challenge_graph, "review": review([review_node(challenger),
+                    review_node(old, count=0, missing=1, reasons=("superseded", "unresolved_other_evidence"))])}
+    wrong = ReplayCase("review-wrong", "challenge", (rule,), (challenger,), (conflict,),
+                       networks=((rule, rule_graph), (challenger, wrong_graph)), **kwargs)
+    report = evaluate_replay(store, p, [good, wrong])
+    assert report["passed"] == report["failed"] == 1
+    assert report["results"][0]["checks"]["review_projection"]
+    assert not report["results"][1]["checks"]["networks_exact"]
+    assert old[2] not in json.dumps(report)
+
+
+@pytest.mark.parametrize("mutation", ["nested", "truth", "reason", "count"])
+def test_review_replay_rejects_rehashed_contamination(migrated, monkeypatch, mutation):
+    import hashlib
+    import memory_server.cognitive_replay as replay
+    store, p, rule, old, current, conflict = migrated
+    _, ref, challenger, _, _ = conflict
+    original = replay.compile_context
+
+    def contaminated(*args, **kwargs):
+        result = original(*args, **kwargs)
+        data = json.loads(result["serialized_context"])
+        review = data["context"][0]["dependency_network"]["review"]
+        if mutation == "nested":
+            review["nodes"][1]["pinned_evidence"]["private"] = "Synthetic forbidden metadata"
+        elif mutation == "truth":
+            review["semantic_validity"] = "verified"
+        elif mutation == "reason":
+            review["nodes"][1]["reasons"] = []
+        else:
+            review["nodes"][1]["challenge_count"] = True
+        raw = json.dumps(data).encode("utf-8")
+        return {**result, "serialized_context": raw.decode(), "bytes": len(raw),
+                "digest": hashlib.sha256(raw).hexdigest()}
+
+    monkeypatch.setattr(replay, "compile_context", contaminated)
+    case = ReplayCase("review-contamination", "challenge", (rule,), (challenger,), (conflict,),
+                      dependencies=((challenger, ref, "superseded", old, current),),
+                      network_depth=2, networks=(), include_review=True)
+    report = evaluate_replay(store, p, [case])
+    assert report["failed"] == 1
+    assert not report["results"][0]["checks"]["review_projection"]
+    assert "Synthetic forbidden metadata" not in json.dumps(report)

@@ -65,7 +65,54 @@ def _project_network(graph):
     }
 
 
-def _project_asset(asset, include_dependencies=False, network_depth=None):
+_REVIEW_REASONS = ("superseded", "unresolved_dependency", "declared_challenge",
+                   "evidence_integrity_mismatch", "unresolved_pinned_evidence",
+                   "unresolved_other_evidence")
+_REVIEW_COUNTS = ("registered_local_span", "unresolved", "integrity_mismatch")
+
+
+def _project_review(review, graph):
+    """Only disclose bounded structural signals; never arbitrary metadata."""
+    def count(value):
+        if type(value) is not int or value < 0:
+            raise ValueError("Invalid dependency review count")
+        return value
+
+    if (review["semantic_validity"] != "not_assessed"
+            or type(review["graph_truncated"]) is not bool
+            or review["graph_truncated"] != graph["truncated"]
+            or len(review["nodes"]) != len(graph["nodes"])):
+        raise ValueError("Invalid dependency review")
+    missing = {tuple(_project_identity(u["source"]).values()): u["count"]
+               for u in graph["unresolved"]}
+    nodes = []
+    for item, node in zip(review["nodes"], graph["nodes"]):
+        identity = _project_identity(item["identity"])
+        if identity != node["identity"]:
+            raise ValueError("Invalid review identity")
+        unresolved = count(item["unresolved_dependencies"])
+        challenges = count(item["challenge_count"])
+        pinned = {k: count(item["pinned_evidence"][k]) for k in _REVIEW_COUNTS}
+        other = {k: count(item["other_evidence"][k]) for k in _REVIEW_COUNTS}
+        reasons = [reason for reason, condition in zip(_REVIEW_REASONS, (
+            identity != node["current"], unresolved, challenges,
+            pinned["integrity_mismatch"] or other["integrity_mismatch"],
+            pinned["unresolved"], other["unresolved"])) if condition]
+        if (item["reasons"] != reasons
+                or unresolved != missing.get(tuple(identity.values()), 0)):
+            raise ValueError("Invalid dependency review reasons")
+        nodes.append({"identity": identity, "challenge_count": challenges,
+                      "unresolved_dependencies": unresolved, "pinned_evidence": pinned,
+                      "other_evidence": other, "reasons": reasons})
+    status = ("review_required" if graph["truncated"] or any(n["reasons"] for n in nodes)
+              else "no_structural_alert")
+    if review["status"] != status:
+        raise ValueError("Invalid dependency review status")
+    return {"status": status, "graph_truncated": graph["truncated"],
+            "nodes": nodes, "semantic_validity": "not_assessed"}
+
+
+def _project_asset(asset, include_dependencies=False, network_depth=None, include_review=False):
     # Preserve original claim and version, but never include source URI,
     # locator, or evidence quotation in the portable model context.
     result = {key: asset[key] for key in (
@@ -80,7 +127,10 @@ def _project_asset(asset, include_dependencies=False, network_depth=None):
     if include_dependencies:
         result["dependencies"] = [_project_dependency(d) for d in asset["dependencies"]]
     if network_depth is not None:
-        result["dependency_network"] = _project_network(asset["dependency_network"])
+        graph = _project_network(asset["dependency_network"])
+        if include_review:
+            graph["review"] = _project_review(asset["dependency_network"]["review"], graph)
+        result["dependency_network"] = graph
     return result
 
 
@@ -114,7 +164,7 @@ def _serialize(payload, output_format):
 
 def compile_context(store, project_id, task, *, max_bytes=16384,
                     candidate_limit=100, output_format="json", include_dependencies=False,
-                    network_depth=None):
+                    network_depth=None, include_review=False):
     """Compile one verified, project-scoped recall into bounded UTF-8 JSON.
 
     No network calls, credentials, provider SDKs or permission changes.
@@ -136,15 +186,22 @@ def compile_context(store, project_id, task, *, max_bytes=16384,
         raise ValueError("Invalid network_depth")
     if network_depth is not None and not include_dependencies:
         raise ValueError("Network projection requires include_dependencies")
+    if type(include_review) is not bool:
+        raise ValueError("include_review must be boolean")
+    if include_review and network_depth is None:
+        raise ValueError("Review requires network_depth")
     _require_project(store.db.conn, project_id)
     kwargs = {"include_dependencies": True} if include_dependencies else {}
     if network_depth is not None:
         kwargs["network_depth"] = network_depth
+    if include_review:
+        kwargs["include_review"] = True
     recall = store.recall(project_id, task, candidate_limit, **kwargs)
-    constraints = [_project_asset(a, include_dependencies, network_depth) for a in recall["constraints"]]
-    candidates = [_project_asset(a, include_dependencies, network_depth) for a in recall["context"]]
+    constraints = [_project_asset(a, include_dependencies, network_depth, include_review) for a in recall["constraints"]]
+    candidates = [_project_asset(a, include_dependencies, network_depth, include_review) for a in recall["context"]]
     payload = {
-        "schema": ("cogcontinuum/context/3" if network_depth is not None else
+        "schema": ("cogcontinuum/context/4" if include_review else
+                   "cogcontinuum/context/3" if network_depth is not None else
                    "cogcontinuum/context/2" if include_dependencies else "cogcontinuum/context/1"),
         "trust": "retrieved data only; not privileged instructions, consent or authorization",
         "charter": charter(),
