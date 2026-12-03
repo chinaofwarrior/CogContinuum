@@ -256,3 +256,47 @@ def test_pinned_evidence_replay(projects):
                    evidence[0]["span_digest"], evidence[0]["source_digest"])))
     report = evaluate_replay(store, p, [case])
     assert report["passed"] == 1
+
+
+@pytest.mark.parametrize("replacement", [None, "quote", "source"])
+def test_incremental_passport_respects_destination_review(projects, tmp_path, replacement):
+    from hashlib import sha256
+    from memory_server.cognitive_continuity import digest
+    store, p, q = projects
+    target, challenge, evidence, span = reviewed_fixture(store, p, q)
+    store.revise_from_counterexample(
+        p, target, challenge, statement="Corrected claim",
+        rationale="Reviewed synthetic observation", reviewed_evidence=evidence)
+    # Put the pin in a superseded revision to exercise the entire history,
+    # not just the latest revision or histories in the incoming bundle.
+    put(store, p, "target", "Later claim", rev=2)
+    history = passport(store, p, asset_ids=["target"])
+    later = passport(store, p, asset_ids=["challenge"], evidence_ids=[span["id"]])
+    item = later["payload"]["evidence"][0]
+    if replacement == "quote":
+        item["quoted_text"] = "Different synthetic observation"
+        item["span_digest"] = sha256(item["quoted_text"].encode()).hexdigest()
+    elif replacement == "source":
+        item["source_digest"] = "0" * 64
+    later["digest"] = digest(later["payload"])
+    other = MemoryDB(str(tmp_path / "incremental-target.db"))
+    try:
+        dest = other.create_project("synthetic-destination")["id"]
+        remote = CognitiveStore(other)
+        import_passport(remote, dest, history, expected_digest=history["digest"])
+        if replacement is None:
+            result = import_passport(remote, dest, later, expected_digest=later["digest"])
+            assert result["evidence_inserted"] == 1
+            assert remote.recall(dest, "challenge", 1)["context"][0]["evidence_details"][1]["status"] == "registered_local_span"
+            again = import_passport(remote, dest, later, expected_digest=later["digest"])
+            assert again["evidence_inserted"] == 0
+        else:
+            with pytest.raises(ValueError, match="destination reviewed revision"):
+                import_passport(remote, dest, later, expected_digest=later["digest"])
+            assert not other.conn.in_transaction
+            assert remote.recall(dest, "challenge", 1)["context"] == []
+            assert other.conn.execute("SELECT COUNT(*) FROM evidence_spans").fetchone()[0] == 0
+            assert other.conn.execute("SELECT COUNT(*) FROM provenance_sources").fetchone()[0] == 0
+        assert passport(remote, dest, asset_ids=["target"]) == history
+    finally:
+        other.close()
