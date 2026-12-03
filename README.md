@@ -192,6 +192,13 @@ reason/count consistency, graph truncation and structural status, and exact
 oracle equality. It returns counts/checks, not review content. This remains
 structural replay, not model reasoning evaluation.
 
+Replay rejects malformed serialized output, duplicate JSON member names
+(including inside chat message content), nonstandard JSON constants and
+outputs exceeding the case byte budget. Malformed output fails its own case
+without exposing the raw content or aborting other cases; it is never an
+expected budget or integrity refusal. Operational compiler exceptions
+still propagate, including during the deterministic recompilation check.
+
 ### Explicit local counterexample revision
 
 Trusted local applications may call
