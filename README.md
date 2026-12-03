@@ -247,6 +247,32 @@ This evaluator measures structured answers against an oracle, not
 free-text entailment, the authenticity of the model response, or proof
 that the model understood or used the context.
 
+For paired offline comparison, use the same independent case oracle and
+separately collected response mappings:
+
+```python
+from memory_server.cognitive_replay import compare_behavior
+
+comparison = compare_behavior(cases, baseline_responses, inherited_responses)
+```
+
+The count-only report measures four outcomes independently: valid response,
+exact answer and decision, exact citations, and full exact match. For each
+metric it reports both-pass, baseline-only, inherited-only and neither-pass
+counts, rates for each arm and the signed rate difference, overall and by
+dimension. Every scheduled case remains in both denominators; missing and
+malformed responses count as failures, and unknown case IDs are rejected.
+No case IDs, answer choices, raw responses or citation identities are returned.
+
+In particular, a model without the context may lack access to exact revision
+identities. A gain in citation matching or full exact matching must not be
+presented as a gain in answer/decision accuracy. Compare that latter metric
+separately. The host is responsible for using equivalent questions, model
+settings and independent sessions, preserving the oracle separately, recording
+provenance and obtaining consent before any disclosure. The comparison does not
+execute either arm or verify those experimental controls; its rates are
+descriptive, not statistical significance or a causal inference.
+
 ### Explicit local counterexample revision
 
 Trusted local applications may call
