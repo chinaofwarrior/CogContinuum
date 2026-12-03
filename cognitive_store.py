@@ -179,6 +179,26 @@ def _resolve_cognitive_reference(ref, revision_index):
     return None
 
 
+def _direct_dependencies(asset, revision_index, latest):
+    """Project exact declared links from an already verified snapshot."""
+    dependencies = []
+    for ref in asset["evidence"]:
+        if not ref.startswith("cognitive:"):
+            continue
+        target = _resolve_cognitive_reference(ref, revision_index)
+        detail = {"reference": ref, "status": "unresolved"}
+        if target is not None and _revision_identity(target) != _revision_identity(asset):
+            current = latest[target["asset_id"]]
+            detail.update(
+                status=("current" if target["revision"] == current["revision"]
+                        else "superseded"),
+                target=_revision_identity(target),
+                current_target=_revision_identity(current),
+            )
+        dependencies.append(detail)
+    return dependencies
+
+
 def _declared_conflicts(assets, revision_index, selected_ids):
     """Expose relevant explicit challenges without overriding any cognition.
 
@@ -352,21 +372,7 @@ class CognitiveStore:
             asset = _resolve_cognitive_reference(reference, index)
             if asset is None:
                 return None
-            dependencies = []
-            for ref in asset["evidence"]:
-                if not ref.startswith("cognitive:"):
-                    continue
-                target = _resolve_cognitive_reference(ref, index)
-                detail = {"reference": ref, "status": "unresolved"}
-                if target is not None and _revision_identity(target) != _revision_identity(asset):
-                    current = latest[target["asset_id"]]
-                    detail.update(
-                        status=("current" if target["revision"] == current["revision"]
-                                else "superseded"),
-                        target=_revision_identity(target),
-                        current_target=_revision_identity(current),
-                    )
-                dependencies.append(detail)
+            dependencies = _direct_dependencies(asset, index, latest)
             return {"asset": {**asset,
                               "revision_lineage": _lineage(asset, index),
                               "evidence_details": _resolve_evidence(conn, project_id, asset["evidence"])},
@@ -470,7 +476,9 @@ class CognitiveStore:
                     "edges": edges, "unresolved": unresolved,
                     "truncated": truncated}
 
-    def recall(self, project_id, task, limit=10):
+    def recall(self, project_id, task, limit=10, *, include_dependencies=False):
+        if type(include_dependencies) is not bool:
+            raise ValueError("include_dependencies must be boolean")
         self._init()
         conn = self.db.conn
         # One snapshot for revisions, conflict identities and evidence. Do not
@@ -478,8 +486,8 @@ class CognitiveStore:
         with conn:
             conn.execute("BEGIN")
             revision_index = {}
-            assets = list(_verified_history(conn, project_id,
-                                            revision_index=revision_index).values())
+            latest = _verified_history(conn, project_id, revision_index=revision_index)
+            assets = list(latest.values())
             required = sorted((a for a in assets if a["kind"]=="constraint"),key=lambda a:a["asset_id"])
             query_terms = _terms(task)
             ranked = []
@@ -496,6 +504,8 @@ class CognitiveStore:
             for asset in selected:
                 asset["revision_lineage"] = _lineage(asset, revision_index)
                 asset["evidence_details"] = _resolve_evidence(conn, project_id, asset["evidence"])
+                if include_dependencies:
+                    asset["dependencies"] = _direct_dependencies(asset, revision_index, latest)
             return {"constraints": required, "context": optional,
                     "conflicts": conflicts,
                     "conflict_status": "explicit counterexample links only; semantic contradiction and resolution are not verified",
