@@ -1607,7 +1607,7 @@ def detect_memory_conflicts(project_name: str, memory_id: str | None = None) -> 
 
 @mcp.tool()
 def list_memory_conflicts(project_name: str, status: str = "open") -> dict:
-    """List memory conflicts by review status."""
+    """List conflicts by review status; legacy lists historical unbound reviews."""
     project = _ensure_project(project_name)
     if "error" in project:
         return project
