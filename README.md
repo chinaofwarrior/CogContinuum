@@ -52,6 +52,33 @@ A matching digest identifies content, not a person's identity or consent.
 The separate Steelprint evidence status continues to describe only local
 registered spans, not cognitive links.
 
+
+### Explicit local counterexample revision
+
+Trusted local applications may call
+`CognitiveStore.revise_from_counterexample(project_id, target, challenger,
+statement=..., rationale=..., reviewed_evidence=...)` after the operator
+reviews the current target and counterexample and chooses the replacement
+text. Both identities must contain exactly `asset_id`, `revision` and
+`digest`; every selected evidence item must contain `reference`,
+`span_digest` and `source_digest` from the reviewed local recall.
+At least one selected span must be explicitly referenced by the current
+counterexample, which must challenge the exact current target revision.
+
+One write transaction rechecks both revision identities, the explicit link,
+project ownership and evidence digests before appending the revision. It
+preserves the target kind and prior history; the new evidence list contains
+the exact challenger revision reference and only the selected span
+references. Constraints must use the separate existing explicit record path.
+A stale review, damaged or foreign span, or unlinked counterexample cannot
+write a revision. Passport v2 can carry both histories and explicitly selected
+spans without granting source trust.
+
+This local API is not an interactive consent mechanism, semantic entailment
+validator, external source authentication or proof that the correction is true.
+The trusted host must obtain approval for the actual replacement text and
+evidence before calling it. No new MCP or remote mutation endpoint is exposed.
+
 ## Local cognitive context compilation
 
 `compile_cognitive_context(project_name, task, max_bytes=16384,
