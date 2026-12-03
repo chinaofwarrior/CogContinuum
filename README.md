@@ -94,6 +94,29 @@ This is structural review assistance only, not a semantic contradiction,
 automatic invalidation or revision decision. No remote interface, new access
 grant or implicit export is provided. The host must authorize the project.
 
+### Opt-in local structural dependency review
+
+An authorized local host may set `include_review=True` on the existing
+forward `dependency_network()` call. The graph is unchanged; an additional
+`review` object describes only its returned exact historical nodes, in graph
+order. For each node, review counts distinct unresolved cognitive references,
+explicit current counterexamples targeting that exact revision, and distinct
+non-cognitive references by registered, unresolved or integrity-mismatch
+status (pinned and other references counted separately). Superseded nodes,
+unresolved references, explicit challenges and evidence mismatches receive
+specific review reasons. No quotation, source URI, raw reference or
+unselected counterexample identity is added to the graph.
+
+The overall status is `review_required` when a reason is present or traversal
+was truncated, and `no_structural_alert` otherwise. Both statuses carry
+`semantic_validity: not_assessed`; neither establishes truth, source
+authenticity, sufficiency of evidence, or permission to revise. Opaque
+non-cognitive references may legitimately be unresolved. Review is a
+read-only local diagnostic, not a change to recall ranking, Passport,
+context schemas, MCP or authorization. Evidence and graph checks use the
+same verified transaction snapshot; bounds limit returned nodes, not
+underlying history scanning or the number of references examined.
+
 ### Opt-in local dependency context
 
 Trusted local callers of `compile_context(store, project_id, task,
