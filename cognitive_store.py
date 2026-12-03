@@ -230,6 +230,78 @@ class CognitiveStore:
             conn.execute("INSERT INTO cognitive_revisions VALUES (?,?,?,?,?)",(project_id,asset_id,revision,payload,digest))
         return dict(asset_id=asset_id,revision=revision,digest=digest)
 
+    def revise_from_counterexample(self, project_id, target, challenger, *,
+                                   statement, rationale, reviewed_evidence):
+        """Trusted local write: apply an explicitly reviewed counterexample.
+
+        Both identities must be current in this project. Each selected span
+        must be referenced by the challenger and match the reviewed digests.
+        This records a human/host decision, not verified semantic entailment.
+        Never expose this method as a new remote or automatic mutation tool.
+        """
+        for identity in (target, challenger):
+            if (not isinstance(identity, dict)
+                    or set(identity) != {"asset_id", "revision", "digest"}
+                    or not isinstance(identity["asset_id"], str)
+                    or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", identity["asset_id"])
+                    or type(identity["revision"]) is not int
+                    or identity["revision"] < 1
+                    or not isinstance(identity["digest"], str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", identity["digest"])):
+                raise ValueError("Exact reviewed revision identity required")
+        if target["asset_id"] == challenger["asset_id"]:
+            raise ValueError("Counterexample must be a different asset")
+        if not isinstance(reviewed_evidence, list) or not reviewed_evidence:
+            raise ValueError("Explicit reviewed evidence required")
+        refs = []
+        for item in reviewed_evidence:
+            if (not isinstance(item, dict)
+                    or set(item) != {"reference", "span_digest", "source_digest"}
+                    or not all(isinstance(v, str) for v in item.values())
+                    or not re.fullmatch(r"(?:steelprint:)?[A-Za-z0-9_.-]{1,128}", item["reference"])
+                    or not all(re.fullmatch(r"[0-9a-f]{64}", item[k])
+                               for k in ("span_digest", "source_digest"))):
+                raise ValueError("Exact reviewed evidence identity required")
+            refs.append(item["reference"])
+        if len({r.removeprefix("steelprint:") for r in refs}) != len(refs):
+            raise ValueError("Duplicate reviewed evidence")
+        target_ref = "cognitive:{asset_id}@{revision}:{digest}".format(**target)
+        challenge_ref = "cognitive:{asset_id}@{revision}:{digest}".format(**challenger)
+        self._init()
+        conn = self.db.conn
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = _verified_history(conn, project_id)
+            prior = current.get(target["asset_id"])
+            counter = current.get(challenger["asset_id"])
+            if (prior is None or counter is None
+                    or _revision_identity(prior) != target
+                    or _revision_identity(counter) != challenger):
+                raise ValueError("Reviewed revision conflict")
+            if (counter["kind"] != "counterexample" or target_ref not in counter["evidence"]
+                    or not set(refs).issubset(counter["evidence"])):
+                raise ValueError("No matching current counterexample and evidence")
+            # Constraints remain subject to the existing explicit record path.
+            if prior["kind"] == "constraint":
+                raise ValueError("Constraint requires separate explicit revision")
+            if statement == prior["statement"] and rationale == prior["rationale"]:
+                raise ValueError("Review must change statement or rationale")
+            resolved = _resolve_evidence(conn, project_id, refs)
+            for expected, actual in zip(reviewed_evidence, resolved):
+                if (actual["status"] != "registered_local_span"
+                        or any(actual[k] != expected[k]
+                               for k in ("span_digest", "source_digest"))):
+                    raise ValueError("Reviewed evidence changed or unavailable")
+            fields = dict(kind=prior["kind"], statement=statement, rationale=rationale,
+                          evidence=[challenge_ref, *refs])
+            _validate_asset_payload(fields)
+            revision = prior["revision"] + 1
+            key = prior["asset_id"]
+            digest = hashlib.sha256(canonical([key, revision, fields]).encode("utf-8")).hexdigest()
+            conn.execute("INSERT INTO cognitive_revisions VALUES (?,?,?,?,?)",
+                         (project_id, key, revision, canonical(fields), digest))
+        return dict(asset_id=key, revision=revision, digest=digest)
+
     def recall(self, project_id, task, limit=10):
         self._init()
         conn = self.db.conn
