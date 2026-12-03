@@ -112,8 +112,8 @@ def test_passport_reconstructs_links_without_granting_foreign_access(projects):
 
 
 def reviewed_fixture(store, p, q, *, foreign=False, kind="method"):
-    from memory_server.steelprint import Steelprint
-    service = Steelprint(store.db)
+    from memory_server.steelprint import MemorySteelprint
+    service = MemorySteelprint(store.db)
     source = service.register_source(q if foreign else p, "synthetic://revision",
                                      content="Synthetic observation")
     span = service.add_evidence(source["id"], "Synthetic observation")
