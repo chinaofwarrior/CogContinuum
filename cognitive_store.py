@@ -106,6 +106,20 @@ def _rank(asset, task, query_terms):
     return (int(exact_id), len(matched), weight)
 
 
+# Pin both digests inside the existing revision-hashed evidence string.
+# Older plain IDs and steelprint:ID references retain their original meaning.
+_PINNED_SPAN = re.compile(r"steelprint:([A-Za-z0-9_.-]{1,128})@([0-9a-f]{64}):([0-9a-f]{64})")
+_PLAIN_SPAN = re.compile(r"(?:steelprint:)?([A-Za-z0-9_.-]{1,128})")
+
+
+def _span_reference(ref):
+    pinned = _PINNED_SPAN.fullmatch(ref)
+    if pinned:
+        return pinned.groups()
+    plain = _PLAIN_SPAN.fullmatch(ref)
+    return (plain.group(1), None, None) if plain else (None, None, None)
+
+
 def _resolve_evidence(conn, project_id, refs):
     """Resolve exact span IDs locally, never across project boundaries.
 
@@ -115,7 +129,7 @@ def _resolve_evidence(conn, project_id, refs):
     """
     results = []
     for ref in refs:
-        span_id = ref.removeprefix("steelprint:")
+        span_id, expected_span, expected_source = _span_reference(ref)
         row = conn.execute(
             """SELECT e.id, e.quoted_text, e.content_hash, e.locator,
                       s.id AS source_id, s.uri, s.version,
@@ -128,7 +142,10 @@ def _resolve_evidence(conn, project_id, refs):
             results.append({"reference": ref, "status": "unresolved"})
             continue
         actual = hashlib.sha256(row["quoted_text"].encode("utf-8")).hexdigest()
-        if actual != row["content_hash"]:
+        if (actual != row["content_hash"]
+                or (expected_span is not None
+                    and (actual != expected_span
+                         or row["source_content_hash"] != expected_source))):
             results.append({"reference": ref, "status": "integrity_mismatch"})
             continue
         results.append({"reference": ref, "status": "registered_local_span",
@@ -258,12 +275,12 @@ class CognitiveStore:
             if (not isinstance(item, dict)
                     or set(item) != {"reference", "span_digest", "source_digest"}
                     or not all(isinstance(v, str) for v in item.values())
-                    or not re.fullmatch(r"(?:steelprint:)?[A-Za-z0-9_.-]{1,128}", item["reference"])
+                    or _span_reference(item["reference"])[0] is None
                     or not all(re.fullmatch(r"[0-9a-f]{64}", item[k])
                                for k in ("span_digest", "source_digest"))):
                 raise ValueError("Exact reviewed evidence identity required")
             refs.append(item["reference"])
-        if len({r.removeprefix("steelprint:") for r in refs}) != len(refs):
+        if len({_span_reference(r)[0] for r in refs}) != len(refs):
             raise ValueError("Duplicate reviewed evidence")
         target_ref = "cognitive:{asset_id}@{revision}:{digest}".format(**target)
         challenge_ref = "cognitive:{asset_id}@{revision}:{digest}".format(**challenger)
@@ -292,8 +309,14 @@ class CognitiveStore:
                         or any(actual[k] != expected[k]
                                for k in ("span_digest", "source_digest"))):
                     raise ValueError("Reviewed evidence changed or unavailable")
+            pinned = [
+                "steelprint:{0}@{1}:{2}".format(actual["span_id"],
+                                                 actual["span_digest"],
+                                                 actual["source_digest"])
+                for actual in resolved
+            ]
             fields = dict(kind=prior["kind"], statement=statement, rationale=rationale,
-                          evidence=[challenge_ref, *refs])
+                          evidence=[challenge_ref, *pinned])
             _validate_asset_payload(fields)
             revision = prior["revision"] + 1
             key = prior["asset_id"]

@@ -7,6 +7,7 @@ The trusted caller must already be authorized to read the selected project.
 from dataclasses import dataclass
 import hashlib
 import json
+import re
 
 from .cognitive_continuity import charter, digest
 from .cognitive_store import CognitiveIntegrityError
@@ -71,8 +72,14 @@ def _evidence_checks(assets, expected):
                 continue
             status = detail.get("status")
             if status == "registered_local_span":
+                # Independently parse the wire format; do not rely on recall's
+                # resolver to certify its own digest binding.
+                pin = re.fullmatch(r"steelprint:([A-Za-z0-9_.-]{1,128})@([0-9a-f]{64}):([0-9a-f]{64})", ref)
+                plain = re.fullmatch(r"(?:steelprint:)?([A-Za-z0-9_.-]{1,128})", ref)
                 valid = (set(detail) == _EVIDENCE_KEYS
-                         and detail["span_id"] == ref.removeprefix("steelprint:")
+                         and (pin is not None or plain is not None)
+                         and detail["span_id"] == (pin or plain).group(1)
+                         and (pin is None or (detail["span_digest"], detail["source_digest"]) == pin.groups()[1:])
                          and all(isinstance(detail[k], str) and len(detail[k]) == 64
                                  and all(ch in "0123456789abcdef" for ch in detail[k])
                                  for k in ("span_digest", "source_digest")))

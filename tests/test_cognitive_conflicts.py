@@ -136,7 +136,8 @@ def test_reviewed_revision_roundtrip(projects, tmp_path):
     asset = current["context"][0]
     assert result["revision"] == 2
     assert asset["revision_lineage"]["parent"] == target
-    assert asset["evidence"] == [reference(challenge), evidence[0]["reference"]]
+    pin = "{reference}@{span_digest}:{source_digest}".format(**evidence[0])
+    assert asset["evidence"] == [reference(challenge), pin]
     assert asset["evidence_details"][1]["status"] == "registered_local_span"
     assert current["conflicts"][0]["status"] == "target_revised"
     bundle = passport(store, p, asset_ids=["target", "challenge"],
@@ -184,3 +185,74 @@ def test_reviewed_revision_fails_closed(projects, failure):
             rationale="Synthetic rationale", reviewed_evidence=evidence)
     assert not store.db.conn.in_transaction
     assert passport(store, p, asset_ids=["target", "challenge"]) == before
+
+
+@pytest.mark.parametrize("changed", ["quote_and_hash", "source_digest"])
+def test_reviewed_revision_pin_rejects_consistent_replacement(projects, changed):
+    import hashlib
+    store, p, q = projects
+    target, challenge, evidence, span = reviewed_fixture(store, p, q)
+    result = store.revise_from_counterexample(
+        p, target, challenge, statement="Corrected claim",
+        rationale="Reviewed synthetic observation", reviewed_evidence=evidence)
+    pin = "{reference}@{span_digest}:{source_digest}".format(**evidence[0])
+    with store.db.conn:
+        if changed == "quote_and_hash":
+            quote = "Replacement synthetic observation"
+            store.db.conn.execute(
+                "UPDATE evidence_spans SET quoted_text=?, content_hash=? WHERE id=?",
+                (quote, hashlib.sha256(quote.encode()).hexdigest(), span["id"]))
+        else:
+            store.db.conn.execute(
+                "UPDATE provenance_sources SET content_hash=? WHERE id=?",
+                ("0" * 64, span["source_id"]))
+    asset = store.recall(p, "target", 1)["context"][0]
+    assert asset["digest"] == result["digest"]
+    assert asset["evidence_details"][1] == {
+        "reference": pin, "status": "integrity_mismatch"}
+    # Legacy unpinned references still resolve the current registered span.
+    assert store.recall(p, "challenge", 1)["context"][0]["evidence_details"][1]["status"] == "registered_local_span"
+    with pytest.raises(ValueError, match="does not match reviewed revision"):
+        passport(store, p, asset_ids=["target"], evidence_ids=[span["id"]])
+    # History remains exportable without exporting the changed evidence.
+    bundle = passport(store, p, asset_ids=["target"])
+    assert bundle["payload"]["assets"][-1]["payload"]["evidence"][1] == pin
+
+
+def test_pinned_passport_rejects_rehashed_substitution(projects):
+    import hashlib
+    from memory_server.cognitive_continuity import digest
+    store, p, q = projects
+    target, challenge, evidence, span = reviewed_fixture(store, p, q)
+    store.revise_from_counterexample(
+        p, target, challenge, statement="Corrected claim",
+        rationale="Reviewed synthetic observation", reviewed_evidence=evidence)
+    bundle = passport(store, p, asset_ids=["target"], evidence_ids=[span["id"]])
+    item = bundle["payload"]["evidence"][0]
+    item["quoted_text"] = "Replacement synthetic observation"
+    item["span_digest"] = hashlib.sha256(item["quoted_text"].encode()).hexdigest()
+    bundle["digest"] = digest(bundle["payload"])
+    with pytest.raises(ValueError, match="does not match reviewed revision"):
+        import_passport(store, q, bundle, expected_digest=bundle["digest"])
+    assert store.recall(q, "target")["context"] == []
+
+
+def test_pinned_evidence_replay(projects):
+    from memory_server.cognitive_replay import ReplayCase, evaluate_replay
+    store, p, q = projects
+    target, challenge, evidence, span = reviewed_fixture(store, p, q)
+    result = store.revise_from_counterexample(
+        p, target, challenge, statement="Corrected claim",
+        rationale="Reviewed synthetic observation", reviewed_evidence=evidence)
+    identity = lambda a: (a["asset_id"], a["revision"], a["digest"])
+    pin = "{reference}@{span_digest}:{source_digest}".format(**evidence[0])
+    case = ReplayCase(
+        case_id="pinned-evidence", task="target", constraints=(),
+        relevant=(identity(result),), candidate_limit=1,
+        conflicts=(("target_revised", reference(target), identity(challenge),
+                    identity(target), identity(result)),),
+        evidence=((identity(result), reference(challenge), "unresolved", None, None, None),
+                  (identity(result), pin, "registered_local_span", span["id"],
+                   evidence[0]["span_digest"], evidence[0]["source_digest"])))
+    report = evaluate_replay(store, p, [case])
+    assert report["passed"] == 1

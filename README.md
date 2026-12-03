@@ -69,7 +69,19 @@ One write transaction rechecks both revision identities, the explicit link,
 project ownership and evidence digests before appending the revision. It
 preserves the target kind and prior history; the new evidence list contains
 the exact challenger revision reference and only the selected span
-references. Constraints must use the separate existing explicit record path.
+references, now pinned as
+`steelprint:<span-id>@<span-digest>:<source-digest>`.
+The existing revision digest covers both pins. Recall reports
+`integrity_mismatch` if a registered span or source no longer matches
+the reviewed digests, even if the replacement quote's own hash is valid.
+A missing or foreign span remains unresolved. Passport v1 retains the
+pins without transferring the evidence. For v2, selected evidence must
+match every pin for that ID in the exported histories; conflicting
+historical pins cannot be represented by a single current evidence row.
+Export history without that evidence rather than substituting a new span.
+Earlier unpinned histories remain readable but cannot retroactively prove
+which digests were reviewed. Constraints must use the separate existing
+explicit record path.
 A stale review, damaged or foreign span, or unlinked counterexample cannot
 write a revision. Passport v2 can carry both histories and explicitly selected
 spans without granting source trust.

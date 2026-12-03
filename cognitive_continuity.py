@@ -3,7 +3,7 @@ import hashlib
 import hmac
 import json
 import re
-from .cognitive_store import canonical, _validate_asset_payload, _verified_history
+from .cognitive_store import canonical, _validate_asset_payload, _verified_history, _span_reference
 
 CHARTER = (
     ("love", "Respect life and human dignity; avoid harm."),
@@ -34,14 +34,26 @@ def _matches_digest(expected, actual):
 
 
 def _referenced_spans(assets):
-    return {ref.removeprefix("steelprint:") for asset in assets
-            for ref in asset["payload"]["evidence"]}
+    # Keep both legacy and digest-bound references visible to explicit selection.
+    return {_span_reference(ref)[0] for asset in assets
+            for ref in asset["payload"]["evidence"]} - {None}
+
+
+def _pinned_digests(assets):
+    pins = {}
+    for asset in assets:
+        for ref in asset["payload"]["evidence"]:
+            key, span, source = _span_reference(ref)
+            if span is not None:
+                pins.setdefault(key, set()).add((span, source))
+    return pins
 
 
 def _validate_evidence(items, assets):
     if not isinstance(items, list):
         raise ValueError("Invalid Passport evidence")
     refs = _referenced_spans(assets)
+    pins = _pinned_digests(assets)
     seen, sources = set(), {}
     for item in items:
         if not isinstance(item, dict) or set(item) != {
@@ -60,6 +72,8 @@ def _validate_evidence(items, assets):
             hashlib.sha256(quote.encode("utf-8")).hexdigest(), item["span_digest"]
         ) or not re.fullmatch(r"[0-9a-f]{64}", item["source_digest"]):
             raise ValueError("Passport evidence integrity mismatch")
+        if key in pins and pins[key] != {(item["span_digest"], item["source_digest"])}:
+            raise ValueError("Passport evidence does not match reviewed revision")
         identity = (item["uri"], item["version"], item["source_digest"])
         if sources.setdefault(source, identity) != identity:
             raise ValueError("Conflicting Passport source identity")
