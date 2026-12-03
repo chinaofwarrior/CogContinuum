@@ -245,3 +245,43 @@ def test_replay_rejects_rehashed_nested_leaks_and_trust_changes(migrated, monkey
     assert checks["deterministic"] and checks["asset_digests"]
     assert not checks[check]
     assert "Synthetic forbidden field" not in json.dumps(report)
+
+
+@pytest.mark.parametrize("fmt", ["json", "chat_messages"])
+def test_dependency_replay_after_passport(migrated, fmt):
+    store, p, rule, old, current, conflict = migrated
+    _, ref, challenger, _, _ = conflict
+    expected = ((challenger, ref, "superseded", old, current),)
+    good = ReplayCase("dependency-good", "challenge", (rule,), (challenger,), (conflict,),
+                      output_format=fmt, dependencies=expected)
+    wrong = ReplayCase("dependency-wrong", "challenge", (rule,), (challenger,), (conflict,),
+                       output_format=fmt, dependencies=((challenger, ref, "current", current, current),))
+    report = evaluate_replay(store, p, [good, wrong])
+    assert report["passed"] == report["failed"] == 1
+    assert report["results"][0]["checks"]["dependency_projection"]
+    assert not report["results"][1]["checks"]["dependencies_exact"]
+    assert old[2] not in json.dumps(report)
+
+
+def test_dependency_replay_rejects_nested_extra_metadata(migrated, monkeypatch):
+    import hashlib
+    import memory_server.cognitive_replay as replay
+    store, p, rule, old, current, conflict = migrated
+    _, ref, challenger, _, _ = conflict
+    original = replay.compile_context
+
+    def contaminated(*args, **kwargs):
+        result = original(*args, **kwargs)
+        data = json.loads(result["serialized_context"])
+        data["context"][0]["dependencies"][0]["target"]["private"] = "Synthetic forbidden body"
+        raw = json.dumps(data).encode("utf-8")
+        return {**result, "serialized_context": raw.decode(), "bytes": len(raw),
+                "digest": hashlib.sha256(raw).hexdigest()}
+
+    monkeypatch.setattr(replay, "compile_context", contaminated)
+    case = ReplayCase("dependency-privacy", "challenge", (rule,), (challenger,), (conflict,),
+                      dependencies=((challenger, ref, "superseded", old, current),))
+    report = evaluate_replay(store, p, [case])
+    assert report["failed"] == 1
+    assert not report["results"][0]["checks"]["dependency_projection"]
+    assert "Synthetic forbidden body" not in json.dumps(report)
