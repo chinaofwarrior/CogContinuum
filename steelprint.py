@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from contextlib import contextmanager
 from typing import Any
 
 from .db import MemoryDB, _now, _uid
@@ -95,6 +96,20 @@ class MemorySteelprint:
 
     def __init__(self, db: MemoryDB) -> None:
         self.db = db
+
+    @contextmanager
+    def _conflict_write_transaction(self):
+        """Own a complete stamp/conflict write without touching a host transaction."""
+        conn = self.db.conn
+        if conn.in_transaction:
+            raise ValueError("Steelprint stamp/conflict operation requires its own transaction")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
 
     def register_source(
         self,
@@ -224,6 +239,17 @@ class MemorySteelprint:
         support_type: str = "supports",
         entailment_score: float = 1.0,
     ) -> dict:
+        with self._conflict_write_transaction():
+            return self._stamp_memory_in_transaction(
+                memory_id, evidence_ids, claim_subject, claim_predicate,
+                claim_object, support_type, entailment_score,
+            )
+
+    def _stamp_memory_in_transaction(
+        self, memory_id: str, evidence_ids: list[str], claim_subject: str,
+        claim_predicate: str, claim_object: str, support_type: str,
+        entailment_score: float,
+    ) -> dict:
         memory = self.db.get_memory(memory_id)
         if not memory:
             raise ValueError(f"Unknown memory '{memory_id}'.")
@@ -257,9 +283,8 @@ class MemorySteelprint:
                     stamp_hash, memory["steelprint_revision"], _now(),
                 ),
             )
-        self.db.conn.commit()
         stamps = self.get_memory_steelprint(memory_id)["evidence"]
-        conflicts = self.detect_conflicts(memory["project_id"], memory_id=memory_id)
+        conflicts = self._detect_conflicts_in_transaction(memory["project_id"], memory_id=memory_id)
         return {
             "memory_id": memory_id,
             "steelprinted": True,
@@ -379,6 +404,12 @@ class MemorySteelprint:
                 item["memory_revision_a"], item["memory_revision_b"])
 
     def detect_conflicts(self, project_id: str, memory_id: str | None = None) -> list[dict]:
+        with self._conflict_write_transaction():
+            return self._detect_conflicts_in_transaction(project_id, memory_id)
+
+    def _detect_conflicts_in_transaction(
+        self, project_id: str, memory_id: str | None = None,
+    ) -> list[dict]:
         detected = []
         for item in self._live_conflict_candidates(project_id, memory_id):
             self.db.conn.execute(
@@ -396,7 +427,6 @@ class MemorySteelprint:
             )
             detected.append({k: v for k, v in item.items()
                              if k not in {"evidence_id_a", "evidence_id_b", "stamp_id_a", "stamp_id_b"}})
-        self.db.conn.commit()
         return detected
 
     def _stored_conflicts(self, project_id: str, status: str) -> list[dict]:
@@ -428,16 +458,16 @@ class MemorySteelprint:
     def resolve_conflict(self, conflict_id: str, status: str = "resolved") -> dict:
         if status not in {"resolved", "dismissed", "open"}:
             raise ValueError("status must be open, resolved, or dismissed.")
-        resolved_at = None if status == "open" else _now()
-        self.db.conn.execute(
-            "UPDATE memory_conflicts SET status=?, resolved_at=? WHERE id=?",
-            (status, resolved_at, conflict_id),
-        )
-        self.db.conn.commit()
-        row = self.db.conn.execute(
-            "SELECT * FROM memory_conflicts WHERE id=?", (conflict_id,)
-        ).fetchone()
-        return dict(row) if row else {}
+        with self._conflict_write_transaction():
+            resolved_at = None if status == "open" else _now()
+            self.db.conn.execute(
+                "UPDATE memory_conflicts SET status=?, resolved_at=? WHERE id=?",
+                (status, resolved_at, conflict_id),
+            )
+            row = self.db.conn.execute(
+                "SELECT * FROM memory_conflicts WHERE id=?", (conflict_id,)
+            ).fetchone()
+            return dict(row) if row else {}
 
     def _verify_claim(self, text: str, evidence: list[dict]) -> dict:
         if not evidence:
