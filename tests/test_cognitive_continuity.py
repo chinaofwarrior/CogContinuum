@@ -198,3 +198,82 @@ def test_evidence_validation_rejects_changed_quote_even_with_envelope_rehashed(p
                               ("Damaged", evidence["id"]))
     with pytest.raises(ValueError, match="evidence integrity"):
         passport(store, source, asset_ids=["with-evidence"], evidence_ids=[evidence["id"]])
+
+
+@pytest.mark.parametrize("operation", ["recall", "put"])
+def test_cognitive_operation_never_commits_caller_transaction(projects, operation):
+    store, source, _ = projects
+    _put(store, source, "existing")
+    conn = store.db.conn
+    conn.execute("BEGIN")
+    try:
+        conn.execute("DELETE FROM cognitive_revisions WHERE project_id=?", (source,))
+        with pytest.raises(ValueError, match="own transaction"):
+            if operation == "recall":
+                store.recall(source, "existing")
+            else:
+                _put(store, source, "new")
+        assert conn.in_transaction
+    finally:
+        conn.rollback()
+    assert passport(store, source, asset_ids=["existing"])["payload"]["assets"]
+
+
+@pytest.mark.parametrize("with_evidence", [False, True])
+def test_export_rejects_noncanonical_history_even_if_digest_matches(projects, with_evidence):
+    from memory_server.cognitive_store import CognitiveIntegrityError
+
+    store, source, target = projects
+    _, _, span = _evidence_fixture(store, source)
+    kwargs = {"evidence_ids": [span["id"]]} if with_evidence else {}
+    bundle = passport(store, source, asset_ids=["with-evidence"], **kwargs)
+    with store.db.conn:
+        store.db.conn.execute(
+            "UPDATE cognitive_revisions SET payload=' ' || payload WHERE project_id=?",
+            (source,),
+        )
+    with pytest.raises(CognitiveIntegrityError):
+        store.recall(source, "rule")
+    with pytest.raises(CognitiveIntegrityError):
+        passport(store, source, asset_ids=["with-evidence"], **kwargs)
+    assert not store.db.conn.in_transaction
+    # A previously valid export can still be imported into an independent project
+    # when it contains only cognition (same-database evidence IDs cannot move).
+    if not with_evidence:
+        assert _import(store, target, bundle)["inserted"] == 1
+
+
+def test_recall_keeps_revision_and_evidence_reads_in_one_transaction(projects, monkeypatch):
+    import memory_server.cognitive_store as cognitive
+
+    store, source, _ = projects
+    _evidence_fixture(store, source)
+    original_history = cognitive._verified_history
+    original_evidence = cognitive._resolve_evidence
+    observed = []
+
+    def history(conn, *args, **kwargs):
+        assert conn is store.db.conn and conn.in_transaction
+        observed.append("history")
+        return original_history(conn, *args, **kwargs)
+
+    def evidence(conn, *args, **kwargs):
+        assert conn is store.db.conn and conn.in_transaction
+        observed.append("evidence")
+        return original_evidence(conn, *args, **kwargs)
+
+    monkeypatch.setattr(cognitive, "_verified_history", history)
+    monkeypatch.setattr(cognitive, "_resolve_evidence", evidence)
+    result = store.recall(source, "rule")
+    assert result["context"][0]["evidence_details"][0]["status"] == "registered_local_span"
+    assert observed == ["history", "evidence"]
+    assert not store.db.conn.in_transaction
+
+    def failed_evidence(conn, *args, **kwargs):
+        assert conn.in_transaction
+        raise RuntimeError("Synthetic read failure")
+
+    monkeypatch.setattr(cognitive, "_resolve_evidence", failed_evidence)
+    with pytest.raises(RuntimeError, match="Synthetic read failure"):
+        store.recall(source, "rule")
+    assert not store.db.conn.in_transaction
