@@ -437,3 +437,92 @@ def test_review_replay_rejects_rehashed_contamination(migrated, monkeypatch, mut
     assert report["failed"] == 1
     assert not report["results"][0]["checks"]["review_projection"]
     assert "Synthetic forbidden metadata" not in json.dumps(report)
+
+
+@pytest.mark.parametrize("mutation", ["invalid-json", "duplicate", "nested-duplicate",
+                                     "nonfinite", "missing", "wrong-type", "oversize"])
+def test_malformed_wire_fails_only_its_case(migrated, monkeypatch, mutation):
+    import hashlib
+    import memory_server.cognitive_replay as replay
+
+    store, p, rule, _, current, conflict = migrated
+    original = replay.compile_context
+
+    def malformed(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if kwargs["output_format"] != "json":
+            return result
+        raw = result["serialized_context"]
+        if mutation == "invalid-json":
+            raw = '{"private":"Synthetic forbidden content"'
+        elif mutation == "duplicate":
+            raw = '{"schema":"Synthetic forbidden content",' + raw[1:]
+        elif mutation == "nested-duplicate":
+            raw = raw.replace('"asset_id":', '"asset_id":"Synthetic forbidden content","asset_id":', 1)
+        elif mutation == "nonfinite":
+            raw = raw.replace('"candidate_limit":', '"private":NaN,"candidate_limit":', 1)
+        elif mutation == "oversize":
+            raw += " " * kwargs["max_bytes"]
+        else:
+            data = json.loads(raw)
+            if mutation == "missing":
+                del data["constraints"]
+            else:
+                data["constraints"] = ["Synthetic forbidden content"]
+            raw = json.dumps(data)
+        encoded = raw.encode("utf-8")
+        return {**result, "serialized_context": raw, "bytes": len(encoded),
+                "digest": hashlib.sha256(encoded).hexdigest()}
+
+    monkeypatch.setattr(replay, "compile_context", malformed)
+    cases = [ReplayCase("malformed", "target", (rule,), (current,), (conflict,)),
+             ReplayCase("valid", "target", (rule,), (current,), (conflict,),
+                        output_format="chat_messages")]
+    report = evaluate_replay(store, p, cases)
+    assert report["passed"] == report["failed"] == 1
+    assert report["results"][0]["checks"] == {"compiled_output_valid": False}
+    assert report["results"][0]["refusal"] is None
+    assert "Synthetic forbidden content" not in json.dumps(report)
+
+
+def test_duplicate_json_inside_chat_content_is_rejected(migrated, monkeypatch):
+    import hashlib
+    import memory_server.cognitive_replay as replay
+
+    store, p, rule, _, current, conflict = migrated
+    original = replay.compile_context
+
+    def malformed(*args, **kwargs):
+        result = original(*args, **kwargs)
+        messages = json.loads(result["serialized_context"])
+        messages[0]["content"] = '{"schema":"Synthetic forbidden content",' + messages[0]["content"][1:]
+        raw = json.dumps(messages).encode("utf-8")
+        return {**result, "serialized_context": raw.decode(), "bytes": len(raw),
+                "digest": hashlib.sha256(raw).hexdigest()}
+
+    monkeypatch.setattr(replay, "compile_context", malformed)
+    case = ReplayCase("duplicate-chat", "target", (rule,), (current,), (conflict,),
+                      output_format="chat_messages")
+    report = evaluate_replay(store, p, [case])
+    assert report["failed"] == 1
+    assert report["results"][0]["checks"] == {"compiled_output_valid": False}
+
+
+def test_operational_compiler_errors_still_propagate(migrated, monkeypatch):
+    import memory_server.cognitive_replay as replay
+
+    store, p, rule, _, current, conflict = migrated
+    original = replay.compile_context
+    calls = 0
+
+    def unavailable(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise ValueError("Synthetic operational failure")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(replay, "compile_context", unavailable)
+    case = ReplayCase("operational", "target", (rule,), (current,), (conflict,))
+    with pytest.raises(ValueError, match="Synthetic operational failure"):
+        evaluate_replay(store, p, [case])
