@@ -661,3 +661,96 @@ def test_opposing_evidence_below_contradiction_threshold_cannot_supply_support(t
     assert result["claims"][0]["support_score"] == 0.0
     assert result["claims"][0]["contradiction_score"] == 0.0
     db.close()
+
+def _atomic_conflict_fixture(tmp_path):
+    db, project, service, source, evidence = _setup(tmp_path)
+    pid = project["id"]
+    a = db.write_memory(project_id=pid, memory_type="fact",
+                        title="Remote rule A", content="Remote access is enabled.")
+    b = db.write_memory(project_id=pid, memory_type="fact",
+                        title="Remote rule B", content="Remote access is disabled.")
+    service.stamp_memory(a["id"], [evidence["id"]], claim_subject="remote access",
+                         claim_predicate="state", claim_object="enabled")
+    return db, pid, service, source, evidence, b
+
+
+def test_stamp_and_conflict_detection_rollback_together(tmp_path, monkeypatch):
+    db, pid, service, source, evidence, b = _atomic_conflict_fixture(tmp_path)
+    original = service._detect_conflicts_in_transaction
+
+    def stamp():
+        return service.stamp_memory(b["id"], [evidence["id"]],
+                                    claim_subject="remote access",
+                                    claim_predicate="state", claim_object="disabled")
+
+    def fail_after_detection(*args, **kwargs):
+        assert db.conn.in_transaction
+        assert len(service.get_memory_steelprint(b["id"])["evidence"]) == 1
+        assert original(*args, **kwargs)
+        assert db.conn.execute("SELECT COUNT(*) FROM memory_conflicts").fetchone()[0] == 1
+        raise RuntimeError("Synthetic failure after conflict insertion")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service, "_detect_conflicts_in_transaction", fail_after_detection)
+        with pytest.raises(RuntimeError, match="Synthetic failure"):
+            stamp()
+    assert not db.conn.in_transaction
+    assert not service.get_memory_steelprint(b["id"])["evidence"]
+    assert db.conn.execute("SELECT COUNT(*) FROM memory_steelprints").fetchone()[0] == 1
+    assert db.conn.execute("SELECT COUNT(*) FROM memory_conflicts").fetchone()[0] == 0
+    assert stamp()["conflicts"]
+    assert len(service.list_conflicts(pid)) == 1
+    assert not db.conn.execute("PRAGMA foreign_key_check").fetchall()
+    db.close()
+
+
+def test_standalone_conflict_scan_rolls_back_partial_insert(tmp_path, monkeypatch):
+    db, pid, service, source, evidence, b = _atomic_conflict_fixture(tmp_path)
+    service.stamp_memory(b["id"], [evidence["id"]], claim_subject="remote access",
+                         claim_predicate="state", claim_object="disabled")
+    candidates = service._live_conflict_candidates(pid)
+    assert candidates
+    with db.conn:
+        db.conn.execute("DELETE FROM memory_conflicts")
+
+    def broken_scan(*args, **kwargs):
+        yield candidates[0]
+        assert db.conn.execute("SELECT COUNT(*) FROM memory_conflicts").fetchone()[0] == 1
+        raise RuntimeError("Synthetic partial scan")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service, "_live_conflict_candidates", broken_scan)
+        with pytest.raises(RuntimeError, match="Synthetic partial scan"):
+            service.detect_conflicts(pid)
+    assert not db.conn.in_transaction
+    assert db.conn.execute("SELECT COUNT(*) FROM memory_conflicts").fetchone()[0] == 0
+    assert service.detect_conflicts(pid)
+    assert len(service.list_conflicts(pid)) == 1
+    db.close()
+
+
+@pytest.mark.parametrize("operation", ["stamp", "detect", "resolve"])
+def test_conflict_writes_preserve_host_transaction(tmp_path, operation):
+    db, pid, service, source, evidence, b = _atomic_conflict_fixture(tmp_path)
+    service.stamp_memory(b["id"], [evidence["id"]], claim_subject="remote access",
+                         claim_predicate="state", claim_object="disabled")
+    conflict = service.list_conflicts(pid)[0]
+    db.conn.execute("BEGIN")
+    db.conn.execute("UPDATE provenance_sources SET title=? WHERE id=?",
+                    ("Synthetic pending change", source["id"]))
+    with pytest.raises(ValueError, match="requires its own transaction"):
+        if operation == "stamp":
+            service.stamp_memory(b["id"], [evidence["id"]], claim_subject="other",
+                                 claim_predicate="state", claim_object="enabled")
+        elif operation == "detect":
+            service.detect_conflicts(pid)
+        else:
+            service.resolve_conflict(conflict["id"])
+    assert db.conn.in_transaction
+    assert service.get_source(source["id"])["title"] == "Synthetic pending change"
+    assert len(service.get_memory_steelprint(b["id"])["evidence"]) == 1
+    assert service.list_conflicts(pid)[0]["id"] == conflict["id"]
+    db.conn.rollback()
+    assert service.get_source(source["id"])["title"] == source["title"]
+    assert service.resolve_conflict(conflict["id"])["status"] == "resolved"
+    db.close()
