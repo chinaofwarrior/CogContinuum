@@ -497,6 +497,27 @@ class MemorySteelprint:
         min_coverage: float = 1.0,
         min_confidence: float = 0.65,
     ) -> dict:
+        # Own the complete verification transaction: never commit a host's
+        # pending changes or leave a partial answer/citation history.
+        conn = self.db.conn
+        if conn.in_transaction:
+            raise ValueError("Steelprint verification requires its own transaction")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            result = self._verify_answer_in_transaction(
+                project_id, question, answer, claims, policy, min_coverage, min_confidence
+            )
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        return result
+
+    def _verify_answer_in_transaction(
+        self, project_id: str, question: str, answer: str,
+        claims: list[dict] | None, policy: str,
+        min_coverage: float, min_confidence: float,
+    ) -> dict:
         if policy not in {"strict", "balanced", "permissive"}:
             raise ValueError("policy must be strict, balanced, or permissive.")
         answer_sentences = [
@@ -644,7 +665,6 @@ class MemorySteelprint:
                 json.dumps(verification_summary, ensure_ascii=False), answer_id,
             ),
         )
-        self.db.conn.commit()
         return {
             "answer_id": answer_id,
             "status": status,
