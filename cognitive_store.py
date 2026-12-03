@@ -373,6 +373,103 @@ class CognitiveStore:
                     "current": _revision_identity(latest[asset["asset_id"]]),
                     "dependencies": dependencies}
 
+    def dependency_network(self, project_id, reference, *, direction="dependencies",
+                           max_depth=4, max_nodes=100, max_edges=300):
+        """Inspect exact declared links in one authorized local project.
+
+        Edges always point from the declaring revision to its referenced
+        revision, even in reverse (dependents) traversal. Historical nodes
+        are never substituted by current ones. Only identities are returned;
+        this is structural impact discovery, not proof of semantic invalidity.
+        Bounds apply to the output, not verification of the project history.
+        """
+        if direction not in ("dependencies", "dependents"):
+            raise ValueError("Unknown dependency direction")
+        for value, lower, upper in ((max_depth, 0, 16), (max_nodes, 1, 256),
+                                    (max_edges, 1, 1024)):
+            if type(value) is not int or not lower <= value <= upper:
+                raise ValueError("Invalid dependency network bound")
+        if not isinstance(reference, str) or not _COGNITIVE_REF.fullmatch(reference):
+            return None
+        self._init()
+        conn = self.db.conn
+        with conn:
+            conn.execute("BEGIN")
+            index = {}
+            latest = _verified_history(conn, project_id, revision_index=index)
+            root = _resolve_cognitive_reference(reference, index)
+            if root is None:
+                return None
+
+            def key(asset):
+                return (asset["asset_id"], asset["revision"])
+
+            def links(asset):
+                resolved = set()
+                missing = 0
+                for ref in set(asset["evidence"]):
+                    if not ref.startswith("cognitive:"):
+                        continue
+                    target = _resolve_cognitive_reference(ref, index)
+                    if target is None or key(target) == key(asset):
+                        missing += 1
+                    else:
+                        resolved.add(key(target))
+                return sorted(resolved), missing
+
+            # Reverse traversal includes historical declaring revisions, so
+            # dependencies through an older intermediate node remain visible.
+            reverse = {}
+            if direction == "dependents":
+                for source_key, asset in index.items():
+                    targets, _ = links(asset)
+                    for target_key in targets:
+                        reverse.setdefault(target_key, []).append(source_key)
+
+            root_key = key(root)
+            queue = [(root_key, 0)]
+            seen = {root_key}
+            edges = []
+            edge_keys = set()
+            unresolved = []
+            truncated = False
+            for node_key, depth in queue:
+                if direction == "dependencies":
+                    neighbors, missing = links(index[node_key])
+                    if missing:
+                        unresolved.append({"source": _revision_identity(index[node_key]),
+                                           "count": missing})
+                else:
+                    neighbors = sorted(reverse.get(node_key, ()))
+                for neighbor in neighbors:
+                    pair = ((node_key, neighbor) if direction == "dependencies"
+                            else (neighbor, node_key))
+                    if pair in edge_keys:
+                        continue
+                    if depth >= max_depth or len(edges) >= max_edges:
+                        truncated = True
+                        continue
+                    if neighbor not in seen:
+                        if len(seen) >= max_nodes:
+                            truncated = True
+                            continue
+                        seen.add(neighbor)
+                        queue.append((neighbor, depth + 1))
+                    edge_keys.add(pair)
+                    source, target = (index[k] for k in pair)
+                    edges.append({"source": _revision_identity(source),
+                                  "target": _revision_identity(target)})
+
+            return {"root": _revision_identity(root), "direction": direction,
+                    "nodes": [
+                        {"identity": _revision_identity(index[k]),
+                         "current": _revision_identity(latest[k[0]]),
+                         "depth": depth}
+                        for k, depth in queue
+                    ],
+                    "edges": edges, "unresolved": unresolved,
+                    "truncated": truncated}
+
     def recall(self, project_id, task, limit=10):
         self._init()
         conn = self.db.conn

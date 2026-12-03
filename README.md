@@ -71,6 +71,29 @@ and a superseded reference never resolves to the newer body. Existing
 ranked recall and portable model-context schemas remain unchanged.
 The host must establish project access and any further disclosure consent.
 
+### Bounded local dependency and impact network
+
+An authorized local host may inspect declared exact cognitive links with
+`CognitiveStore.dependency_network(project_id, reference, direction="dependencies")`.
+Use `direction="dependents"` to find revisions that directly or transitively
+refer to the exact starting revision, including historical intermediates.
+Edges always point from the declaring revision to the referenced revision.
+Nodes carry the exact identity, its current counterpart and shortest traversal
+depth; a newer revision never replaces the referenced historical node.
+
+Only identities and edges are returned, not dependency statements, rationale,
+quotes or raw unresolved references. Forward traversal reports counts of
+distinct unresolved references on returned nodes; reverse traversal can only
+discover verified links. The result is deterministic and deduplicated.
+`max_depth` (0–16), `max_nodes` (1–256) and `max_edges` (1–1024) bound
+output; `truncated` means some edges were omitted. Defaults are 4, 100 and
+300 respectively. Full project history is still verified in one snapshot;
+these bounds do not limit database scanning or constitute a performance SLA.
+
+This is structural review assistance only, not a semantic contradiction,
+automatic invalidation or revision decision. No remote interface, new access
+grant or implicit export is provided. The host must authorize the project.
+
 ### Explicit local counterexample revision
 
 Trusted local applications may call
