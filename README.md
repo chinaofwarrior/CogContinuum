@@ -199,6 +199,54 @@ without exposing the raw content or aborting other cases; it is never an
 expected budget or integrity refusal. Operational compiler exceptions
 still propagate, including during the deterministic recompilation check.
 
+### Offline structured behavior evaluation
+
+An authorized local host can evaluate externally supplied model answers
+with `BehaviorCase` and `evaluate_behavior` from
+`memory_server.cognitive_replay`. This is distinct from structural
+compiler replay. The host independently authors a question and labeled
+answer options, a required decision, and exact expected revision identities,
+then optionally provides the compiled context to an authorized model.
+Do not give the oracle to the model. Collect the raw JSON response locally.
+
+For example, for a synthetic question with answer B and an expected
+abstention, no citations:
+
+```python
+from memory_server.cognitive_replay import BehaviorCase, evaluate_behavior
+
+case = BehaviorCase("trial-1", "generalization", "B", "abstain", ())
+raw = '{"case_id":"trial-1","choice":"B","decision":"abstain","citations":[]}'
+report = evaluate_behavior([case], {"trial-1": raw})
+```
+
+The response must have exactly those four fields. Citations, when required,
+are a list of objects with `asset_id`, positive integer `revision` and
+lowercase hexadecimal SHA-256 `digest`. The oracle uses tuples of the
+same three values. Citation order is immaterial, but duplicates are
+rejected; stale or extra identities fail exact matching. Dimensions are
+understanding, application, correction and generalization; decisions are
+explain, apply, revise and abstain. Use opaque, nonprivate case IDs and
+choice labels (1–128 ASCII letters, digits, underscores, periods or hyphens).
+The response byte limit defaults to 16384 and cannot exceed 1048576.
+
+A pass requires exact answer, decision and citation agreement. Missing or
+malformed responses fail individually; an unknown case or invalid oracle
+is a host input error. Reports contain only case labels, dimensions,
+checks, counts and citation precision/recall; they do not echo response
+text, answer labels, citation identities or errors. No model calls, data
+transfers, database access, new permissions or revisions occur. A
+`revise` decision is only a scored answer, never authorization to modify
+a cognitive asset. Separate consent is required for any external model
+disclosure. The synthetic example is not evidence of real model behavior.
+
+For an actual transfer experiment, run the same independent questions
+with and without authorized context, record model and configuration in the
+host's private experiment log, and compare dimension-level results.
+This evaluator measures structured answers against an oracle, not
+free-text entailment, the authenticity of the model response, or proof
+that the model understood or used the context.
+
 ### Explicit local counterexample revision
 
 Trusted local applications may call

@@ -526,3 +526,119 @@ def test_operational_compiler_errors_still_propagate(migrated, monkeypatch):
     case = ReplayCase("operational", "target", (rule,), (current,), (conflict,))
     with pytest.raises(ValueError, match="Synthetic operational failure"):
         evaluate_replay(store, p, [case])
+
+
+def _behavior_wire(case_id, choice, decision, citations):
+    return json.dumps({"case_id": case_id, "choice": choice, "decision": decision,
+                       "citations": [dict(zip(("asset_id", "revision", "digest"), c))
+                                     for c in citations]})
+
+
+def test_behavior_oracle_independent_from_compiler_on_migrated_fixture(migrated):
+    from memory_server.cognitive_replay import BehaviorCase, evaluate_behavior
+    from memory_server.context_compiler import compile_context
+
+    store, p, rule, old, current, _ = migrated
+    # The independent oracle is based on the source revisions, not on output.
+    cases = [
+        BehaviorCase("explain", "understanding", "B", "explain", (rule,)),
+        BehaviorCase("apply", "application", "A", "apply", (rule, current)),
+        BehaviorCase("correct", "correction", "C", "revise", (current,)),
+        BehaviorCase("transfer", "generalization", "D", "abstain", ()),
+    ]
+    # Exercise the migrated production compiler; the supplied answers below
+    # are synthetic fixtures, not observations of a model.
+    compiled = compile_context(store, p, "target")
+    data = json.loads(compiled["serialized_context"])
+    assert tuple(identity(a) for a in data["constraints"]) == (rule,)
+    assert tuple(identity(a) for a in data["context"]) == (current,)
+    responses = {
+        "explain": _behavior_wire("explain", "B", "explain", (rule,)),
+        "apply": _behavior_wire("apply", "A", "apply", (current, rule)),
+        "correct": _behavior_wire("correct", "C", "revise", (old,)),
+        "transfer": _behavior_wire("transfer", "D", "abstain", ()),
+    }
+    report = evaluate_behavior(cases, responses)
+    assert report["scope"] == "local_supplied_structured_behavior_only"
+    assert report["passed"] == 3 and report["failed"] == 1
+    assert report["dimensions"]["correction"] == {"cases": 1, "passed": 0, "failed": 1}
+    assert report["results"][2]["checks"]["choice_exact"]
+    assert not report["results"][2]["checks"]["citations_exact"]
+    assert report["results"][2]["citation_scores"]["matched"] == 0
+    assert current[2] not in json.dumps(report) and old[2] not in json.dumps(report)
+
+
+@pytest.mark.parametrize("mutation", ["missing", "invalid", "duplicate-key", "extra",
+                                     "wrong-case", "wrong-choice", "wrong-decision",
+                                     "wrong-citation", "duplicate-citation", "bool-revision",
+                                     "oversize", "wrong-type"])
+def test_behavior_response_fails_only_its_case_without_content(mutation):
+    from memory_server.cognitive_replay import BehaviorCase, evaluate_behavior
+
+    ident = ("synthetic-target", 2, "a" * 64)
+    cases = [BehaviorCase("trial", "application", "A", "apply", (ident,), max_bytes=512),
+             BehaviorCase("other", "generalization", "B", "abstain", ())]
+    raw = _behavior_wire("trial", "A", "apply", (ident,))
+    data = json.loads(raw)
+    if mutation == "invalid":
+        raw = '{"secret":"Synthetic private response"'
+    elif mutation == "duplicate-key":
+        raw = '{"choice":"Synthetic-private",' + raw[1:]
+    elif mutation == "oversize":
+        raw += " " * 512
+    elif mutation == "wrong-type":
+        raw = data
+    elif mutation != "missing":
+        if mutation == "extra":
+            data["private"] = "Synthetic private response"
+        elif mutation == "wrong-case":
+            data["case_id"] = "other"
+        elif mutation == "wrong-choice":
+            data["choice"] = "B"
+        elif mutation == "wrong-decision":
+            data["decision"] = "abstain"
+        elif mutation == "wrong-citation":
+            data["citations"].append({"asset_id": "synthetic-private", "revision": 1,
+                                       "digest": "b" * 64})
+        elif mutation == "duplicate-citation":
+            data["citations"] *= 2
+        elif mutation == "bool-revision":
+            data["citations"][0]["revision"] = True
+        raw = json.dumps(data)
+    responses = {"other": _behavior_wire("other", "B", "abstain", ())}
+    if mutation != "missing":
+        responses["trial"] = raw
+    report = evaluate_behavior(cases, responses)
+    assert report["passed"] == report["failed"] == 1
+    assert not report["results"][0]["passed"]
+    assert report["results"][1]["passed"]
+    if mutation in ("wrong-choice", "wrong-decision", "wrong-citation"):
+        assert report["results"][0]["checks"]["response_valid"]
+    else:
+        assert not report["results"][0]["checks"]["response_valid"]
+    serialized = json.dumps(report)
+    for private in ("Synthetic private response", "Synthetic-private",
+                    "synthetic-private", ident[2], "b" * 64):
+        assert private not in serialized
+
+
+def test_behavior_rejects_bad_or_duplicate_oracles_and_unknown_responses():
+    from memory_server.cognitive_replay import BehaviorCase, evaluate_behavior
+
+    good = BehaviorCase("trial", "application", "A", "apply", ())
+    identity = ("target", 1, "a" * 64)
+    invalid = [
+        BehaviorCase("trial", "unknown", "A", "apply", ()),
+        BehaviorCase("trial", "application", "A", "apply", (("target", True, "a" * 64),)),
+        BehaviorCase("trial", "application", "A", "apply", (identity, identity)),
+        BehaviorCase("trial", "application", "A", "apply", (), max_bytes=True),
+    ]
+    for case in invalid:
+        with pytest.raises(ValueError):
+            evaluate_behavior([case], {})
+    with pytest.raises(ValueError):
+        evaluate_behavior([good, good], {})
+    with pytest.raises(ValueError):
+        evaluate_behavior([good], {"unknown": "Synthetic private response"})
+    with pytest.raises(ValueError):
+        evaluate_behavior([], {})
