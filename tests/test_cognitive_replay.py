@@ -285,3 +285,54 @@ def test_dependency_replay_rejects_nested_extra_metadata(migrated, monkeypatch):
     assert report["failed"] == 1
     assert not report["results"][0]["checks"]["dependency_projection"]
     assert "Synthetic forbidden body" not in json.dumps(report)
+
+
+@pytest.mark.parametrize("fmt", ["json", "chat_messages"])
+def test_network_replay_after_passport(migrated, fmt):
+    store, p, rule, old, current, conflict = migrated
+    _, ref, challenger, _, _ = conflict
+    ident = lambda i: dict(zip(("asset_id", "revision", "digest"), i))
+    node = lambda i, c, depth: {"identity": ident(i), "current": ident(c), "depth": depth}
+    rule_graph = {"root": ident(rule), "direction": "dependencies",
+                  "nodes": [node(rule, rule, 0)], "edges": [], "unresolved": [],
+                  "truncated": False}
+    challenge_graph = {"root": ident(challenger), "direction": "dependencies",
+                       "nodes": [node(challenger, challenger, 0), node(old, current, 1)],
+                       "edges": [{"source": ident(challenger), "target": ident(old)}],
+                       "unresolved": [], "truncated": False}
+    kwargs = dict(output_format=fmt, dependencies=((challenger, ref, "superseded", old, current),),
+                  network_depth=2)
+    good = ReplayCase("network-good", "challenge", (rule,), (challenger,), (conflict,),
+                      networks=((rule, rule_graph), (challenger, challenge_graph)), **kwargs)
+    wrong = ReplayCase("network-wrong", "challenge", (rule,), (challenger,), (conflict,),
+                       networks=((rule, rule_graph), (challenger, {**challenge_graph, "edges": []})), **kwargs)
+    report = evaluate_replay(store, p, [good, wrong])
+    assert report["passed"] == report["failed"] == 1
+    assert report["results"][0]["checks"]["network_projection"]
+    assert not report["results"][1]["checks"]["networks_exact"]
+    assert old[2] not in json.dumps(report)
+
+
+def test_network_replay_rejects_nested_extra_metadata(migrated, monkeypatch):
+    import hashlib
+    import memory_server.cognitive_replay as replay
+    store, p, rule, old, current, conflict = migrated
+    _, ref, challenger, _, _ = conflict
+    original = replay.compile_context
+
+    def contaminated(*args, **kwargs):
+        result = original(*args, **kwargs)
+        data = json.loads(result["serialized_context"])
+        data["context"][0]["dependency_network"]["nodes"][1]["identity"]["private"] = "Synthetic forbidden network body"
+        raw = json.dumps(data).encode("utf-8")
+        return {**result, "serialized_context": raw.decode(), "bytes": len(raw),
+                "digest": hashlib.sha256(raw).hexdigest()}
+
+    monkeypatch.setattr(replay, "compile_context", contaminated)
+    case = ReplayCase("network-privacy", "challenge", (rule,), (challenger,), (conflict,),
+                      dependencies=((challenger, ref, "superseded", old, current),),
+                      network_depth=2, networks=())
+    report = evaluate_replay(store, p, [case])
+    assert report["failed"] == 1
+    assert not report["results"][0]["checks"]["network_projection"]
+    assert "Synthetic forbidden network body" not in json.dumps(report)
