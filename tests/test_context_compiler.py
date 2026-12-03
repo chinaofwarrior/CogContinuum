@@ -169,3 +169,50 @@ def test_compiler_rejects_unknown_changed_field(projects, monkeypatch):
     monkeypatch.setattr(store, "recall", contaminated)
     with pytest.raises(ValueError, match="Invalid cognitive lineage fields"):
         compile_context(store, p, "rule")
+
+
+@pytest.mark.parametrize("fmt", ["json", "chat_messages"])
+def test_opt_in_dependency_context_exact_budget_and_privacy(projects, fmt):
+    store, p, q = projects
+    old = put(store, p, "base", "Synthetic historical body")
+    current = store.put(p, "base", "method", "Synthetic current body",
+                        "Synthetic rationale", ["synthetic-reference"], expected_revision=1)
+    stable = put(store, p, "stable", "Synthetic stable body")
+    foreign = put(store, q, "foreign", "Synthetic foreign body")
+    reference = lambda a: "cognitive:{asset_id}@{revision}:{digest}".format(**a)
+    refs = [reference(old), reference(stable), reference(foreign), "cognitive:invalid"]
+    put(store, p, "consumer", "Synthetic consumer", refs=refs)
+    normal = decode(compile_context(store, p, "consumer", output_format=fmt))
+    assert normal["schema"] == "cogcontinuum/context/1"
+    assert "dependencies" not in normal["context"][0]
+    result = compile_context(store, p, "consumer", output_format=fmt, include_dependencies=True)
+    data = decode(result)
+    assert data["schema"] == "cogcontinuum/context/2"
+    assert [a["asset_id"] for a in data["context"]] == ["consumer"]
+    details = data["context"][0]["dependencies"]
+    assert [d["status"] for d in details] == ["superseded", "current", "unresolved", "unresolved"]
+    assert details[0]["target"] == {k: old[k] for k in ("asset_id", "revision", "digest")}
+    assert details[0]["current_target"] == {k: current[k] for k in ("asset_id", "revision", "digest")}
+    assert details[2] == {"reference": refs[2], "status": "unresolved"}
+    for body in ("Synthetic historical body", "Synthetic current body", "Synthetic stable body", "Synthetic foreign body"):
+        assert body not in result["serialized_context"]
+    assert result == compile_context(store, p, "consumer", output_format=fmt,
+                                     include_dependencies=True, max_bytes=result["bytes"])
+    smaller = compile_context(store, p, "consumer", output_format=fmt,
+                              include_dependencies=True, max_bytes=result["bytes"] - 1)
+    assert decode(smaller)["context"] == []
+    assert smaller["omitted_due_to_budget"] == 1
+    with pytest.raises(ValueError, match="boolean"):
+        compile_context(store, p, "consumer", include_dependencies=1)
+
+
+def test_required_dependency_projection_cannot_be_stripped_to_fit(projects):
+    store, p, _ = projects
+    base = put(store, p, "base", "Synthetic dependency")
+    put(store, p, "rule", "Required boundary", "constraint",
+        ["cognitive:{asset_id}@{revision}:{digest}".format(**base)])
+    result = compile_context(store, p, "unmatched", candidate_limit=0, include_dependencies=True)
+    assert decode(result)["constraints"][0]["dependencies"][0]["status"] == "current"
+    with pytest.raises(ContextBudgetError):
+        compile_context(store, p, "unmatched", candidate_limit=0,
+                        include_dependencies=True, max_bytes=result["bytes"] - 1)
