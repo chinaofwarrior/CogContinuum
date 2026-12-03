@@ -359,3 +359,109 @@ def test_exact_revision_recall_does_not_take_host_transaction(projects):
     finally:
         conn.rollback()
     assert store.recall_revision(p, reference(old))["current"] == old
+
+def test_dependency_network_preserves_diamond_and_historical_impact(projects):
+    store, p, _ = projects
+    base = put(store, p, "base", "Synthetic foundation")
+    a = put(store, p, "a", "Synthetic branch A", refs=[reference(base)])
+    b = put(store, p, "b", "Synthetic branch B", refs=[reference(base)])
+    root = put(store, p, "root", "Synthetic combined claim",
+               refs=[reference(b), reference(a), reference(a)])
+    latest = put(store, p, "base", "Synthetic replacement", rev=1)
+    newer_a = put(store, p, "a", "New branch A", refs=[reference(latest)], rev=1)
+    result = store.dependency_network(p, reference(root))
+    assert result["nodes"] == [
+        {"identity": root, "current": root, "depth": 0},
+        {"identity": a, "current": newer_a, "depth": 1},
+        {"identity": b, "current": b, "depth": 1},
+        {"identity": base, "current": latest, "depth": 2},
+    ]
+    assert result["edges"] == [
+        {"source": root, "target": a}, {"source": root, "target": b},
+        {"source": a, "target": base}, {"source": b, "target": base},
+    ]
+    assert result["unresolved"] == []
+    assert result["truncated"] is False
+    reverse = store.dependency_network(p, reference(base), direction="dependents")
+    assert [node["identity"] for node in reverse["nodes"]] == [base, a, b, root]
+    assert reverse["edges"] == [
+        {"source": a, "target": base}, {"source": b, "target": base},
+        {"source": root, "target": a}, {"source": root, "target": b},
+    ]
+    assert not reverse["truncated"]
+    assert [node["identity"] for node in store.dependency_network(
+        p, reference(latest), direction="dependents")["nodes"]] == [latest, newer_a]
+
+
+def test_dependency_network_privacy_and_incremental_passport(projects):
+    store, p, q = projects
+    foreign = put(store, q, "foreign", "Synthetic private project text")
+    base = put(store, p, "base", "Synthetic dependency body")
+    root = put(store, p, "root", "Synthetic root",
+               refs=[reference(base), reference(foreign), "cognitive:malformed",
+                     "cognitive:malformed", "synthetic-unrelated-reference"])
+    expected = store.dependency_network(p, reference(root))
+    assert expected["unresolved"] == [{"source": root, "count": 2}]
+    assert expected["nodes"][-1]["identity"] == base
+    assert store.dependency_network(p, reference(foreign)) is None
+    assert store.dependency_network(p, reference(root)[:-64] + "0" * 64) is None
+    assert "Synthetic" not in str(expected)
+    assert "malformed" not in str(expected)
+    # Separate destination with no foreign asset: unresolved links cannot
+    # grant access and later authorized imports restore only exact links.
+    dest = store.db.create_project("synthetic-destination")["id"]
+    bundle = passport(store, p, asset_ids=["root"])
+    import_passport(store, dest, bundle, expected_digest=bundle["digest"])
+    partial = store.dependency_network(dest, reference(root))
+    assert partial["edges"] == []
+    assert partial["unresolved"] == [{"source": root, "count": 3}]
+    bundle = passport(store, p, asset_ids=["base"])
+    import_passport(store, dest, bundle, expected_digest=bundle["digest"])
+    assert store.dependency_network(dest, reference(root)) == expected
+
+
+@pytest.mark.parametrize("limits", [
+    {"max_depth": 0}, {"max_depth": 1}, {"max_nodes": 1},
+    {"max_nodes": 2}, {"max_edges": 1},
+])
+def test_dependency_network_marks_output_truncation(projects, limits):
+    store, p, _ = projects
+    base = put(store, p, "base", "Synthetic base")
+    middle = put(store, p, "middle", "Synthetic middle", refs=[reference(base)])
+    root = put(store, p, "root", "Synthetic root", refs=[reference(middle)])
+    for direction, start in (("dependencies", root), ("dependents", base)):
+        result = store.dependency_network(p, reference(start), direction=direction, **limits)
+        assert result["truncated"] is True
+        assert len(result["nodes"]) <= limits.get("max_nodes", 100)
+        assert len(result["edges"]) <= limits.get("max_edges", 300)
+        for node in result["nodes"]:
+            assert node["depth"] <= limits.get("max_depth", 4)
+        for edge in result["edges"]:
+            assert all(edge[end] in [node["identity"] for node in result["nodes"]]
+                       for end in ("source", "target"))
+    assert not store.dependency_network(
+        p, reference(root), max_depth=2, max_nodes=3, max_edges=2)["truncated"]
+
+
+def test_dependency_network_rejects_invalid_bounds_and_protects_transactions(projects):
+    store, p, q = projects
+    root = put(store, p, "root", "Synthetic root")
+    for limits in ({"max_depth": True}, {"max_nodes": 0},
+                   {"max_edges": 1025}, {"direction": "unknown"}):
+        with pytest.raises(ValueError):
+            store.dependency_network(p, reference(root), **limits)
+    conn = store.db.conn
+    conn.execute("BEGIN")
+    try:
+        with pytest.raises(ValueError, match="own transaction"):
+            store.dependency_network(p, reference(root))
+        assert conn.in_transaction
+    finally:
+        conn.rollback()
+    with conn:
+        conn.execute("UPDATE cognitive_revisions SET digest=? WHERE project_id=?",
+                     ("0" * 64, p))
+    with pytest.raises(CognitiveIntegrityError):
+        store.dependency_network(p, reference(root))
+    assert not conn.in_transaction
+    assert store.dependency_network(q, reference(root)) is None
