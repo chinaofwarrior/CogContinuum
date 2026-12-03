@@ -94,6 +94,28 @@ This is structural review assistance only, not a semantic contradiction,
 automatic invalidation or revision decision. No remote interface, new access
 grant or implicit export is provided. The host must authorize the project.
 
+### Opt-in local dependency context
+
+Trusted local callers of `compile_context(store, project_id, task,
+include_dependencies=True)` explicitly select `cogcontinuum/context/2`.
+The default context/1 and the existing MCP interface are unchanged.
+For each included asset, context/2 carries its direct declared cognitive
+references and status (current, superseded or unresolved), with exact
+historical and current identities when resolved in the authorized project.
+No dependency body, extra evidence quotation or new project access is
+included. Unresolved references were already present in the asset evidence.
+All identities are read in the same verified recall snapshot, and the
+entire optional asset including its dependencies and conflict notices
+must fit the serialized byte budget; required assets cannot lose notices
+to fit. This is not recursive graph export or proof of semantic validity.
+
+To independently replay context/2, provide `ReplayCase.dependencies` as an
+ordered tuple of (declaring identity, reference, status, target identity
+or None, current identity or None). An empty tuple opts in with no expected
+links; None keeps context/1. The replay verifies the exact oracle and
+nested identity allowlists and returns counts/checks only.
+External disclosure still requires separate host consent.
+
 ### Explicit local counterexample revision
 
 Trusted local applications may call
