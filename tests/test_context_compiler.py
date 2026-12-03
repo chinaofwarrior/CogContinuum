@@ -129,3 +129,43 @@ server.db.close()
     # traceback in CI instead of only reporting CalledProcessError.
     subprocess.run([sys.executable, "-c", script], env=env, check=True,
                    text=True, timeout=60)
+
+
+def test_compiler_projects_nested_lineage_and_conflict_identity_fields(projects, monkeypatch):
+    store, p, _ = projects
+    old = put(store, p, "rule", "Original boundary", "constraint")
+    store.put(p, "rule", "constraint", "Revised boundary", "Synthetic rationale",
+              ["synthetic-reference"], expected_revision=1)
+    link = "cognitive:{asset_id}@{revision}:{digest}".format(**old)
+    put(store, p, "challenge", "Synthetic challenge", "counterexample", [link])
+    original = store.recall
+
+    def contaminated(*args, **kwargs):
+        data = original(*args, **kwargs)
+        data["constraints"][0]["revision_lineage"]["private"] = "Synthetic forbidden metadata"
+        data["constraints"][0]["revision_lineage"]["parent"]["private"] = "Synthetic forbidden metadata"
+        data["conflicts"][0]["private"] = "Synthetic forbidden metadata"
+        for key in ("challenger", "target", "current_target"):
+            data["conflicts"][0][key]["private"] = "Synthetic forbidden metadata"
+        return data
+
+    baseline = compile_context(store, p, "challenge")
+    monkeypatch.setattr(store, "recall", contaminated)
+    actual = compile_context(store, p, "challenge")
+    assert actual == baseline
+    assert "Synthetic forbidden metadata" not in actual["serialized_context"]
+
+
+def test_compiler_rejects_unknown_changed_field(projects, monkeypatch):
+    store, p, _ = projects
+    put(store, p, "rule", "Boundary", "constraint")
+    original = store.recall
+
+    def contaminated(*args, **kwargs):
+        data = original(*args, **kwargs)
+        data["constraints"][0]["revision_lineage"]["changed_fields"].append("private")
+        return data
+
+    monkeypatch.setattr(store, "recall", contaminated)
+    with pytest.raises(ValueError, match="Invalid cognitive lineage fields"):
+        compile_context(store, p, "rule")
