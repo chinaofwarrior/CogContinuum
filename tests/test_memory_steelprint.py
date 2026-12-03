@@ -527,13 +527,12 @@ def test_legacy_steelprint_schema_migrates_existing_rows(tmp_path, stale):
         for table, columns, old_unique, new_unique in (
             ("memory_steelprints", ("memory_revision",),
              "claim_object, memory_revision)", "claim_object)"),
-            ("memory_conflicts", ("memory_revision_a", "memory_revision_b"),
-             "claim_predicate, memory_revision_a, memory_revision_b)", "claim_predicate)"),
+            ("memory_conflicts", ("memory_revision_a", "memory_revision_b", "stamp_id_a", "stamp_id_b"),
+             "claim_predicate, memory_revision_a, memory_revision_b, stamp_id_a, stamp_id_b)", "claim_predicate)"),
         ):
             sql = db.conn.execute("SELECT sql FROM sqlite_master WHERE name=?", (table,)).fetchone()[0]
-            for column in columns:
-                sql = "\n".join(line for line in sql.splitlines()
-                                if column + " INTEGER" not in line)
+            sql = "\n".join(line for line in sql.splitlines()
+                            if not any(line.strip().startswith(c + " ") for c in columns))
             sql = sql.replace(old_unique, new_unique)
             fields = [row["name"] for row in db.conn.execute(f"PRAGMA table_info({table})")
                       if row["name"] not in columns]
@@ -557,7 +556,8 @@ def test_legacy_steelprint_schema_migrates_existing_rows(tmp_path, stale):
         assert service.get_memory_steelprint(a["id"])["evidence"][0]["memory_revision"] == 1
         assert service.list_conflicts(pid)[0]["id"] != old["id"]
     else:
-        assert service.list_conflicts(pid)[0]["id"] == old["id"]
+        assert service.list_conflicts(pid)[0]["id"] != old["id"]
+        assert service.list_conflicts(pid, status="legacy")[0]["id"] == old["id"]
         assert len(service.get_memory_steelprint(a["id"])["evidence"]) == 1
     assert not db.conn.execute("PRAGMA foreign_key_check").fetchall()
     db.update_memory(a["id"], content="Revised remote access rule.")
@@ -753,4 +753,74 @@ def test_conflict_writes_preserve_host_transaction(tmp_path, operation):
     db.conn.rollback()
     assert service.get_source(source["id"])["title"] == source["title"]
     assert service.resolve_conflict(conflict["id"])["status"] == "resolved"
+    db.close()
+
+
+def test_same_revision_new_stamp_pair_requires_independent_review(tmp_path):
+    db, pid, service, source, evidence, b = _atomic_conflict_fixture(tmp_path)
+    first_span = service.add_evidence(source["id"], "Remote access is disabled.")
+    second_span = service.add_evidence(source["id"], "Remote access is disabled by policy.")
+    def stamp(span):
+        return service.stamp_memory(b["id"], [span["id"]],
+            claim_subject="remote access", claim_predicate="state", claim_object="disabled")
+    stamp(first_span)
+    first = service.list_conflicts(pid)[0]
+    assert first["stamp_id_a"] and first["stamp_id_b"]
+    service.resolve_conflict(first["id"])
+    assert not service.list_conflicts(pid)
+    stamp(second_span)
+    current = service.list_conflicts(pid)
+    assert len(current) == 1 and current[0]["id"] != first["id"]
+    assert service._conflict_key(current[0]) != service._conflict_key(first)
+    assert service._evidence_conflict_score(pid, [first_span["id"]]) == 0
+    assert service._evidence_conflict_score(pid, [second_span["id"]]) == 0.9
+    assert service._evidence_conflict_score(pid, [evidence["id"]]) == 0.9
+    service.detect_conflicts(pid)
+    assert service.list_conflicts(pid)[0]["id"] == current[0]["id"]
+    assert service.list_conflicts(pid, status="resolved")[0]["id"] == first["id"]
+    with db.conn:
+        db.conn.execute("UPDATE evidence_spans SET quoted_text=? WHERE id=?",
+                        ("Damaged synthetic span", second_span["id"]))
+    assert not service.list_conflicts(pid)
+    assert service._evidence_conflict_score(pid, [evidence["id"]]) == 0
+    db.close()
+
+
+def test_versioned_conflict_migration_preserves_review_without_inheriting_it(tmp_path):
+    db, pid, service, source, evidence, b = _atomic_conflict_fixture(tmp_path)
+    other = service.add_evidence(source["id"], "Remote access is disabled.")
+    service.stamp_memory(b["id"], [other["id"]], claim_subject="remote access",
+                         claim_predicate="state", claim_object="disabled")
+    old = service.list_conflicts(pid)[0]
+    service.resolve_conflict(old["id"], status="dismissed")
+    db_path = db.db_path
+    with db.conn:
+        sql = db.conn.execute("SELECT sql FROM sqlite_master WHERE name='memory_conflicts'").fetchone()[0]
+        columns = ("stamp_id_a", "stamp_id_b")
+        sql = "\n".join(line for line in sql.splitlines()
+                        if not any(line.strip().startswith(c + " ") for c in columns))
+        sql = sql.replace(", stamp_id_a, stamp_id_b)", ")")
+        fields = ", ".join(row["name"] for row in db.conn.execute("PRAGMA table_info(memory_conflicts)")
+                           if row["name"] not in columns)
+        db.conn.execute("ALTER TABLE memory_conflicts RENAME TO old_memory_conflicts")
+        db.conn.execute(sql)
+        db.conn.execute(f"INSERT INTO memory_conflicts ({fields}) SELECT {fields} FROM old_memory_conflicts")
+        db.conn.execute("DROP TABLE old_memory_conflicts")
+    db.close()
+    db = MemoryDB(db_path)
+    service = MemorySteelprint(db)
+    legacy = service.list_conflicts(pid, status="legacy")
+    assert len(legacy) == 1 and legacy[0]["id"] == old["id"]
+    assert legacy[0]["status"] == "dismissed"
+    current = service.list_conflicts(pid)
+    assert len(current) == 1 and current[0]["id"] != old["id"]
+    assert current[0]["stamp_id_a"] and current[0]["stamp_id_b"]
+    assert service._evidence_conflict_score(pid, [other["id"]]) == 0.9
+    current_id = current[0]["id"]
+    assert not db.conn.execute("PRAGMA foreign_key_check").fetchall()
+    db.close()
+    db = MemoryDB(db_path)
+    service = MemorySteelprint(db)
+    assert service.list_conflicts(pid)[0]["id"] == current_id
+    assert len(service.list_conflicts(pid, status="legacy")) == 1
     db.close()
