@@ -199,7 +199,7 @@ def _direct_dependencies(asset, revision_index, latest):
     return dependencies
 
 
-def _declared_conflicts(assets, revision_index, selected_ids):
+def _declared_conflicts(assets, revision_index, selected_ids, selected_revisions=()):
     """Expose relevant explicit challenges without overriding any cognition.
 
     Check exact historical revision and digest in the same project. A challenge
@@ -222,7 +222,8 @@ def _declared_conflicts(assets, revision_index, selected_ids):
                     notices.append({"challenger": _revision_identity(challenger),
                                     "reference": ref, "status": "unresolved"})
                 continue
-            if not ({target["asset_id"], challenger["asset_id"]} & selected_ids):
+            if (not ({target["asset_id"], challenger["asset_id"]} & selected_ids)
+                    and (target["asset_id"], target["revision"], target["digest"]) not in selected_revisions):
                 continue
             current = latest[target["asset_id"]]
             notices.append({"challenger": _revision_identity(challenger),
@@ -510,7 +511,6 @@ class CognitiveStore:
             ranked.sort(key=lambda pair: (*(-n for n in pair[0]), pair[1]["asset_id"]))
             optional = [asset for _, asset in ranked[:max(0, min(100, limit))]]
             selected = required + optional
-            conflicts = _declared_conflicts(assets, revision_index, {a["asset_id"] for a in selected})
             for asset in selected:
                 asset["revision_lineage"] = _lineage(asset, revision_index)
                 asset["evidence_details"] = _resolve_evidence(conn, project_id, asset["evidence"])
@@ -519,6 +519,14 @@ class CognitiveStore:
                 if network_depth is not None:
                     asset["dependency_network"] = _dependency_network(
                         asset, revision_index, latest, "dependencies", network_depth, 100, 300)
+            graph_targets = {
+                (identity["asset_id"], identity["revision"], identity["digest"])
+                for asset in selected
+                for node in asset.get("dependency_network", {}).get("nodes", [])
+                for identity in (node["identity"],)
+            }
+            conflicts = _declared_conflicts(
+                assets, revision_index, {a["asset_id"] for a in selected}, graph_targets)
             return {"constraints": required, "context": optional,
                     "conflicts": conflicts,
                     "conflict_status": "explicit counterexample links only; semantic contradiction and resolution are not verified",
