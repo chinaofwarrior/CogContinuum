@@ -548,6 +548,10 @@ def test_dependency_review_exact_historical_pins_and_challenges(projects, damage
     assert clean["review"]["nodes"][0]["pinned_evidence"] == {
         "registered_local_span": 1, "unresolved": 0, "integrity_mismatch": 0}
     root = put(store, p, "root", "Synthetic consumer", refs=[reference(base)])
+    assert store.dependency_network(p, reference(root), include_review=True)["review"]["status"] == "no_structural_alert"
+    truncated = store.dependency_network(p, reference(root), include_review=True, max_depth=0)["review"]
+    assert truncated["graph_truncated"] and truncated["nodes"][0]["reasons"] == []
+    assert truncated["status"] == "review_required"
     latest = put(store, p, "base", "Synthetic newer premise", refs=[pin], rev=1)
     put(store, p, "old-challenge", "Synthetic old dispute", kind="counterexample",
         refs=[reference(base), reference(base)])
@@ -581,7 +585,7 @@ def test_dependency_review_exact_historical_pins_and_challenges(projects, damage
     assert "foreign-challenge" not in str(result)
 
 
-def test_dependency_review_missing_evidence_and_truncation_after_passport(projects):
+def test_dependency_review_missing_evidence_and_truncation_after_passport(projects, tmp_path):
     store, p, q = projects
     _, _, evidence, span = reviewed_fixture(store, p, q)
     pin = "{reference}@{span_digest}:{source_digest}".format(**evidence[0])
@@ -605,10 +609,19 @@ def test_dependency_review_missing_evidence_and_truncation_after_passport(projec
     assert short["review"]["status"] == "review_required"
     assert len(short["review"]["nodes"]) == 1
     evidence_bundle = passport(store, p, asset_ids=["base"], evidence_ids=[span["id"]])
-    # Same database has a globally unique span identity in the source project.
-    # Explicitly migrating to a separate database is tested elsewhere; this
-    # case ensures a local foreign span cannot satisfy the imported pin.
-    assert evidence_bundle["payload"]["evidence"][0]["id"] == span["id"]
+    other = MemoryDB(str(tmp_path / "review-destination.db"))
+    try:
+        dest = other.create_project("synthetic-destination")["id"]
+        remote = CognitiveStore(other)
+        import_passport(remote, dest, bundle, expected_digest=bundle["digest"])
+        assert remote.dependency_network(dest, reference(root), include_review=True) == result
+        import_passport(remote, dest, evidence_bundle, expected_digest=evidence_bundle["digest"])
+        recovered = remote.dependency_network(dest, reference(root), include_review=True)["review"]
+        assert recovered["nodes"][1]["pinned_evidence"]["registered_local_span"] == 1
+        assert recovered["nodes"][1]["reasons"] == ["unresolved_other_evidence"]
+        assert recovered["nodes"][0]["reasons"] == ["unresolved_dependency"]
+    finally:
+        other.close()
 
 
 def test_dependency_review_is_opt_in_and_preserves_host_transaction(projects):
