@@ -53,6 +53,24 @@ The separate Steelprint evidence status continues to describe only local
 registered spans, not cognitive links.
 
 
+### Exact local historical recall
+
+An already authorized local host can call
+`CognitiveStore.recall_revision(project_id, reference)` with
+`cognitive:<asset-id>@<revision>:<digest>`. The method returns the exact
+historical asset (with lineage and local span resolution), its current
+revision identity and direct declared cognitive dependencies. Dependencies
+identify the referenced version and its current counterpart as current
+or superseded, or remain unresolved. Missing, malformed, foreign and
+wrong-digest references are indistinguishable. Damaged project history
+fails closed. All reads share one transaction snapshot.
+
+This is an explicit local historical lookup, not a new remote tool or
+automatic graph traversal. Dependency bodies are not fetched implicitly,
+and a superseded reference never resolves to the newer body. Existing
+ranked recall and portable model-context schemas remain unchanged.
+The host must establish project access and any further disclosure consent.
+
 ### Explicit local counterexample revision
 
 Trusted local applications may call
