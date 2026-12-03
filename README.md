@@ -125,6 +125,11 @@ from the same verified recall snapshot (at most 100 nodes and 300 edges per
 root), including exact historical/current identities, edges, unresolved
 counts and an explicit truncation flag. No intermediate body or citation
 quotation is added. Graphs are structural, not semantic validity claims.
+Explicit current counterexamples to exact revisions visible in a selected
+network are included as identity-only conflict notices, even when the
+challenged premise is not a top-level selected asset. Other versions are
+not inferred to be challenged. Notices for omitted graphs are omitted
+unless independently relevant to another selected asset or graph.
 The entire asset, graph and relevant notices must fit the existing byte
 budget. The host must authorize the project and separate external disclosure;
 the MCP interface does not expose this new option.

@@ -84,12 +84,24 @@ def _project_asset(asset, include_dependencies=False, network_depth=None):
     return result
 
 
-def _relevant_notices(notices, selected_ids):
-    return [
-        _project_notice(notice) for notice in notices
+def _relevant_notices(notices, selected_assets):
+    selected_ids = {a["asset_id"] for a in selected_assets}
+    # Include challenges to exact visible graph premises, not other versions
+    # of those premises or graphs dropped by the byte budget.
+    graph_targets = {
+        (i["asset_id"], i["revision"], i["digest"])
+        for a in selected_assets
+        for node in a.get("dependency_network", {}).get("nodes", [])
+        for i in (node["identity"],)
+    }
+    def relevant(notice):
         if any(notice.get(key, {}).get("asset_id") in selected_ids
-               for key in ("challenger", "target", "current_target"))
-    ]
+               for key in ("challenger", "target", "current_target")):
+            return True
+        target = notice.get("target")
+        return target is not None and (target["asset_id"], target["revision"],
+                                       target["digest"]) in graph_targets
+    return [_project_notice(n) for n in notices if relevant(n)]
 
 
 def _serialize(payload, output_format):
@@ -131,7 +143,6 @@ def compile_context(store, project_id, task, *, max_bytes=16384,
     recall = store.recall(project_id, task, candidate_limit, **kwargs)
     constraints = [_project_asset(a, include_dependencies, network_depth) for a in recall["constraints"]]
     candidates = [_project_asset(a, include_dependencies, network_depth) for a in recall["context"]]
-    required_ids = {a["asset_id"] for a in constraints}
     payload = {
         "schema": ("cogcontinuum/context/3" if network_depth is not None else
                    "cogcontinuum/context/2" if include_dependencies else "cogcontinuum/context/1"),
@@ -141,7 +152,7 @@ def compile_context(store, project_id, task, *, max_bytes=16384,
         "context": [],
         "candidate_limit": candidate_limit,
         "omitted_due_to_budget": len(candidates),
-        "conflicts": _relevant_notices(recall["conflicts"], required_ids),
+        "conflicts": _relevant_notices(recall["conflicts"], constraints),
         "conflict_status": recall["conflict_status"],
         "evidence_status": recall["evidence_status"],
     }
@@ -153,12 +164,11 @@ def compile_context(store, project_id, task, *, max_bytes=16384,
     selected = []
     for candidate in candidates:
         trial = selected + [candidate]
-        ids = required_ids | {a["asset_id"] for a in trial}
         proposed = {
             **payload,
             "context": trial,
             "omitted_due_to_budget": len(candidates) - len(trial),
-            "conflicts": _relevant_notices(recall["conflicts"], ids),
+            "conflicts": _relevant_notices(recall["conflicts"], constraints + trial),
         }
         trial_bytes = _serialize(proposed, output_format)
         if len(trial_bytes) <= max_bytes:

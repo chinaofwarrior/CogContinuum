@@ -268,3 +268,39 @@ def test_network_required_and_explicit_opt_in(projects):
     assert len(decode(result)["constraints"][0]["dependency_network"]["nodes"]) == 2
     with pytest.raises(ContextBudgetError):
         compile_context(store, p, "unused", max_bytes=result["bytes"] - 1, **kwargs)
+
+
+@pytest.mark.parametrize("fmt", ["json", "chat_messages"])
+def test_transitive_counterexample_exact_scope_and_budget(projects, fmt):
+    store, p, q = projects
+    ref = lambda a: "cognitive:{asset_id}@{revision}:{digest}".format(**a)
+    base = put(store, p, "base", "Synthetic historical premise")
+    mid = put(store, p, "middle", "Synthetic intermediate", refs=[ref(base)])
+    put(store, p, "consumer", "Synthetic consumer", refs=[ref(mid)])
+    newer = store.put(p, "base", "method", "Synthetic later premise",
+                      "Synthetic rationale", ["synthetic-reference"], expected_revision=1)
+    challenge = put(store, p, "old-challenge", "Synthetic undisclosed old challenge",
+                    "counterexample", [ref(base)])
+    put(store, p, "new-challenge", "Synthetic undisclosed new challenge",
+        "counterexample", [ref(newer)])
+    put(store, q, "foreign-challenge", "Synthetic foreign challenge",
+        "counterexample", [ref(base)])
+    kwargs = dict(output_format=fmt, include_dependencies=True, network_depth=2)
+    result = compile_context(store, p, "consumer", **kwargs)
+    payload = decode(result)
+    assert payload["conflicts"] == [
+        {"status": "target_revised", "reference": ref(base),
+         "challenger": challenge, "target": base, "current_target": newer}]
+    assert "Synthetic undisclosed" not in result["serialized_context"]
+    assert "foreign-challenge" not in result["serialized_context"]
+    assert decode(compile_context(store, p, "consumer", output_format=fmt,
+                                  include_dependencies=True))["conflicts"] == []
+    assert decode(compile_context(store, p, "consumer", **{**kwargs, "network_depth": 1}))["conflicts"] == []
+    short = decode(compile_context(store, p, "consumer", max_bytes=result["bytes"] - 1, **kwargs))
+    assert short["context"] == [] and short["conflicts"] == []
+    put(store, p, "rule", "Mandatory synthetic boundary", "constraint", [ref(mid)])
+    required = compile_context(store, p, "unused", candidate_limit=0, **kwargs)
+    assert decode(required)["conflicts"] == payload["conflicts"]
+    with pytest.raises(ContextBudgetError):
+        compile_context(store, p, "unused", candidate_limit=0,
+                        max_bytes=required["bytes"] - 1, **kwargs)

@@ -336,3 +336,30 @@ def test_network_replay_rejects_nested_extra_metadata(migrated, monkeypatch):
     assert report["failed"] == 1
     assert not report["results"][0]["checks"]["network_projection"]
     assert "Synthetic forbidden network body" not in json.dumps(report)
+
+
+def test_transitive_challenge_replay_after_passport(migrated):
+    store, p, rule, old, current, conflict = migrated
+    ident = lambda i: dict(zip(("asset_id", "revision", "digest"), i))
+    ref = lambda i: "cognitive:{asset_id}@{revision}:{digest}".format(**ident(i))
+    middle = identity(store.put(p, "middle", "method", "Synthetic intermediate",
+                                "Synthetic rationale", [ref(old)]))
+    root = identity(store.put(p, "consumer", "method", "Synthetic consumer",
+                              "Synthetic rationale", [ref(middle)]))
+    node = lambda i, c, depth: {"identity": ident(i), "current": ident(c), "depth": depth}
+    rule_graph = {"root": ident(rule), "direction": "dependencies",
+                  "nodes": [node(rule, rule, 0)], "edges": [],
+                  "unresolved": [], "truncated": False}
+    root_graph = {"root": ident(root), "direction": "dependencies",
+                  "nodes": [node(root, root, 0), node(middle, middle, 1), node(old, current, 2)],
+                  "edges": [{"source": ident(root), "target": ident(middle)},
+                            {"source": ident(middle), "target": ident(old)}],
+                  "unresolved": [], "truncated": False}
+    kwargs = dict(dependencies=((root, ref(middle), "current", middle, middle),),
+                  network_depth=2, networks=((rule, rule_graph), (root, root_graph)))
+    good = ReplayCase("transitive-challenge", "consumer", (rule,), (root,), (conflict,), **kwargs)
+    wrong = ReplayCase("omitted-challenge", "consumer", (rule,), (root,), (), **kwargs)
+    report = evaluate_replay(store, p, [good, wrong])
+    assert report["passed"] == report["failed"] == 1
+    assert report["results"][0]["checks"]["conflicts_exact"]
+    assert not report["results"][1]["checks"]["conflicts_exact"]
