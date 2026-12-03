@@ -13,6 +13,7 @@ from .db import MemoryDB, _now, _uid
 
 _WORD_RE = re.compile(r"[A-Za-z0-9_]+", re.UNICODE)
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]+")
+_NUMBER_RE = re.compile(r"[+-]?\d+(?:[.,]\d+)*(?:[eE][+-]?\d+)?%?")
 _SENTENCE_RE = re.compile(r"[^。！？.!?\n]+[。！？.!?]?")
 _NEGATIONS = {
     "不", "不是", "不能", "没有", "并非", "禁止", "never", "not", "no",
@@ -444,16 +445,25 @@ class MemorySteelprint:
                 "status": "unsupported", "support_score": 0.0,
                 "contradiction_score": 0.0, "reason": "No valid evidence citation.",
             }
-        scores = [
-            _overlap(text, item["quoted_text"]) * float(item.get("trust_score") or 0.0)
-            for item in evidence
-        ]
-        support = max(scores, default=0.0)
-        contradiction = max(
-            (score for item, score in zip(evidence, scores)
-             if _polarity(text) != _polarity(item["quoted_text"]) and score >= 0.25),
-            default=0.0,
-        )
+        # Lexical relevance is not directional support. Opposing spans
+        # contribute only to contradiction, never to positive support.
+        polarity = _polarity(text)
+        numbers = set(_NUMBER_RE.findall(text))
+        support = 0.0
+        contradiction = 0.0
+        for item in evidence:
+            quote = item["quoted_text"]
+            trust = max(0.0, min(1.0, _finite_float(item.get("trust_score"), 0.0)))
+            score = _overlap(text, quote) * trust
+            if polarity != _polarity(quote):
+                if score >= 0.25:
+                    contradiction = max(contradiction, score)
+                continue
+            # A quantitative claim cannot borrow a high overlap score from
+            # a span missing any of its literal quantities. This is a
+            # necessary lexical check, not numerical or semantic entailment.
+            if numbers.issubset(set(_NUMBER_RE.findall(quote))):
+                support = max(support, score)
         if contradiction >= 0.25:
             status = "contradicted"
             reason = "Cited evidence has opposing polarity."
@@ -462,7 +472,7 @@ class MemorySteelprint:
             reason = "Claim is lexically grounded in cited evidence."
         else:
             status = "weak"
-            reason = "Citation exists, but support overlap is weak."
+            reason = "Citation exists, but directional or quantitative lexical support is weak."
         return {
             "status": status,
             "support_score": round(support, 4),
