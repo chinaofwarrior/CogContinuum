@@ -201,12 +201,15 @@ class CognitiveStore:
         self.db = db
 
     def _init(self):
-        self.db.conn.execute("""CREATE TABLE IF NOT EXISTS cognitive_revisions (
+        conn = self.db.conn
+        if conn.in_transaction:
+            raise ValueError("Cognitive operation requires its own transaction")
+        conn.execute("""CREATE TABLE IF NOT EXISTS cognitive_revisions (
             project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
             asset_id TEXT NOT NULL, revision INTEGER NOT NULL,
             payload TEXT NOT NULL, digest TEXT NOT NULL,
             PRIMARY KEY(project_id, asset_id, revision))""")
-        self.db.conn.commit()
+        conn.commit()
 
     def put(self, project_id, asset_id, kind, statement, rationale, evidence, expected_revision=0):
         if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", asset_id) or kind not in KINDS:
@@ -229,26 +232,31 @@ class CognitiveStore:
 
     def recall(self, project_id, task, limit=10):
         self._init()
-        revision_index = {}
-        assets = list(_verified_history(self.db.conn, project_id,
-                                        revision_index=revision_index).values())
-        required = sorted((a for a in assets if a["kind"]=="constraint"),key=lambda a:a["asset_id"])
-        query_terms = _terms(task)
-        ranked = []
-        for asset in assets:
-            if asset["kind"] == "constraint":
-                continue
-            score = _rank(asset, task, query_terms)
-            if score is not None:
-                ranked.append((score, asset))
-        ranked.sort(key=lambda pair: (*(-n for n in pair[0]), pair[1]["asset_id"]))
-        optional = [asset for _, asset in ranked[:max(0, min(100, limit))]]
-        selected = required + optional
-        conflicts = _declared_conflicts(assets, revision_index, {a["asset_id"] for a in selected})
-        for asset in selected:
-            asset["revision_lineage"] = _lineage(asset, revision_index)
-            asset["evidence_details"] = _resolve_evidence(self.db.conn, project_id, asset["evidence"])
-        return {"constraints": required, "context": optional,
-                "conflicts": conflicts,
-                "conflict_status": "explicit counterexample links only; semantic contradiction and resolution are not verified",
-                "evidence_status": "local span integrity checked; source authenticity and claim entailment are not verified"}
+        conn = self.db.conn
+        # One snapshot for revisions, conflict identities and evidence. Do not
+        # commit or roll back a transaction owned by the calling host.
+        with conn:
+            conn.execute("BEGIN")
+            revision_index = {}
+            assets = list(_verified_history(conn, project_id,
+                                            revision_index=revision_index).values())
+            required = sorted((a for a in assets if a["kind"]=="constraint"),key=lambda a:a["asset_id"])
+            query_terms = _terms(task)
+            ranked = []
+            for asset in assets:
+                if asset["kind"] == "constraint":
+                    continue
+                score = _rank(asset, task, query_terms)
+                if score is not None:
+                    ranked.append((score, asset))
+            ranked.sort(key=lambda pair: (*(-n for n in pair[0]), pair[1]["asset_id"]))
+            optional = [asset for _, asset in ranked[:max(0, min(100, limit))]]
+            selected = required + optional
+            conflicts = _declared_conflicts(assets, revision_index, {a["asset_id"] for a in selected})
+            for asset in selected:
+                asset["revision_lineage"] = _lineage(asset, revision_index)
+                asset["evidence_details"] = _resolve_evidence(conn, project_id, asset["evidence"])
+            return {"constraints": required, "context": optional,
+                    "conflicts": conflicts,
+                    "conflict_status": "explicit counterexample links only; semantic contradiction and resolution are not verified",
+                    "evidence_status": "local span integrity checked; source authenticity and claim entailment are not verified"}
