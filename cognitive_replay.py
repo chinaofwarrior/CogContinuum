@@ -34,6 +34,9 @@ class ReplayCase:
     # Opt in to context/2 with an independent ordered oracle:
     # (declaring identity, reference, status, target identity, current identity).
     dependencies: tuple | None = None
+    network_depth: int | None = None
+    # Independent ordered (declaring identity, graph dictionary) oracle.
+    networks: tuple | None = None
 
 
 def _identity(asset):
@@ -152,6 +155,68 @@ def _dependency_checks(assets, expected):
     return {"dependency_projection": shape, "dependencies_exact": tuple(observed) == expected}
 
 
+def _network_checks(assets, case):
+    observed = []
+    shape = True
+    for asset in assets:
+        graph = asset.get("dependency_network")
+        if (not isinstance(graph, dict)
+                or set(graph) != {"root", "direction", "nodes", "edges", "unresolved", "truncated"}
+                or not _identity_shape(graph["root"]) or _identity(graph["root"]) != _identity(asset)
+                or graph["direction"] != "dependencies" or type(graph["truncated"]) is not bool
+                or not all(isinstance(graph[k], list) for k in ("nodes", "edges", "unresolved"))
+                or not 1 <= len(graph["nodes"]) <= 100 or len(graph["edges"]) > 300):
+            shape = False
+            continue
+        depths = {}
+        valid = True
+        for node in graph["nodes"]:
+            if (not isinstance(node, dict) or set(node) != {"identity", "current", "depth"}
+                    or not _identity_shape(node["identity"]) or not _identity_shape(node["current"])
+                    or node["identity"]["asset_id"] != node["current"]["asset_id"]
+                    or node["identity"]["revision"] > node["current"]["revision"]
+                    or (node["identity"]["revision"] == node["current"]["revision"]
+                        and node["identity"] != node["current"])
+                    or type(node["depth"]) is not int or not 0 <= node["depth"] <= case.network_depth
+                    or _identity(node["identity"]) in depths):
+                valid = False
+                break
+            depths[_identity(node["identity"])] = node["depth"]
+        root = _identity(asset)
+        if not valid or list(depths)[0] != root or depths[root] != 0:
+            shape = False
+            continue
+        pairs = set()
+        for edge in graph["edges"]:
+            if (not isinstance(edge, dict) or set(edge) != {"source", "target"}
+                    or not _identity_shape(edge["source"]) or not _identity_shape(edge["target"])):
+                valid = False
+                break
+            pair = (_identity(edge["source"]), _identity(edge["target"]))
+            if (pair in pairs or pair[0] == pair[1] or any(k not in depths for k in pair)
+                    or depths[pair[0]] >= case.network_depth or depths[pair[1]] > depths[pair[0]] + 1):
+                valid = False
+                break
+            pairs.add(pair)
+        if any(depth == 0 or not any(t == node and depths[src] == depth - 1 for src, t in pairs)
+               for node, depth in depths.items() if node != root):
+            valid = False
+        missing = set()
+        for item in graph["unresolved"]:
+            if (not isinstance(item, dict) or set(item) != {"source", "count"}
+                    or not _identity_shape(item["source"]) or _identity(item["source"]) not in depths
+                    or _identity(item["source"]) in missing
+                    or type(item["count"]) is not int or item["count"] < 1):
+                valid = False
+                break
+            missing.add(_identity(item["source"]))
+        if not valid:
+            shape = False
+            continue
+        observed.append((root, graph))
+    return {"network_projection": shape, "networks_exact": tuple(observed) == case.networks}
+
+
 def _projection_checks(data, result, case, assets, notices):
     # Independent allowlists: valid digests cannot authorize extra fields.
     envelope = (
@@ -200,14 +265,19 @@ def _projection_checks(data, result, case, assets, notices):
             _identity_shape(notice[k]) for k in ("challenger", "target", "current_target") if k in notice
         ):
             conflict_shape = False
+    keys = _ASSET_KEYS | ({"dependencies"} if case.dependencies is not None else set())
+    if case.network_depth is not None:
+        keys = keys | {"dependency_network"}
     checks = {"context_envelope": envelope,
-              "asset_projection": all(set(a) == (_ASSET_KEYS | {"dependencies"} if case.dependencies is not None else _ASSET_KEYS) for a in assets),
+              "asset_projection": all(set(a) == keys for a in assets),
               "lineage_projection": lineage_shape,
               "conflict_projection": conflict_shape}
     if case.lineage is not None:
         checks["lineage_exact"] = tuple(observed) == case.lineage
     if case.dependencies is not None:
         checks.update(_dependency_checks(assets, case.dependencies))
+    if case.network_depth is not None:
+        checks.update(_network_checks(assets, case))
     return checks
 
 
@@ -227,6 +297,8 @@ def _evaluate_case(store, project_id, case):
                   output_format=case.output_format)
     if case.dependencies is not None:
         kwargs["include_dependencies"] = True
+    if case.network_depth is not None:
+        kwargs["network_depth"] = case.network_depth
     try:
         result = compile_context(store, project_id, case.task, **kwargs)
     except (ContextBudgetError, CognitiveIntegrityError) as exc:
@@ -265,7 +337,7 @@ def _evaluate_case(store, project_id, case):
                                 and all(a["kind"] != "constraint" for a in optional),
         "asset_digests": all(_asset_digest_matches(a) for a in all_assets),
         "charter_exact": data["charter"] == charter(),
-        "format_and_schema": format_valid and data["schema"] == ("cogcontinuum/context/2" if case.dependencies is not None else "cogcontinuum/context/1"),
+        "format_and_schema": format_valid and data["schema"] == ("cogcontinuum/context/3" if case.network_depth is not None else "cogcontinuum/context/2" if case.dependencies is not None else "cogcontinuum/context/1"),
         "byte_budget_and_digest": len(raw) == result["bytes"] <= case.max_bytes
                                   and hashlib.sha256(raw).hexdigest() == result["digest"],
         "deterministic": result == compile_context(store, project_id, case.task, **kwargs),
@@ -293,7 +365,11 @@ def evaluate_replay(store, project_id, cases):
            or c.expected_refusal not in (None, "budget", "integrity")
            or (c.evidence is not None and not isinstance(c.evidence, tuple))
            or (c.lineage is not None and not isinstance(c.lineage, tuple))
-           or (c.dependencies is not None and not isinstance(c.dependencies, tuple)) for c in cases):
+           or (c.dependencies is not None and not isinstance(c.dependencies, tuple))
+           or (c.network_depth is None and c.networks is not None)
+           or (c.network_depth is not None and (type(c.network_depth) is not int
+               or not 0 <= c.network_depth <= 16 or c.dependencies is None
+               or not isinstance(c.networks, tuple))) for c in cases):
         raise ValueError("Invalid replay case")
     if len({c.case_id for c in cases}) != len(cases):
         raise ValueError("Duplicate replay case identity")
