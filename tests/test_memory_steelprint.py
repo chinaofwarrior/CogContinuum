@@ -298,6 +298,7 @@ def test_contradiction_score_uses_only_opposing_evidence(tmp_path):
     assert alone["claims"][0]["status"] == "contradicted"
     assert mixed["claims"][0]["status"] == "contradicted"
     assert mixed["status"] == "refused"
+    assert alone["claims"][0]["support_score"] == 0.0
     assert mixed["claims"][0]["support_score"] > alone["claims"][0]["support_score"]
     assert mixed["claims"][0]["contradiction_score"] == alone["claims"][0]["contradiction_score"]
     assert 0.25 <= mixed["claims"][0]["contradiction_score"] < 0.8
@@ -616,4 +617,47 @@ def test_grounding_cannot_commit_or_rollback_host_transaction(tmp_path):
     assert db.conn.execute("SELECT COUNT(*) FROM grounded_answers").fetchone()[0] == 0
     db.conn.rollback()
     assert service.get_source(source["id"])["title"] == source["title"]
+    db.close()
+
+
+@pytest.mark.parametrize("claim,quote", [
+    ("The service retains audit records for 50 days.",
+     "The service retains audit records for 30 days."),
+    ("The service charges a fixed fee of 5%.",
+     "The service charges a fixed fee of 5 dollars."),
+    ("The sensor reports a temperature of -5 degrees.",
+     "The sensor reports a temperature of 5 degrees."),
+    ("The service retains audit records for 30 days and 12 hours.",
+     "The service retains audit records for 30 days."),
+])
+def test_quantitative_claim_requires_literal_quantities_in_supporting_span(tmp_path, claim, quote):
+    db, project, service, source, _ = _setup(tmp_path)
+    pid = project["id"]
+    wrong = service.add_evidence(source["id"], quote)
+    good = service.add_evidence(source["id"], claim)
+    def verify(ids):
+        return service.verify_answer(pid, "Synthetic quantitative claim?", claim,
+            claims=[{"text": claim, "evidence_ids": ids}])
+    rejected = verify([wrong["id"]])
+    assert rejected["status"] == "refused"
+    assert rejected["citation_coverage"] == 1.0
+    assert rejected["claims"][0]["support_score"] == 0.0
+    assert rejected["claims"][0]["status"] == "weak"
+    supported = verify([wrong["id"], good["id"]])
+    assert supported["status"] == "grounded"
+    assert supported["claims"][0]["support_score"] == 0.8
+    db.close()
+
+
+def test_opposing_evidence_below_contradiction_threshold_cannot_supply_support(tmp_path):
+    db, project, service, source, _ = _setup(tmp_path)
+    low = service.register_source(project["id"], "synthetic://low-trust",
+                                  trust_score=0.1)
+    opposing = service.add_evidence(low["id"], "The API does not require authentication.")
+    text = "The API requires authentication."
+    result = service.verify_answer(project["id"], "Authentication?", text,
+        claims=[{"text": text, "evidence_ids": [opposing["id"]]}])
+    assert result["status"] == "refused"
+    assert result["claims"][0]["support_score"] == 0.0
+    assert result["claims"][0]["contradiction_score"] == 0.0
     db.close()
