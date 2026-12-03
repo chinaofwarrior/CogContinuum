@@ -563,3 +563,57 @@ def test_legacy_steelprint_schema_migrates_existing_rows(tmp_path, stale):
     assert not service.list_conflicts(pid)
     assert not service.get_memory_steelprint(a["id"])["evidence"]
     db.close()
+
+
+def test_grounding_failure_rolls_back_answer_claims_and_citations(tmp_path, monkeypatch):
+    db, project, service, source, evidence = _setup(tmp_path)
+    pid = project["id"]
+    sentence = evidence["quoted_text"]
+    claim = {"text": sentence, "evidence_ids": [evidence["id"]]}
+    tables = ("grounded_answers", "answer_claims", "answer_citations")
+    def counts():
+        return tuple(db.conn.execute("SELECT COUNT(*) FROM " + table).fetchone()[0]
+                     for table in tables)
+
+    service.verify_answer(pid, "Authentication?", sentence, claims=[claim])
+    before = counts()
+    original = service._verify_claim
+    calls = 0
+
+    def fail_on_second(text, spans):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            assert counts() == tuple(n + 1 for n in before)
+            raise RuntimeError("Synthetic verification failure")
+        return original(text, spans)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service, "_verify_claim", fail_on_second)
+        with pytest.raises(RuntimeError, match="Synthetic verification failure"):
+            service.verify_answer(pid, "Authentication?", sentence, claims=[claim, claim])
+    assert calls == 2
+    assert not db.conn.in_transaction
+    assert counts() == before
+    assert service.verify_answer(pid, "Authentication?", sentence, claims=[claim])["allowed"]
+    assert counts() == tuple(n + 1 for n in before)
+    assert not db.conn.execute("PRAGMA foreign_key_check").fetchall()
+    db.close()
+
+
+def test_grounding_cannot_commit_or_rollback_host_transaction(tmp_path):
+    db, project, service, source, evidence = _setup(tmp_path)
+    pid = project["id"]
+    sentence = evidence["quoted_text"]
+    db.conn.execute("BEGIN")
+    db.conn.execute("UPDATE provenance_sources SET title=? WHERE id=?",
+                    ("Synthetic pending change", source["id"]))
+    with pytest.raises(ValueError, match="requires its own transaction"):
+        service.verify_answer(pid, "Authentication?", sentence,
+                              claims=[{"text": sentence, "evidence_ids": [evidence["id"]]}])
+    assert db.conn.in_transaction
+    assert service.get_source(source["id"])["title"] == "Synthetic pending change"
+    assert db.conn.execute("SELECT COUNT(*) FROM grounded_answers").fetchone()[0] == 0
+    db.conn.rollback()
+    assert service.get_source(source["id"])["title"] == source["title"]
+    db.close()
