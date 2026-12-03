@@ -203,17 +203,17 @@ def passport(store, project_id, *, asset_ids, evidence_ids=None):
         _require_project(conn, project_id)
         assets = []
         for key in sorted(asset_ids):
-            rows = conn.execute(
-                "SELECT asset_id,revision,payload,digest FROM cognitive_revisions "
-                "WHERE project_id=? AND asset_id=? ORDER BY revision",
-                (project_id, key),
-            ).fetchall()
-            if not rows:
+            # Use the same integrity gate as recall and import. In particular,
+            # do not silently canonicalize damaged stored history for export.
+            revisions = {}
+            if not _verified_history(conn, project_id, key, revision_index=revisions):
                 raise ValueError("Selected asset not found in source project")
             assets.extend(
                 {"asset_id": r["asset_id"], "revision": r["revision"],
-                 "payload": json.loads(r["payload"]), "digest": r["digest"]}
-                for r in rows
+                 "payload": {field: r[field] for field in
+                             ("kind", "statement", "rationale", "evidence")},
+                 "digest": r["digest"]}
+                for r in revisions.values()
             )
         payload = {"schema": "cogcontinuum/passport/1", "assets": assets}
         if evidence_ids is not None:
