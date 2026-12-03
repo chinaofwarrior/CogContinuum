@@ -99,10 +99,10 @@ class MemorySteelprint:
 
     @contextmanager
     def _conflict_write_transaction(self):
-        """Own a complete stamp/conflict write without touching a host transaction."""
+        """Own a complete Steelprint write without touching a host transaction."""
         conn = self.db.conn
         if conn.in_transaction:
-            raise ValueError("Steelprint stamp/conflict operation requires its own transaction")
+            raise ValueError("Steelprint operation requires its own transaction")
         conn.execute("BEGIN IMMEDIATE")
         try:
             yield
@@ -123,28 +123,28 @@ class MemorySteelprint:
         trust_score: float = 0.8,
         metadata: dict | None = None,
     ) -> dict:
-        digest = content_hash or _hash(content)
-        existing = self.db.conn.execute(
-            """SELECT * FROM provenance_sources
-               WHERE project_id=? AND uri=? AND version=? AND content_hash=?""",
-            (project_id, uri, version, digest),
-        ).fetchone()
-        if existing:
-            return dict(existing)
-        source_id = _uid()
-        self.db.conn.execute(
-            """INSERT INTO provenance_sources
-               (id, project_id, source_type, uri, title, version, content_hash,
-                trust_score, metadata, created_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?)""",
-            (
-                source_id, project_id, source_type, uri, title, version, digest,
-                max(0.0, min(1.0, _finite_float(trust_score, 0.8))),
-                json.dumps(metadata or {}, ensure_ascii=False), _now(),
-            ),
-        )
-        self.db.conn.commit()
-        return self.get_source(source_id)
+        with self._conflict_write_transaction():
+            digest = content_hash or _hash(content)
+            existing = self.db.conn.execute(
+                """SELECT * FROM provenance_sources
+                   WHERE project_id=? AND uri=? AND version=? AND content_hash=?""",
+                (project_id, uri, version, digest),
+            ).fetchone()
+            if existing:
+                return dict(existing)
+            source_id = _uid()
+            self.db.conn.execute(
+                """INSERT INTO provenance_sources
+                   (id, project_id, source_type, uri, title, version, content_hash,
+                    trust_score, metadata, created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    source_id, project_id, source_type, uri, title, version, digest,
+                    max(0.0, min(1.0, _finite_float(trust_score, 0.8))),
+                    json.dumps(metadata or {}, ensure_ascii=False), _now(),
+                ),
+            )
+            return self.get_source(source_id)
 
     def get_source(self, source_id: str) -> dict:
         row = self.db.conn.execute(
@@ -166,41 +166,41 @@ class MemorySteelprint:
         locator: str = "",
         metadata: dict | None = None,
     ) -> dict:
-        if not self.get_source(source_id):
-            raise ValueError(f"Unknown provenance source '{source_id}'.")
-        text = (quoted_text or "").strip()
-        if not text:
-            raise ValueError("quoted_text cannot be empty.")
-        for field_name, value in (
-            ("page_number", page_number),
-            ("paragraph_number", paragraph_number),
-            ("line_start", line_start),
-            ("line_end", line_end),
-            ("char_start", char_start),
-            ("char_end", char_end),
-        ):
-            if value is not None and value < 0:
-                raise ValueError(f"{field_name} cannot be negative.")
-        if line_start is not None and line_end is not None and line_start > line_end:
-            raise ValueError("line_start cannot be greater than line_end.")
-        if char_start is not None and char_end is not None and char_start > char_end:
-            raise ValueError("char_start cannot be greater than char_end.")
-        evidence_id = _uid()
-        digest = _hash(text)
-        self.db.conn.execute(
-            """INSERT INTO evidence_spans
-               (id, source_id, page_number, paragraph_number, section_title,
-                line_start, line_end, char_start, char_end, quoted_text,
-                content_hash, locator, metadata, created_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (
-                evidence_id, source_id, page_number, paragraph_number, section_title,
-                line_start, line_end, char_start, char_end, text, digest, locator,
-                json.dumps(metadata or {}, ensure_ascii=False), _now(),
-            ),
-        )
-        self.db.conn.commit()
-        return self.get_evidence(evidence_id)
+        with self._conflict_write_transaction():
+            if not self.get_source(source_id):
+                raise ValueError(f"Unknown provenance source '{source_id}'.")
+            text = (quoted_text or "").strip()
+            if not text:
+                raise ValueError("quoted_text cannot be empty.")
+            for field_name, value in (
+                ("page_number", page_number),
+                ("paragraph_number", paragraph_number),
+                ("line_start", line_start),
+                ("line_end", line_end),
+                ("char_start", char_start),
+                ("char_end", char_end),
+            ):
+                if value is not None and value < 0:
+                    raise ValueError(f"{field_name} cannot be negative.")
+            if line_start is not None and line_end is not None and line_start > line_end:
+                raise ValueError("line_start cannot be greater than line_end.")
+            if char_start is not None and char_end is not None and char_start > char_end:
+                raise ValueError("char_start cannot be greater than char_end.")
+            evidence_id = _uid()
+            digest = _hash(text)
+            self.db.conn.execute(
+                """INSERT INTO evidence_spans
+                   (id, source_id, page_number, paragraph_number, section_title,
+                    line_start, line_end, char_start, char_end, quoted_text,
+                    content_hash, locator, metadata, created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    evidence_id, source_id, page_number, paragraph_number, section_title,
+                    line_start, line_end, char_start, char_end, text, digest, locator,
+                    json.dumps(metadata or {}, ensure_ascii=False), _now(),
+                ),
+            )
+            return self.get_evidence(evidence_id)
 
     def get_evidence(self, evidence_id: str) -> dict:
         row = self.db.conn.execute(
@@ -732,82 +732,84 @@ class MemorySteelprint:
         cases: list[dict],
         policy: str = "strict",
     ) -> dict:
-        results = []
-        for case in cases:
-            if not isinstance(case, dict):
+        with self._conflict_write_transaction():
+            if policy not in {"strict", "balanced", "permissive"}:
+                raise ValueError("policy must be strict, balanced, or permissive.")
+            results = []
+            for case in cases:
+                if not isinstance(case, dict):
+                    results.append({
+                        "case_id": None,
+                        "expected_supported": False,
+                        "correct": False,
+                        "status": "invalid_case",
+                        "confidence": 0.0,
+                        "citation_coverage": 0.0,
+                        "unsupported_claims": 1,
+                        "contradiction_score": 0.0,
+                    })
+                    continue
+                result = self._verify_answer_in_transaction(
+                    project_id=project_id,
+                    question=str(case.get("question", "")),
+                    answer=str(case.get("answer", "")),
+                    claims=case.get("claims"),
+                    policy=policy, min_coverage=1.0, min_confidence=0.65,
+                )
+                expected_supported = bool(case.get("expected_supported", True))
+                correct = result["allowed"] == expected_supported
                 results.append({
-                    "case_id": None,
-                    "expected_supported": False,
-                    "correct": False,
-                    "status": "invalid_case",
-                    "confidence": 0.0,
-                    "citation_coverage": 0.0,
-                    "unsupported_claims": 1,
-                    "contradiction_score": 0.0,
+                    "case_id": case.get("id"),
+                    "expected_supported": expected_supported,
+                    "correct": correct,
+                    "status": result["status"],
+                    "confidence": result["confidence"],
+                    "citation_coverage": result["citation_coverage"],
+                    "unsupported_claims": result["verification"]["unsupported_claims"],
+                    "contradiction_score": result["verification"]["contradiction_score"],
                 })
-                continue
-            result = self.verify_answer(
-                project_id=project_id,
-                question=str(case.get("question", "")),
-                answer=str(case.get("answer", "")),
-                claims=case.get("claims"),
-                policy=policy,
+            total = len(results)
+            metrics = {
+                "cases": total,
+                "decision_accuracy": round(
+                    sum(item["correct"] for item in results) / total, 4
+                ) if total else 0.0,
+                "citation_coverage": round(
+                    sum(item["citation_coverage"] for item in results) / total, 4
+                ) if total else 0.0,
+                "unsupported_claim_rate": round(
+                    sum(item["unsupported_claims"] > 0 for item in results) / total, 4
+                ) if total else 0.0,
+                "grounded_answer_rate": round(
+                    sum(item["status"] == "grounded" for item in results) / total, 4
+                ) if total else 0.0,
+                "contradiction_rate": round(
+                    sum(item["contradiction_score"] > 0 for item in results) / total, 4
+                ) if total else 0.0,
+                "refusal_rate": round(
+                    sum(item["status"] == "refused" for item in results) / total, 4
+                ) if total else 0.0,
+                "mean_confidence": round(
+                    sum(item["confidence"] for item in results) / total, 4
+                ) if total else 0.0,
+            }
+            evaluation_id = _uid()
+            self.db.conn.execute(
+                """INSERT INTO hallucination_evaluations
+                   (id, project_id, name, metrics, cases, created_at)
+                   VALUES (?,?,?,?,?,?)""",
+                (
+                    evaluation_id, project_id, name,
+                    json.dumps(metrics, ensure_ascii=False),
+                    json.dumps(results, ensure_ascii=False), _now(),
+                ),
             )
-            expected_supported = bool(case.get("expected_supported", True))
-            correct = result["allowed"] == expected_supported
-            results.append({
-                "case_id": case.get("id"),
-                "expected_supported": expected_supported,
-                "correct": correct,
-                "status": result["status"],
-                "confidence": result["confidence"],
-                "citation_coverage": result["citation_coverage"],
-                "unsupported_claims": result["verification"]["unsupported_claims"],
-                "contradiction_score": result["verification"]["contradiction_score"],
-            })
-        total = len(results)
-        metrics = {
-            "cases": total,
-            "decision_accuracy": round(
-                sum(item["correct"] for item in results) / total, 4
-            ) if total else 0.0,
-            "citation_coverage": round(
-                sum(item["citation_coverage"] for item in results) / total, 4
-            ) if total else 0.0,
-            "unsupported_claim_rate": round(
-                sum(item["unsupported_claims"] > 0 for item in results) / total, 4
-            ) if total else 0.0,
-            "grounded_answer_rate": round(
-                sum(item["status"] == "grounded" for item in results) / total, 4
-            ) if total else 0.0,
-            "contradiction_rate": round(
-                sum(item["contradiction_score"] > 0 for item in results) / total, 4
-            ) if total else 0.0,
-            "refusal_rate": round(
-                sum(item["status"] == "refused" for item in results) / total, 4
-            ) if total else 0.0,
-            "mean_confidence": round(
-                sum(item["confidence"] for item in results) / total, 4
-            ) if total else 0.0,
-        }
-        evaluation_id = _uid()
-        self.db.conn.execute(
-            """INSERT INTO hallucination_evaluations
-               (id, project_id, name, metrics, cases, created_at)
-               VALUES (?,?,?,?,?,?)""",
-            (
-                evaluation_id, project_id, name,
-                json.dumps(metrics, ensure_ascii=False),
-                json.dumps(results, ensure_ascii=False), _now(),
-            ),
-        )
-        self.db.conn.commit()
-        return {
-            "evaluation_id": evaluation_id,
-            "name": name,
-            "metrics": metrics,
-            "results": results,
-        }
+            return {
+                "evaluation_id": evaluation_id,
+                "name": name,
+                "metrics": metrics,
+                "results": results,
+            }
 
     def list_evaluations(self, project_id: str, limit: int = 20) -> list[dict]:
         rows = self.db.conn.execute(
