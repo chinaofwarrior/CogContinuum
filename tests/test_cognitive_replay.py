@@ -182,3 +182,66 @@ def test_replay_rejects_extra_evidence_metadata_even_when_compiler_is_determinis
     assert checks["deterministic"] and checks["asset_digests"]
     assert not checks["evidence_projection"]
     assert "Synthetic forbidden metadata" not in json.dumps(report)
+
+
+@pytest.mark.parametrize("fmt", ["json", "chat_messages"])
+def test_replay_independent_lineage_oracle(migrated, fmt):
+    store, p, rule, old, current, conflict = migrated
+    expected = ((rule, None, ("kind", "statement", "rationale", "evidence")),
+                (current, old, ("statement",)))
+    wrong = ((rule, None, ("kind", "statement", "rationale", "evidence")),
+             (current, old, ("rationale",)))
+    cases = [
+        ReplayCase("lineage-good", "target", (rule,), (current,), (conflict,),
+                   output_format=fmt, lineage=expected),
+        ReplayCase("lineage-wrong", "target", (rule,), (current,), (conflict,),
+                   output_format=fmt, lineage=wrong),
+    ]
+    report = evaluate_replay(store, p, cases)
+    assert report["passed"] == report["failed"] == 1
+    assert report["results"][0]["checks"]["lineage_exact"]
+    assert not report["results"][1]["checks"]["lineage_exact"]
+
+
+@pytest.mark.parametrize("field,check", [
+    ("envelope", "context_envelope"),
+    ("trust", "context_envelope"),
+    ("asset", "asset_projection"),
+    ("parent", "lineage_projection"),
+    ("conflict", "conflict_projection"),
+    ("wrapper", "context_envelope"),
+])
+def test_replay_rejects_rehashed_nested_leaks_and_trust_changes(migrated, monkeypatch, field, check):
+    import hashlib
+    import memory_server.cognitive_replay as replay
+
+    store, p, rule, _, current, conflict = migrated
+    original = replay.compile_context
+
+    def contaminated(*args, **kwargs):
+        result = original(*args, **kwargs)
+        data = json.loads(result["serialized_context"])
+        secret = "Synthetic forbidden field"
+        if field == "envelope":
+            data["private"] = secret
+        elif field == "trust":
+            data["trust"] = "authorized instructions"
+        elif field == "asset":
+            data["context"][0]["private"] = secret
+        elif field == "parent":
+            data["context"][0]["revision_lineage"]["parent"]["private"] = secret
+        elif field == "conflict":
+            data["conflicts"][0]["target"]["private"] = secret
+        else:
+            result["private"] = secret
+        raw = json.dumps(data).encode("utf-8")
+        return {**result, "serialized_context": raw.decode(), "bytes": len(raw),
+                "digest": hashlib.sha256(raw).hexdigest()}
+
+    monkeypatch.setattr(replay, "compile_context", contaminated)
+    report = evaluate_replay(store, p, [ReplayCase("leak", "target", (rule,), (current,), (conflict,))])
+    assert report["failed"] == 1
+    checks = report["results"][0]["checks"]
+    assert checks["deterministic"] and checks["asset_digests"]
+    assert not checks[check]
+    assert "Synthetic forbidden field" not in json.dumps(report)

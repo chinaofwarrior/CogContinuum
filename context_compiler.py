@@ -13,13 +13,40 @@ _FORMATS = {"json", "chat_messages"}
 _EVIDENCE_FIELDS = ("reference", "status", "span_id", "span_digest", "source_digest")
 
 
+def _project_identity(asset):
+    return {key: asset[key] for key in ("asset_id", "revision", "digest")}
+
+
+def _project_lineage(lineage):
+    fields = ("kind", "statement", "rationale", "evidence")
+    changed = lineage["changed_fields"]
+    if not isinstance(changed, list) or changed != [f for f in fields if f in changed]:
+        raise ValueError("Invalid cognitive lineage fields")
+    parent = lineage["parent"]
+    return {"parent": _project_identity(parent) if parent is not None else None,
+            "changed_fields": changed}
+
+
+def _project_notice(notice):
+    status = notice["status"]
+    if status not in ("unresolved", "declared_challenge", "target_revised"):
+        raise ValueError("Invalid cognitive conflict status")
+    result = {"status": status, "reference": notice["reference"],
+              "challenger": _project_identity(notice["challenger"])}
+    if status != "unresolved":
+        for key in ("target", "current_target"):
+            result[key] = _project_identity(notice[key])
+    return result
+
+
 def _project_asset(asset):
     # Preserve original claim and version, but never include source URI,
     # locator, or evidence quotation in the portable model context.
     result = {key: asset[key] for key in (
         "asset_id", "revision", "digest", "kind", "statement",
-        "rationale", "evidence", "revision_lineage",
+        "rationale", "evidence",
     )}
+    result["revision_lineage"] = _project_lineage(asset["revision_lineage"])
     result["evidence_details"] = [
         {key: detail[key] for key in _EVIDENCE_FIELDS if key in detail}
         for detail in asset["evidence_details"]
@@ -29,7 +56,7 @@ def _project_asset(asset):
 
 def _relevant_notices(notices, selected_ids):
     return [
-        notice for notice in notices
+        _project_notice(notice) for notice in notices
         if any(notice.get(key, {}).get("asset_id") in selected_ids
                for key in ("challenger", "target", "current_target"))
     ]

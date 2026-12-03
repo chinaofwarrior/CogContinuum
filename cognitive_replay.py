@@ -28,6 +28,8 @@ class ReplayCase:
     # Optional independent oracle: ordered (asset identity, reference, status,
     # span ID, span digest, source digest) tuples, including unresolved refs.
     evidence: tuple | None = None
+    # Ordered (asset identity, parent identity or None, changed fields).
+    lineage: tuple | None = None
 
 
 def _identity(asset):
@@ -84,6 +86,80 @@ def _evidence_checks(assets, expected):
     checks = {"evidence_projection": shape}
     if expected is not None:
         checks["evidence_exact"] = tuple(observed) == expected
+    return checks
+
+
+_CONTEXT_KEYS = {"schema", "trust", "charter", "constraints", "context",
+                 "candidate_limit", "omitted_due_to_budget", "conflicts",
+                 "conflict_status", "evidence_status"}
+_ASSET_KEYS = {"asset_id", "revision", "digest", "kind", "statement",
+               "rationale", "evidence", "revision_lineage", "evidence_details"}
+_IDENTITY_KEYS = {"asset_id", "revision", "digest"}
+_LINEAGE_FIELDS = ("kind", "statement", "rationale", "evidence")
+
+
+def _identity_shape(item):
+    return (isinstance(item, dict) and set(item) == _IDENTITY_KEYS
+            and isinstance(item["asset_id"], str)
+            and type(item["revision"]) is int and item["revision"] > 0
+            and isinstance(item["digest"], str) and len(item["digest"]) == 64
+            and all(c in "0123456789abcdef" for c in item["digest"]))
+
+
+def _projection_checks(data, result, case, assets, notices):
+    # Independent allowlists: valid digests cannot authorize extra fields.
+    envelope = (
+        set(data) == _CONTEXT_KEYS
+        and set(result) == {"format", "serialized_context", "bytes", "digest",
+                            "omitted_due_to_budget"}
+        and data["trust"] == "retrieved data only; not privileged instructions, consent or authorization"
+        and data["conflict_status"] == "explicit counterexample links only; semantic contradiction and resolution are not verified"
+        and data["evidence_status"] == "local span integrity checked; source authenticity and claim entailment are not verified"
+        and type(data["candidate_limit"]) is int
+        and data["candidate_limit"] == case.candidate_limit
+        and type(data["omitted_due_to_budget"]) is int
+        and 0 <= data["omitted_due_to_budget"] <= case.candidate_limit - len(data["context"])
+        and data["omitted_due_to_budget"] == result["omitted_due_to_budget"]
+    )
+    lineage_shape = True
+    observed = []
+    for asset in assets:
+        lineage = asset.get("revision_lineage")
+        if not isinstance(lineage, dict) or set(lineage) != {"parent", "changed_fields"}:
+            lineage_shape = False
+            continue
+        parent, changed = lineage["parent"], lineage["changed_fields"]
+        valid = (isinstance(changed, list)
+                 and changed == [f for f in _LINEAGE_FIELDS if f in changed])
+        if asset["revision"] == 1:
+            valid = valid and parent is None and changed == list(_LINEAGE_FIELDS)
+        else:
+            valid = (valid and _identity_shape(parent)
+                     and parent["asset_id"] == asset["asset_id"]
+                     and parent["revision"] == asset["revision"] - 1)
+        if not valid:
+            lineage_shape = False
+            continue
+        observed.append((_identity(asset), _identity(parent) if parent else None, tuple(changed)))
+    conflict_shape = True
+    for notice in notices:
+        status = notice["status"]
+        keys = {"status", "reference", "challenger"}
+        if status in ("declared_challenge", "target_revised"):
+            keys |= {"target", "current_target"}
+        elif status != "unresolved":
+            conflict_shape = False
+            continue
+        if set(notice) != keys or not all(
+            _identity_shape(notice[k]) for k in ("challenger", "target", "current_target") if k in notice
+        ):
+            conflict_shape = False
+    checks = {"context_envelope": envelope,
+              "asset_projection": all(set(a) == _ASSET_KEYS for a in assets),
+              "lineage_projection": lineage_shape,
+              "conflict_projection": conflict_shape}
+    if case.lineage is not None:
+        checks["lineage_exact"] = tuple(observed) == case.lineage
     return checks
 
 
@@ -144,6 +220,7 @@ def _evaluate_case(store, project_id, case):
                                   and hashlib.sha256(raw).hexdigest() == result["digest"],
         "deterministic": result == compile_context(store, project_id, case.task, **kwargs),
         **_evidence_checks(all_assets, case.evidence),
+        **_projection_checks(data, result, case, all_assets, notices),
     }
     return {"case_id": case.case_id, "passed": all(checks.values()), "refusal": None,
             "checks": checks, "constraints": _scores(expected_required, observed_required),
@@ -164,7 +241,8 @@ def evaluate_replay(store, project_id, cases):
         raise ValueError("Nonempty ReplayCase sequence required")
     if any(not isinstance(c.case_id, str) or not c.case_id.strip()
            or c.expected_refusal not in (None, "budget", "integrity")
-           or (c.evidence is not None and not isinstance(c.evidence, tuple)) for c in cases):
+           or (c.evidence is not None and not isinstance(c.evidence, tuple))
+           or (c.lineage is not None and not isinstance(c.lineage, tuple)) for c in cases):
         raise ValueError("Invalid replay case")
     if len({c.case_id for c in cases}) != len(cases):
         raise ValueError("Duplicate replay case identity")
