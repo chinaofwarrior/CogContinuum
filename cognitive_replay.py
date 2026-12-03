@@ -367,15 +367,52 @@ def _evaluate_case(store, project_id, case):
     if case.expected_refusal is not None:
         return {"case_id": case.case_id, "passed": False, "refusal": None}
 
+    # Compilation failures are operational failures, not malformed wire
+    # outputs. Keep both compiler calls outside the decoding exception guard.
+    try:
+        report = _evaluate_compiled(result, case)
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError, RecursionError, OverflowError):
+        # Never echo malformed content or exception text into a replay report.
+        return {"case_id": case.case_id, "passed": False, "refusal": None,
+                "checks": {"compiled_output_valid": False}}
+    if "deterministic" not in report["checks"] and "context" in report:
+        report["checks"]["deterministic"] = result == compile_context(store, project_id, case.task, **kwargs)
+        report["passed"] = all(report["checks"].values())
+    return report
+
+
+def _strict_json(raw):
+    def unique_keys(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("Duplicate JSON member")
+            result[key] = value
+        return result
+
+    def reject_constant(_value):
+        raise ValueError("Nonfinite JSON constant")
+
+    return json.loads(raw, object_pairs_hook=unique_keys, parse_constant=reject_constant)
+
+
+def _evaluate_compiled(result, case):
+    if not isinstance(result, dict) or not isinstance(result.get("serialized_context"), str):
+        raise ValueError("Invalid compiled result")
     raw = result["serialized_context"].encode("utf-8")
-    data = json.loads(raw)
+    if len(raw) > case.max_bytes:
+        raise ValueError("Compiled output exceeds budget")
+    data = _strict_json(raw)
     format_valid = result["format"] == case.output_format
     if case.output_format == "chat_messages":
         if (not isinstance(data, list) or len(data) != 1
                 or set(data[0]) != {"role", "content"} or data[0]["role"] != "user"):
             return {"case_id": case.case_id, "passed": False,
                     "checks": {"unprivileged_format": False}}
-        data = json.loads(data[0]["content"])
+        data = _strict_json(data[0]["content"])
+    if not isinstance(data, dict) or not all(isinstance(data.get(k), list)
+                                            for k in ("constraints", "context", "conflicts")):
+        raise ValueError("Invalid compiled context envelope")
     required = data["constraints"]
     optional = data["context"]
     notices = data["conflicts"]
@@ -399,7 +436,6 @@ def _evaluate_case(store, project_id, case):
         "format_and_schema": format_valid and data["schema"] == ("cogcontinuum/context/4" if case.include_review else "cogcontinuum/context/3" if case.network_depth is not None else "cogcontinuum/context/2" if case.dependencies is not None else "cogcontinuum/context/1"),
         "byte_budget_and_digest": len(raw) == result["bytes"] <= case.max_bytes
                                   and hashlib.sha256(raw).hexdigest() == result["digest"],
-        "deterministic": result == compile_context(store, project_id, case.task, **kwargs),
         **_evidence_checks(all_assets, case.evidence),
         **_projection_checks(data, result, case, all_assets, notices),
     }
@@ -415,7 +451,9 @@ def evaluate_replay(store, project_id, cases):
 
     Expected identities and conflicts must be specified independently of the
     compiler result. Unexpected operational exceptions propagate instead of
-    being counted as successful refusals. Use a quiescent, authorized fixture.
+    being counted as successful refusals. Malformed compiled wire output
+    fails its case without disclosing the content or aborting other cases.
+    Use a quiescent, authorized fixture.
     """
     cases = tuple(cases)
     if not cases or not all(isinstance(c, ReplayCase) for c in cases):
