@@ -127,3 +127,74 @@ def test_passport_must_not_commit_outer_transaction(projects):
         assert conn.in_transaction
     finally:
         conn.rollback()
+
+
+def _evidence_fixture(store, project):
+    from memory_server.steelprint import MemorySteelprint
+    steel = MemorySteelprint(store.db)
+    source = steel.register_source(project, "synthetic://manual", content="Synthetic manual")
+    evidence = steel.add_evidence(source["id"], "Synthetic rule", locator="section 1")
+    store.put(project, "with-evidence", "method", "Synthetic rule", "Synthetic rationale",
+              ["steelprint:" + evidence["id"]])
+    return steel, source, evidence
+
+
+def test_explicit_evidence_roundtrip_into_separate_database(projects, tmp_path):
+    store, source, _ = projects
+    steel, provenance, evidence = _evidence_fixture(store, source)
+    hidden = steel.add_evidence(provenance["id"], "Synthetic unselected quote")
+    v1 = passport(store, source, asset_ids=["with-evidence"])
+    assert "evidence" not in v1["payload"]
+    bundle = passport(store, source, asset_ids=["with-evidence"], evidence_ids=[evidence["id"]])
+    assert hidden["id"] not in str(bundle)
+    assert "Synthetic unselected quote" not in str(bundle)
+    dest = MemoryDB(str(tmp_path / "destination.db"))
+    try:
+        pid = dest.create_project("destination")["id"]
+        target = CognitiveStore(dest)
+        assert _import(target, pid, bundle)["evidence_inserted"] == 1
+        assert _import(target, pid, bundle)["evidence_inserted"] == 0
+        assert passport(target, pid, asset_ids=["with-evidence"], evidence_ids=[evidence["id"]]) == bundle
+        recalled = target.recall(pid, "Synthetic rule")
+        assert "registered_local_span" in str(recalled)
+        assert "Synthetic rule" in str(recalled)
+        row = dest.conn.execute("SELECT trust_score FROM provenance_sources WHERE id=?",
+                                (provenance["id"],)).fetchone()
+        assert row[0] == 0.0
+    finally:
+        dest.close()
+
+
+def test_evidence_scope_and_atomic_collision(projects):
+    store, source, target = projects
+    steel, provenance, evidence = _evidence_fixture(store, source)
+    hidden = steel.add_evidence(provenance["id"], "Unselected")
+    for keys in ([hidden["id"]], [evidence["id"], evidence["id"]], []):
+        with pytest.raises(ValueError):
+            passport(store, source, asset_ids=["with-evidence"], evidence_ids=keys)
+    bundle = passport(store, source, asset_ids=["with-evidence"], evidence_ids=[evidence["id"]])
+    with pytest.raises(ValueError, match="source identity conflict"):
+        _import(store, target, bundle)
+    with pytest.raises(ValueError, match="not found"):
+        passport(store, target, asset_ids=["with-evidence"])
+    store.put(target, "foreign-reference", "method", "Rule", "Rationale",
+              [evidence["id"]])
+    with pytest.raises(ValueError, match="unavailable"):
+        passport(store, target, asset_ids=["foreign-reference"], evidence_ids=[evidence["id"]])
+
+
+def test_evidence_validation_rejects_changed_quote_even_with_envelope_rehashed(projects):
+    store, source, target = projects
+    _, _, evidence = _evidence_fixture(store, source)
+    bundle = passport(store, source, asset_ids=["with-evidence"], evidence_ids=[evidence["id"]])
+    bundle["payload"]["evidence"][0]["quoted_text"] = "Changed synthetic quote"
+    bundle["digest"] = digest(bundle["payload"])
+    with pytest.raises(ValueError, match="evidence integrity"):
+        _import(store, target, bundle)
+    with pytest.raises(ValueError, match="not found"):
+        passport(store, target, asset_ids=["with-evidence"])
+    with store.db.conn:
+        store.db.conn.execute("UPDATE evidence_spans SET quoted_text=? WHERE id=?",
+                              ("Damaged", evidence["id"]))
+    with pytest.raises(ValueError, match="evidence integrity"):
+        passport(store, source, asset_ids=["with-evidence"], evidence_ids=[evidence["id"]])
