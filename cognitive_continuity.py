@@ -3,7 +3,7 @@ import hashlib
 import hmac
 import json
 import re
-from .cognitive_store import canonical, _validate_asset_payload, _verified_history, _span_reference
+from .cognitive_store import canonical, _validate_asset_payload, _verified_history, _span_reference, _resolve_evidence
 
 CHARTER = (
     ("love", "Respect life and human dignity; avoid harm."),
@@ -285,6 +285,17 @@ def import_passport(store, project_id, bundle, *, expected_digest):
                 (project_id, key, rev, payload, a["digest"]),
             )
             inserted += 1
+        # Check the opposite transfer order as well: evidence may already
+        # reside in the destination before the reviewed history arrives.
+        # Missing or foreign spans remain unresolved, not implicitly imported.
+        pinned_refs = sorted({
+            ref for asset in snapshot["payload"]["assets"]
+            for ref in asset["payload"]["evidence"]
+            if _span_reference(ref)[1] is not None
+        })
+        if any(detail["status"] == "integrity_mismatch"
+               for detail in _resolve_evidence(conn, project_id, pinned_refs)):
+            raise ValueError("Passport reviewed revision conflicts with destination evidence")
         if "evidence" in snapshot["payload"]:
             items = snapshot["payload"]["evidence"]
             if items:
