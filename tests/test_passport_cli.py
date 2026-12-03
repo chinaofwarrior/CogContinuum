@@ -187,3 +187,27 @@ def test_real_cli_refuses_piped_consent(local, action):
                 passport(CognitiveStore(db), target, asset_ids=["chosen"])
         finally:
             db.close()
+
+
+def test_explicit_evidence_is_previewed_and_requires_exact_consent(local, monkeypatch, capsys):
+    from memory_server.steelprint import MemorySteelprint
+    path, source, _, _, output = local
+    db = MemoryDB(str(path))
+    try:
+        store = CognitiveStore(db)
+        steel = MemorySteelprint(db)
+        provenance = steel.register_source(source, "synthetic://cli", content="Synthetic source")
+        span = steel.add_evidence(provenance["id"], "Synthetic selected quote")
+        store.put(source, "chosen", "method", "Synthetic third", "Example",
+                  ["steelprint:" + span["id"]], 2)
+        bundle = passport(store, source, asset_ids=["chosen"], evidence_ids=[span["id"]])
+    finally:
+        db.close()
+    args = export_args(local) + ["--evidence-id", span["id"]]
+    monkeypatch.setattr("builtins.input", lambda _: "yes")
+    assert cli.main(args) == 1
+    assert not output.exists()
+    assert "Synthetic selected quote" in capsys.readouterr().out
+    approve(monkeypatch, "export", bundle)
+    assert cli.main(args) == 0
+    assert json.loads(output.read_text()) == bundle

@@ -69,6 +69,7 @@ def main(argv=None):
     export = subs.add_parser("export")
     export.add_argument("--project-id", required=True)
     export.add_argument("--asset-id", action="append", required=True)
+    export.add_argument("--evidence-id", action="append", help="Explicitly include a referenced local Steelprint span (repeatable)")
     export.add_argument("--file", required=True, type=Path)
     imp = subs.add_parser("import")
     imp.add_argument("--project-id", required=True)
@@ -94,7 +95,8 @@ def main(argv=None):
                                (args.project_id,)).fetchone():
             raise ValueError("Unknown project")
         if args.action == "export":
-            bundle = passport(store, args.project_id, asset_ids=args.asset_id)
+            bundle = passport(store, args.project_id, asset_ids=args.asset_id,
+                              evidence_ids=args.evidence_id)
             raw = (json.dumps(bundle, ensure_ascii=True, indent=2, allow_nan=False)
                    + "\n").encode("utf-8")
             if len(raw) > MAX_BYTES:
