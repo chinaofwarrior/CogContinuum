@@ -537,7 +537,12 @@ class CognitiveStore:
                 graph["review"] = _dependency_review(conn, project_id, graph, index, latest)
             return graph
 
-    def recall(self, project_id, task, limit=10, *, include_dependencies=False, network_depth=None):
+    def recall(self, project_id, task, limit=10, *, include_dependencies=False, network_depth=None,
+               include_review=False):
+        if type(include_review) is not bool:
+            raise ValueError("include_review must be boolean")
+        if include_review and network_depth is None:
+            raise ValueError("Review requires network_depth")
         if type(include_dependencies) is not bool:
             raise ValueError("include_dependencies must be boolean")
         if network_depth is not None and (type(network_depth) is not int or not 0 <= network_depth <= 16):
@@ -573,6 +578,9 @@ class CognitiveStore:
                 if network_depth is not None:
                     asset["dependency_network"] = _dependency_network(
                         asset, revision_index, latest, "dependencies", network_depth, 100, 300)
+                    if include_review:
+                        graph = asset["dependency_network"]
+                        graph["review"] = _dependency_review(conn, project_id, graph, revision_index, latest)
             graph_targets = {
                 (identity["asset_id"], identity["revision"], identity["digest"])
                 for asset in selected
