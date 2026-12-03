@@ -824,3 +824,85 @@ def test_versioned_conflict_migration_preserves_review_without_inheriting_it(tmp
     assert service.list_conflicts(pid)[0]["id"] == current_id
     assert len(service.list_conflicts(pid, status="legacy")) == 1
     db.close()
+
+
+@pytest.mark.parametrize("operation", ["source", "duplicate_source", "evidence", "evaluate"])
+def test_ingestion_and_evaluation_preserve_host_transaction(tmp_path, operation):
+    db, project, service, source, evidence = _setup(tmp_path)
+    pid = project["id"]
+    db.conn.execute("BEGIN")
+    db.conn.execute("UPDATE provenance_sources SET title=? WHERE id=?",
+                    ("Synthetic pending title", source["id"]))
+    with pytest.raises(ValueError, match="requires its own transaction"):
+        if operation == "source":
+            service.register_source(pid, "synthetic://new")
+        elif operation == "duplicate_source":
+            service.register_source(pid, source["uri"], version=source["version"],
+                                    content_hash=source["content_hash"])
+        elif operation == "evidence":
+            service.add_evidence(source["id"], "Synthetic evidence")
+        else:
+            service.evaluate(pid, "Synthetic evaluation", [])
+    assert db.conn.in_transaction
+    assert service.get_source(source["id"])["title"] == "Synthetic pending title"
+    db.conn.rollback()
+    assert service.get_source(source["id"])["title"] == source["title"]
+    assert db.conn.execute("SELECT COUNT(*) FROM provenance_sources").fetchone()[0] == 1
+    assert db.conn.execute("SELECT COUNT(*) FROM evidence_spans").fetchone()[0] == 1
+    assert not service.list_evaluations(pid)
+    db.close()
+
+
+@pytest.mark.parametrize("operation", ["source", "evidence"])
+def test_ingestion_rolls_back_if_result_read_fails(tmp_path, monkeypatch, operation):
+    db, project, service, source, evidence = _setup(tmp_path)
+    def fail(*args, **kwargs):
+        assert db.conn.in_transaction
+        raise RuntimeError("Synthetic result read failure")
+    with monkeypatch.context() as patch:
+        if operation == "source":
+            patch.setattr(service, "get_source", fail)
+            with pytest.raises(RuntimeError, match="Synthetic result"):
+                service.register_source(project["id"], "synthetic://new")
+        else:
+            patch.setattr(service, "get_evidence", fail)
+            with pytest.raises(RuntimeError, match="Synthetic result"):
+                service.add_evidence(source["id"], "Synthetic new evidence")
+    assert not db.conn.in_transaction
+    assert db.conn.execute("SELECT COUNT(*) FROM provenance_sources").fetchone()[0] == 1
+    assert db.conn.execute("SELECT COUNT(*) FROM evidence_spans").fetchone()[0] == 1
+    assert service.register_source(project["id"], "synthetic://new")["id"]
+    assert service.add_evidence(source["id"], "Synthetic new evidence")["id"]
+    db.close()
+
+
+def test_evaluation_rolls_back_all_cases_on_final_insert_failure(tmp_path):
+    db, project, service, source, evidence = _setup(tmp_path)
+    pid = project["id"]
+    text = evidence["quoted_text"]
+    cases = [{"id": str(i), "answer": text,
+              "claims": [{"text": text, "evidence_ids": [evidence["id"]]}]}
+             for i in range(2)]
+    service.verify_answer(pid, "Existing answer?", text)
+    tables = ("grounded_answers", "answer_claims", "answer_citations",
+              "hallucination_evaluations")
+    def counts():
+        return tuple(db.conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+                     for t in tables)
+    before = counts()
+    with db.conn:
+        db.conn.execute("""CREATE TRIGGER synthetic_eval_failure
+            BEFORE INSERT ON hallucination_evaluations
+            BEGIN SELECT RAISE(ABORT, 'synthetic evaluation failure'); END""")
+    with pytest.raises(Exception, match="synthetic evaluation failure"):
+        service.evaluate(pid, "Synthetic batch", cases)
+    assert not db.conn.in_transaction
+    assert counts() == before
+    with db.conn:
+        db.conn.execute("DROP TRIGGER synthetic_eval_failure")
+    result = service.evaluate(pid, "Synthetic batch", cases)
+    assert result["metrics"]["cases"] == 2
+    assert result["metrics"]["decision_accuracy"] == 1.0
+    assert counts() == tuple(a + b for a, b in zip(before, (2, 2, 2, 1)))
+    assert not db.conn.execute("PRAGMA foreign_key_check").fetchall()
+    db.close()
