@@ -113,7 +113,7 @@ was truncated, and `no_structural_alert` otherwise. Both statuses carry
 authenticity, sufficiency of evidence, or permission to revise. Opaque
 non-cognitive references may legitimately be unresolved. Review is a
 read-only local diagnostic, not a change to recall ranking, Passport,
-context schemas, MCP or authorization. Evidence and graph checks use the
+MCP or authorization. Evidence and graph checks use the
 same verified transaction snapshot; bounds limit returned nodes, not
 underlying history scanning or the number of references examined.
 
@@ -163,6 +163,34 @@ dictionary) pairs for the included assets. Supply the expected graph from
 independent fixtures, not compiler output. Replay checks topology, identity
 allowlists, bounds and exact oracle equality; its report contains counts
 and checks only.
+
+### Opt-in structural review context
+
+Trusted local callers can explicitly request `include_review=True` together
+with `include_dependencies=True` and `network_depth=0..16` on
+`compile_context()`. This selects context/4, because existing strict
+context/3 consumers must not silently receive extra fields. Context/1–3
+defaults and the MCP interface remain unchanged. Each included forward
+graph carries its structural review from the same verified recall
+transaction. Only exact visible identities, integer counts, fixed reasons,
+truncation and structural status are projected; no extra reference strings,
+evidence quotation, source location or premise body are added.
+
+A review, graph, root asset and relevant conflict notices share the existing
+serialized byte budget: optional assets are dropped whole, and required
+assets that cannot fit cause an explicit budget refusal. A truncated graph
+always requires review. Neither result certifies semantic validity,
+external source authenticity, or permission to modify cognition. No
+model client or transfer is involved; the authorized local host must
+separately obtain any external disclosure consent.
+
+Independent replay uses `ReplayCase(include_review=True, ...)` with the
+existing network depth, dependency oracle and ordered network oracle
+including a separately authored `review` dictionary for each expected graph.
+It checks nested field allowlists, exact node order, nonnegative counts,
+reason/count consistency, graph truncation and structural status, and exact
+oracle equality. It returns counts/checks, not review content. This remains
+structural replay, not model reasoning evaluation.
 
 ### Explicit local counterexample revision
 
