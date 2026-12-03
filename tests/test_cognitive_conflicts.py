@@ -300,3 +300,62 @@ def test_incremental_passport_respects_destination_review(projects, tmp_path, re
         assert passport(remote, dest, asset_ids=["target"]) == history
     finally:
         other.close()
+
+
+def test_exact_revision_recall_preserves_historical_dependencies(projects):
+    store, p, q = projects
+    old = put(store, p, "target", "Original synthetic claim")
+    challenge = put(store, p, "challenge", "Synthetic challenge", kind="counterexample",
+                    refs=[reference(old), "cognitive:missing@1:" + "0" * 64])
+    new = put(store, p, "target", "Corrected synthetic claim", rev=1)
+    put(store, p, "challenge", "Newer synthetic challenge", kind="counterexample",
+        refs=[reference(new)], rev=1)
+    result = store.recall_revision(p, reference(challenge))
+    assert result["asset"]["statement"] == "Synthetic challenge"
+    assert result["asset"]["revision"] == 1
+    assert result["current"]["revision"] == 2
+    assert result["dependencies"] == [
+        {"reference": reference(old), "status": "superseded",
+         "target": old, "current_target": new},
+        {"reference": "cognitive:missing@1:" + "0" * 64, "status": "unresolved"},
+    ]
+    assert store.recall_revision(p, reference(old))["asset"]["statement"] == "Original synthetic claim"
+    assert store.recall_revision(p, reference(new))["asset"]["revision_lineage"]["parent"] == old
+    assert store.recall_revision(q, reference(old)) is None
+    assert store.recall_revision(p, reference(old)[:-64] + "0" * 64) is None
+    assert store.recall_revision(p, "target") is None
+    # Explicitly transferred history restores dependencies without latest substitution.
+    for key in ("challenge", "target"):
+        bundle = passport(store, p, asset_ids=[key])
+        import_passport(store, q, bundle, expected_digest=bundle["digest"])
+        if key == "challenge":
+            assert all(d["status"] == "unresolved" for d in
+                       store.recall_revision(q, reference(challenge))["dependencies"])
+    assert store.recall_revision(q, reference(challenge)) == result
+
+
+def test_exact_revision_recall_fails_closed_on_corruption(projects):
+    store, p, q = projects
+    old = put(store, p, "target", "Synthetic claim")
+    put(store, p, "target", "Synthetic revision", rev=1)
+    with store.db.conn:
+        store.db.conn.execute("UPDATE cognitive_revisions SET digest=? WHERE project_id=? AND revision=2",
+                              ("0" * 64, p))
+    with pytest.raises(CognitiveIntegrityError):
+        store.recall_revision(p, reference(old))
+    assert not store.db.conn.in_transaction
+    assert store.recall_revision(q, reference(old)) is None
+
+
+def test_exact_revision_recall_does_not_take_host_transaction(projects):
+    store, p, _ = projects
+    old = put(store, p, "target", "Synthetic claim")
+    conn = store.db.conn
+    conn.execute("BEGIN")
+    try:
+        with pytest.raises(ValueError, match="own transaction"):
+            store.recall_revision(p, reference(old))
+        assert conn.in_transaction
+    finally:
+        conn.rollback()
+    assert store.recall_revision(p, reference(old))["current"] == old
