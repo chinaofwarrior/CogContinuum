@@ -296,23 +296,26 @@ def import_passport(store, project_id, bundle, *, expected_digest):
         if any(detail["status"] == "integrity_mismatch"
                for detail in _resolve_evidence(conn, project_id, pinned_refs)):
             raise ValueError("Passport reviewed revision conflicts with destination evidence")
+        items = snapshot["payload"].get("evidence", [])
+        if pinned_refs or items:
+            # An evidence ID is immutable: two different digest pairs cannot
+            # both be restored under that ID. Detect the conflict even when
+            # neither span has arrived yet, across all historical revisions.
+            # Restrict the check to IDs touched by this import.
+            revisions = {}
+            _verified_history(conn, project_id, revision_index=revisions)
+            pins = _pinned_digests(
+                {"payload": asset} for asset in revisions.values())
+            for key in {_span_reference(ref)[0] for ref in pinned_refs}:
+                if len(pins[key]) > 1:
+                    raise ValueError("Passport conflicting reviewed evidence pins")
+            for item in items:
+                key = item["id"]
+                if key in pins and pins[key] != {
+                    (item["span_digest"], item["source_digest"])
+                }:
+                    raise ValueError("Passport evidence conflicts with destination reviewed revision")
         if "evidence" in snapshot["payload"]:
-            items = snapshot["payload"]["evidence"]
-            if items:
-                # An incremental transfer must also respect pins in histories
-                # already present at the destination, not only in this bundle.
-                # Read verified history in the same write transaction, including
-                # historical revisions and the assets just appended above.
-                revisions = {}
-                _verified_history(conn, project_id, revision_index=revisions)
-                pins = _pinned_digests(
-                    {"payload": asset} for asset in revisions.values())
-                for item in items:
-                    key = item["id"]
-                    if key in pins and pins[key] != {
-                        (item["span_digest"], item["source_digest"])
-                    }:
-                        raise ValueError("Passport evidence conflicts with destination reviewed revision")
             summary["evidence_inserted"] = _import_evidence(
                 conn, project_id, items)
     return {**summary, "inserted": inserted, "unchanged": unchanged}
