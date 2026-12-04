@@ -1174,3 +1174,81 @@ def test_graph_review_detects_local_quote_disagreeing_with_historical_pin(projec
     assert node["reasons"] == ["historical_evidence_pin_conflict"]
     assert graph["review"]["status"] == "review_required"
     assert graph["review"]["semantic_validity"] == "not_assessed"
+
+
+def _logic_statement(premises, conclusion):
+    return "logic:" + canonical({"if": premises, "then": conclusion})
+
+
+def _logic_pair(store, project, name, target_statement, challenge_statement, evidence_id):
+    target = _put(store, project, name, target_statement)
+    challenger = store.put(project, name + "-challenge", "counterexample",
+                           challenge_statement, "Synthetic rationale",
+                           [_exact_ref(target), evidence_id])
+    return target, challenger, (_exact_ref(target), _exact_ref(challenger))
+
+
+def test_formal_joint_assessment_derives_conflict_with_exact_witnesses(projects):
+    store, project, foreign = projects
+    _, _, evidence = _evidence_fixture(store, project)
+    a, ca, pair_a = _logic_pair(store, project, "a", _logic_statement([], "p"),
+                                _logic_statement(["q"], "!p"), evidence["id"])
+    b, cb, pair_b = _logic_pair(store, project, "b", _logic_statement([], "q"),
+                                _logic_statement(["p"], "r"), evidence["id"])
+    _put(store, project, "private-unselected", _logic_statement([], "!r"))
+    _put(store, foreign, "private-foreign", _logic_statement([], "!r"))
+    ids = ["a", "a-challenge", "b", "b-challenge"]
+    before = passport(store, project, asset_ids=ids)
+    single = store.assess_joint_logic(project, [pair_a])
+    assert single["status"] == "no_derived_conflict"
+    joint = store.assess_joint_logic(project, [pair_a, pair_b])
+    assert joint["status"] == "formal_conflict"
+    assert joint["semantic_validity"] == "not_assessed"
+    assert joint["conflicts"] == [{"symbol": "p", "positive_witness": [a],
+                                   "negative_witness": [ca, b]}]
+    assert joint["selected"] == [a, ca, b, cb]
+    assert store.assess_joint_logic(project, [pair_b, pair_a]) == joint
+    assert "private" not in str(joint)
+    assert passport(store, project, asset_ids=ids) == before
+    assert not store.db.conn.in_transaction
+
+
+@pytest.mark.parametrize("statement", [
+    "Ordinary natural language",
+    'logic:{"if":[],"then":"p","then":"!p"}',
+    'logic:{"if":["p","p"],"then":"!p"}',
+    'logic:{"if":[],"then":true}',
+])
+def test_formal_joint_assessment_abstains_on_unsupported_statement(projects, statement):
+    store, project, _ = projects
+    _, _, evidence = _evidence_fixture(store, project)
+    _, _, pair = _logic_pair(store, project, "a", _logic_statement([], "p"),
+                              statement, evidence["id"])
+    report = store.assess_joint_logic(project, [pair])
+    assert report["status"] == "not_assessed"
+    assert report["reason"] == "unsupported_statement"
+    assert report["conflicts"] == []
+
+
+def test_formal_joint_assessment_evidence_and_scope_gates(projects):
+    store, project, foreign = projects
+    _, _, evidence = _evidence_fixture(store, project)
+    target, _, pair = _logic_pair(store, project, "a", _logic_statement([], "p"),
+                                  _logic_statement([], "!p"), evidence["id"])
+    _, _, other = _logic_pair(store, foreign, "b", _logic_statement([], "p"),
+                               _logic_statement([], "!p"), evidence["id"])
+    assert store.assess_joint_logic(project, [pair, other]) is None
+    assert store.assess_joint_logic(foreign, [other])["reason"] == "review_unavailable"
+    with pytest.raises(ValueError, match="duplicate"):
+        store.assess_joint_logic(project, [pair, pair])
+    _put(store, project, "a", _logic_statement([], "q"), target["revision"])
+    assert store.assess_joint_logic(project, [pair]) is None
+    assert not store.db.conn.in_transaction
+
+
+def test_formal_joint_assessment_cycles_do_not_create_facts(projects):
+    store, project, _ = projects
+    _, _, evidence = _evidence_fixture(store, project)
+    _, _, pair = _logic_pair(store, project, "a", _logic_statement(["q"], "p"),
+                              _logic_statement(["p"], "q"), evidence["id"])
+    assert store.assess_joint_logic(project, [pair])["status"] == "no_derived_conflict"
