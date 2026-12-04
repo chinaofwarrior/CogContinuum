@@ -393,10 +393,16 @@ revision evidence groups. Only source digests, span IDs and exact revision
 identities are returned. Target declarations are not necessarily supporting
 evidence; source digests do not authenticate origin, and distinct digests
 do not establish independence. No numeric confidence or semantic verdict
-is inferred. The forward graph carries
-the existing structural review; reverse edges identify declared
-dependents, including historical revisions, rather than prove semantic
-impact. Bounds apply separately to each graph, and `graph_truncated`
+is inferred. Both graphs carry the same structural review. Reverse edges
+identify declared dependents, including historical revisions, rather than
+prove semantic impact. Reverse reviews also count distinct outgoing
+unresolved references for visible nodes, just as post-revision impact
+reviews do. All graph reviews report a per-node `historical_pin_conflicts`
+count of distinct referenced span IDs with inconsistent immutable pins in
+the project's verified history, or a locally resolved digest pair that
+disagrees with those pins. This is a structural alert even when evidence
+is absent; it does not disclose conflicting historical identities or
+repair or delete the history. Bounds apply separately to each graph, and `graph_truncated`
 signals incomplete coverage. The report contains identities and evidence
 references/digests, not claim or quote bodies, and does not select a
 winner, adjudicate entailment, authorize a revision or modify cognition.
