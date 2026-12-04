@@ -368,6 +368,32 @@ then call the existing reviewed revision method. That method rechecks the
 identities and evidence in its own write transaction; a stale preflight
 cannot authorize a write. This API is not exposed remotely or to MCP.
 
+### Local joint cognitive review
+
+An authorized local host may call
+`CognitiveStore.prepare_joint_review(project_id, pairs, max_depth=4,
+max_nodes=100, max_edges=300)`, with one to sixteen distinct pairs of
+exact target and challenger references. All pairs must resolve to current,
+explicitly linked revisions in the same project; an invalid or stale pair
+returns `None` for the whole request. Malformed or duplicate input and
+invalid graph bounds raise `ValueError`. The request uses one verified
+read snapshot and the same eligibility rules as individual preflight.
+
+The result contains deterministic per-pair `reviews`, one forward and
+reverse graph per distinct target in `impacts`, and `shared_spans`
+identifying eligible spans used by multiple selected pairs. Shared span
+identities are not independent corroboration. The forward graph carries
+the existing structural review; reverse edges identify declared
+dependents, including historical revisions, rather than prove semantic
+impact. Bounds apply separately to each graph, and `graph_truncated`
+signals incomplete coverage. The report contains identities and evidence
+references/digests, not claim or quote bodies, and does not select a
+winner, adjudicate entailment, authorize a revision or modify cognition.
+Constraints retain their separate revision path. The host must still
+obtain explicit approval for each actual replacement and call the
+existing reviewed writer, which rechecks current identities and evidence.
+No remote/MCP endpoint or new permission is introduced.
+
 ## Local cognitive context compilation
 
 `compile_cognitive_context(project_name, task, max_bytes=16384,
