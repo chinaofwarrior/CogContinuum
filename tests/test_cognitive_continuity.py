@@ -277,3 +277,51 @@ def test_recall_keeps_revision_and_evidence_reads_in_one_transaction(projects, m
     with pytest.raises(RuntimeError, match="Synthetic read failure"):
         store.recall(source, "rule")
     assert not store.db.conn.in_transaction
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("changed_digest", ["span", "source"])
+def test_pending_pins_conflict_even_without_local_evidence(projects, reverse, changed_digest):
+    store, source, target = projects
+    pin_a = "steelprint:synthetic-span@" + "a" * 64 + ":" + "b" * 64
+    pin_b = "steelprint:synthetic-span@" + (
+        "c" * 64 + ":" + "b" * 64 if changed_digest == "span"
+        else "a" * 64 + ":" + "c" * 64)
+    store.put(source, "first", "method", "First", "Synthetic", [pin_a])
+    store.put(source, "second", "method", "Second", "Synthetic", [pin_b])
+    bundles = [passport(store, source, asset_ids=[key]) for key in ("first", "second")]
+    if reverse:
+        bundles.reverse()
+    first, second = bundles
+    assert _import(store, target, first)["inserted"] == 1
+    # Matching pin from a separate asset is allowed even without the span.
+    same = first["payload"]["assets"][0]["payload"]["evidence"]
+    store.put(source, "matching", "method", "Matching", "Synthetic", same)
+    assert _import(store, target, passport(store, source, asset_ids=["matching"]))["inserted"] == 1
+    _put(store, source, "aaa-extra")
+    rejected_key = second["payload"]["assets"][0]["asset_id"]
+    mixed = passport(store, source, asset_ids=["aaa-extra", rejected_key])
+    with pytest.raises(ValueError, match="conflicting reviewed evidence pins"):
+        _import(store, target, mixed)
+    for key in ("aaa-extra", rejected_key):
+        with pytest.raises(ValueError, match="not found"):
+            passport(store, target, asset_ids=[key])
+    assert _import(store, target, first)["unchanged"] == 1
+    assert not store.db.conn.in_transaction
+
+
+def test_pending_pins_conflict_in_one_history_and_are_project_local(projects):
+    store, source, target = projects
+    pin_a = "steelprint:synthetic-span@" + "a" * 64 + ":" + "b" * 64
+    pin_b = "steelprint:synthetic-span@" + "a" * 64 + ":" + "c" * 64
+    store.put(source, "history", "method", "First", "Synthetic", [pin_a])
+    store.put(source, "history", "method", "Second", "Synthetic", [pin_b], expected_revision=1)
+    with pytest.raises(ValueError, match="conflicting reviewed evidence pins"):
+        _import(store, target, passport(store, source, asset_ids=["history"]))
+    with pytest.raises(ValueError, match="not found"):
+        passport(store, target, asset_ids=["history"])
+    # A conflicting history in a different project is not a target conflict.
+    store.put(source, "independent", "method", "Independent", "Synthetic", [pin_a])
+    bundle = passport(store, source, asset_ids=["independent"])
+    assert _import(store, target, bundle)["inserted"] == 1
+    assert not store.db.conn.in_transaction
