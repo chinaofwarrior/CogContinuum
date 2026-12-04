@@ -817,3 +817,82 @@ def test_atomic_joint_revision_preserves_host_transaction(projects):
     finally:
         conn.rollback()
     assert [i["revision"] for i in store.revise_joint_counterexamples(project, reviews)] == [2, 2]
+
+
+def test_post_revision_impact_after_atomic_review(projects):
+    store, project, foreign = projects
+    reviews = _joint_revision_fixture(store, project)
+    first, second = [item["target"] for item in reviews]
+    intermediate = store.put(project, "intermediate", "method", "Synthetic intermediate",
+                             "Synthetic rationale", [_exact_ref(first)])
+    leaf = store.put(project, "leaf", "method", "Synthetic leaf",
+                     "Synthetic rationale", [_exact_ref(intermediate), _exact_ref(second)])
+    # The leaf still depends on the historical intermediate, not its successor.
+    _put(store, project, "intermediate", "Independent replacement", 1)
+    _put(store, foreign, "foreign-only")
+    successors = store.revise_joint_counterexamples(project, reviews)
+    refs = [_exact_ref(item) for item in successors]
+    ids = ["joint-first", "joint-second", "joint-challenge", "intermediate", "leaf"]
+    before = passport(store, project, asset_ids=ids)
+    report = store.review_revision_impact(project, refs)
+    assert report == store.review_revision_impact(project, list(reversed(refs)))
+    assert report["status"] == "review_required"
+    assert report["semantic_validity"] == "not_assessed"
+    assert not report["graph_truncated"]
+    affected = {item["identity"]["asset_id"]: item for item in report["affected_current"]}
+    assert affected["leaf"]["identity"] == leaf
+    assert set(i["asset_id"] for i in affected["leaf"]["changed_premises"]) == {
+        first["asset_id"], second["asset_id"]}
+    assert "intermediate" not in affected
+    assert "foreign-only" not in affected
+    first_impact = next(i for i in report["impacts"] if i["previous"] == first)
+    assert intermediate in [n["identity"] for n in first_impact["dependents"]["nodes"]]
+    assert passport(store, project, asset_ids=ids) == before
+    assert not store.db.conn.in_transaction
+
+
+def test_post_revision_impact_bounds_and_unresolved_links(projects):
+    store, project, _ = projects
+    prior = _put(store, project, "root")
+    missing = "cognitive:missing@1:" + "0" * 64
+    dependent = store.put(project, "dependent", "method", "Synthetic dependent",
+                          "Synthetic rationale", [_exact_ref(prior), missing])
+    successor = _put(store, project, "root", "Revised root", 1)
+    ref = _exact_ref(successor)
+    report = store.review_revision_impact(project, [ref])
+    graph = report["impacts"][0]["dependents"]
+    review = next(n for n in graph["review"]["nodes"] if n["identity"] == dependent)
+    assert review["unresolved_dependencies"] == 1
+    assert "unresolved_dependency" in review["reasons"]
+    bounded = store.review_revision_impact(project, [ref], max_depth=0)
+    assert bounded["graph_truncated"]
+    assert bounded["status"] == "review_required"
+    assert not bounded["affected_current"]
+
+
+def test_post_revision_impact_exact_scope_and_transaction(projects):
+    store, project, foreign = projects
+    prior = _put(store, project, "root")
+    successor = _put(store, project, "root", "Revised root", 1)
+    ref = _exact_ref(successor)
+    report = store.review_revision_impact(project, [ref])
+    assert report["status"] == "no_current_dependents_found"
+    assert store.review_revision_impact(project, [_exact_ref(prior)]) is None
+    assert store.review_revision_impact(foreign, [ref]) is None
+    first_only = _put(store, project, "first-only")
+    assert store.review_revision_impact(project, [ref, _exact_ref(first_only)]) is None
+    for invalid in ([], [ref, ref], ["invalid"], ref):
+        with pytest.raises(ValueError):
+            store.review_revision_impact(project, invalid)
+    with pytest.raises(ValueError):
+        store.review_revision_impact(project, [ref], max_nodes=True)
+    conn = store.db.conn
+    conn.execute("BEGIN")
+    try:
+        with pytest.raises(ValueError, match="own transaction"):
+            store.review_revision_impact(project, [ref])
+        assert conn.in_transaction
+    finally:
+        conn.rollback()
+    _put(store, project, "root", "Third revision", 2)
+    assert store.review_revision_impact(project, [ref]) is None
