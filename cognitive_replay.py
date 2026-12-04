@@ -590,3 +590,59 @@ def evaluate_behavior(cases, responses):
     return {"scope": "local_supplied_structured_behavior_only", "cases": len(results),
             "passed": passed, "failed": len(results) - passed,
             "dimensions": dimensions, "results": results}
+
+
+def compare_behavior(cases, baseline_responses, inherited_responses):
+    """Compare two supplied response sets against the same independent oracle.
+
+    Every scheduled case remains in both denominators, including missing or
+    malformed responses. Report answer/decision separately from citations:
+    a baseline without the Passport may not know its revision identities.
+    This is descriptive paired scoring, not proof of a causal model benefit.
+    No model invocation, context disclosure, persistence or mutation occurs.
+    """
+    cases = tuple(cases)
+    baseline = evaluate_behavior(cases, baseline_responses)
+    inherited = evaluate_behavior(cases, inherited_responses)
+
+    def metrics(result):
+        checks = result["checks"]
+        return {
+            "response_valid": checks["response_valid"],
+            "answer_decision": (checks.get("choice_exact", False)
+                                and checks.get("decision_exact", False)),
+            "citations_exact": checks.get("citations_exact", False),
+            "full_exact": result["passed"],
+        }
+
+    def accumulate(group, before, after):
+        group["cases"] += 1
+        for metric, a in before.items():
+            b = after[metric]
+            counts = group["metrics"].setdefault(metric, {
+                "both_pass": 0, "baseline_only": 0,
+                "inherited_only": 0, "neither_pass": 0,
+            })
+            outcome = ("both_pass" if b else "baseline_only") if a else (
+                "inherited_only" if b else "neither_pass")
+            counts[outcome] += 1
+
+    overall = {"cases": 0, "metrics": {}}
+    dimensions = {}
+    for a, b in zip(baseline["results"], inherited["results"]):
+        before, after = metrics(a), metrics(b)
+        accumulate(overall, before, after)
+        group = dimensions.setdefault(a["dimension"], {"cases": 0, "metrics": {}})
+        accumulate(group, before, after)
+
+    for group in (overall, *dimensions.values()):
+        for counts in group["metrics"].values():
+            n = group["cases"]
+            counts["baseline_passed"] = counts["both_pass"] + counts["baseline_only"]
+            counts["inherited_passed"] = counts["both_pass"] + counts["inherited_only"]
+            counts["baseline_rate"] = counts["baseline_passed"] / n
+            counts["inherited_rate"] = counts["inherited_passed"] / n
+            counts["delta_rate"] = (counts["inherited_only"] - counts["baseline_only"]) / n
+
+    return {"scope": "local_supplied_paired_behavior_only",
+            "overall": overall, "dimensions": dimensions}
