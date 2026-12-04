@@ -285,6 +285,10 @@ text. Both identities must contain exactly `asset_id`, `revision` and
 At least one selected span must be explicitly referenced by the current
 counterexample, which must challenge the exact current target revision.
 
+The reviewed writer takes detached snapshots of both revision identities
+and all selected evidence digest records before validation. Subsequent
+caller mutations cannot change the authorization inputs or shorten the
+transaction's evidence checks.
 One write transaction rechecks both revision identities, the explicit link,
 project ownership and evidence digests before appending the revision. It
 also checks every historical pin for the selected span IDs in the same
