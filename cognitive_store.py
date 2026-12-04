@@ -434,7 +434,8 @@ class CognitiveStore:
         conn = self.db.conn
         with conn:
             conn.execute("BEGIN IMMEDIATE")
-            current = _verified_history(conn, project_id)
+            revisions = {}
+            current = _verified_history(conn, project_id, revision_index=revisions)
             prior = current.get(target["asset_id"])
             counter = current.get(challenger["asset_id"])
             if (prior is None or counter is None
@@ -455,6 +456,19 @@ class CognitiveStore:
                         or any(actual[k] != expected[k]
                                for k in ("span_digest", "source_digest"))):
                     raise ValueError("Reviewed evidence changed or unavailable")
+            # A reviewed write must not create an unrestorable history.
+            # Include superseded revisions, even if their evidence was absent
+            # when those revisions were imported or recorded.
+            reviewed_pairs = {
+                actual["span_id"]: (actual["span_digest"], actual["source_digest"])
+                for actual in resolved
+            }
+            for asset in revisions.values():
+                for ref in asset["evidence"]:
+                    span_id, span_digest, source_digest = _span_reference(ref)
+                    if (span_digest is not None and span_id in reviewed_pairs
+                            and reviewed_pairs[span_id] != (span_digest, source_digest)):
+                        raise ValueError("Conflicting historical reviewed evidence pins")
             pinned = [
                 "steelprint:{0}@{1}:{2}".format(actual["span_id"],
                                                  actual["span_digest"],
