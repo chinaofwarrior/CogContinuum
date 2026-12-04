@@ -523,6 +523,17 @@ assessment cannot accept proposed statements or produce a revision
 preview digest. Authorized revision and joint review still require
 nonempty counterexample pairs.
 
+Completed standalone inference additionally returns `derivation_witnesses`,
+a sorted list of literal and exact revision identity sets sufficient to
+derive each literal, including nonconflicting conclusions. A witness is
+deterministic but not necessarily minimal or the only possible proof.
+`premise_evidence` lists each explicitly selected identity and its eligible
+local evidence reference and digest pairs in the same verified snapshot.
+This does not disclose evidence bodies or unselected identities, and is
+not a proof of evidence entailment. An empty completed closure has an
+empty witness list; an abstained assessment omits both additional fields.
+Pair-based assessment and preview digest contracts remain unchanged.
+
 When writing with a preview that used context, include the same
 `context_refs` in `logic_preview` alongside `pairs` and `digest`.
 Preview V3 binds the exact context identities and their eligible evidence
