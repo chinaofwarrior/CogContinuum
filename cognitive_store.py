@@ -740,13 +740,16 @@ class CognitiveStore:
         return [identity for identity, _ in staged]
 
     def review_revision_impact(self, project_id, successor_refs, *, max_depth=4,
-                               max_nodes=100, max_edges=300):
+                               max_nodes=100, max_edges=300, baseline_refs=None):
         """Review current dependents of explicitly selected new revisions.
 
-        Traverse the exact previous revisions, including paths through
-        superseded intermediates. Never substitute a latest revision for
-        an exact edge. Report structural alerts, not semantic invalidity.
-        The host must authorize the project and any subsequent revisions.
+        By default traverse each immediate predecessor. Optional exact
+        baseline references select an inclusive historical starting revision
+        for each successor; trace all intervening revisions before it.
+        The entire request is limited to sixteen historical roots.
+        Never substitute a latest revision for an exact edge. Report
+        structural alerts, not semantic invalidity. The host must authorize
+        the project and any subsequent revisions.
         """
         if not isinstance(successor_refs, (list, tuple)):
             raise ValueError("Explicit successor references required")
@@ -756,6 +759,16 @@ class CognitiveStore:
                        for ref in refs)
                 or len(set(refs)) != len(refs)):
             raise ValueError("Invalid or duplicate successor references")
+        baselines = None
+        if baseline_refs is not None:
+            if not isinstance(baseline_refs, (list, tuple)):
+                raise ValueError("Explicit baseline references required")
+            baselines = tuple(baseline_refs)
+            if (len(baselines) != len(refs)
+                    or any(not isinstance(ref, str) or not _COGNITIVE_REF.fullmatch(ref)
+                           for ref in baselines)
+                    or len(set(baselines)) != len(baselines)):
+                raise ValueError("Invalid or duplicate baseline references")
         for value, lower, upper in ((max_depth, 0, 16), (max_nodes, 1, 256),
                                     (max_edges, 1, 1024)):
             if type(value) is not int or not lower <= value <= upper:
@@ -766,14 +779,34 @@ class CognitiveStore:
             conn.execute("BEGIN")
             index = {}
             latest = _verified_history(conn, project_id, revision_index=index)
-            impacts = []
-            affected = {}
+            baseline_by_asset = {}
+            if baselines is not None:
+                for ref in baselines:
+                    baseline = _resolve_cognitive_reference(ref, index)
+                    if baseline is None or baseline["asset_id"] in baseline_by_asset:
+                        return None
+                    baseline_by_asset[baseline["asset_id"]] = baseline
+            roots = []
             for ref in sorted(refs):
                 successor = _resolve_cognitive_reference(ref, index)
                 if (successor is None or successor != latest[successor["asset_id"]]
                         or successor["revision"] < 2):
                     return None
-                prior = index[(successor["asset_id"], successor["revision"] - 1)]
+                key = successor["asset_id"]
+                stop = successor["revision"]
+                start = stop - 1
+                if baselines is not None:
+                    baseline = baseline_by_asset.get(key)
+                    if baseline is None or baseline["revision"] >= stop:
+                        return None
+                    start = baseline["revision"]
+                if len(roots) + stop - start > 16:
+                    raise ValueError("Too many historical impact roots (maximum 16)")
+                roots.extend((index[(key, revision)], successor)
+                             for revision in range(start, stop))
+            impacts = []
+            affected = {}
+            for prior, successor in roots:
                 graph = _dependency_network(prior, index, latest, "dependents",
                                             max_depth, max_nodes, max_edges)
                 # Reverse traversal discovers impact paths, not outgoing
