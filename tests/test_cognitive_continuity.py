@@ -1721,7 +1721,9 @@ def test_formal_replay_rejects_wrong_oracle_and_malformed_output(projects, monke
                      "span_digest": hashlib.sha256(b"Synthetic rule").hexdigest(),
                      "source_digest": hashlib.sha256(b"Synthetic manual").hexdigest()}]}]}
     case = FormalReplayCase("empty", refs, expected)
-    wrong = FormalReplayCase("wrong", refs, {**expected, "derived_literals": ["p"]})
+    wrong = FormalReplayCase("wrong", refs, {**expected, "derived_literals": ["p"],
+                                               "derivation_witnesses": [
+                                                   {"literal": "p", "witness": [a]}]})
     assert evaluate_formal_replay(store, project, [case, wrong])["passed"] == 1
     with pytest.raises(ValueError):
         evaluate_formal_replay(store, project, [case, case])
@@ -1740,6 +1742,37 @@ def test_formal_replay_rejects_wrong_oracle_and_malformed_output(projects, monke
     monkeypatch.setattr(store, "assess_joint_logic", lambda *args, **kwargs: next(outputs))
     checks = evaluate_formal_replay(store, project, [case])["results"][0]["checks"]
     assert checks == {"report_exact": True, "deterministic": False}
+
+    # Even matching malformed oracles cannot manufacture a passing report.
+    invalid = [
+        {**expected, "derived_literals": ["p"]},
+        {**expected, "premise_evidence": []},
+        {**expected, "premise_evidence": [{"identity": a, "eligible_evidence": [
+            {"reference": evidence["id"], "span_digest": "invalid",
+             "source_digest": hashlib.sha256(b"Synthetic manual").hexdigest()}]}]},
+        {**expected, "derived_literals": ["p"], "derivation_witnesses": [
+            {"literal": "p", "witness": [{**a, "asset_id": "unselected"}]}]},
+        {**expected, "derived_literals": ["!p", "p"], "derivation_witnesses": [
+            {"literal": "!p", "witness": [a]}, {"literal": "p", "witness": [a]}]},
+    ]
+    for malformed in invalid:
+        monkeypatch.setattr(store, "assess_joint_logic", lambda *args, **kwargs: malformed)
+        with pytest.raises(ValueError):
+            evaluate_formal_replay(store, project, [FormalReplayCase("bad", refs, malformed)])
+
+    # A provider may reuse a mutable result; freeze the first observation.
+    shared = dict(wrong.expected_report)
+    calls = []
+    def reused_report(*args, **kwargs):
+        if calls:
+            shared.clear()
+            shared.update(expected)
+        calls.append(True)
+        return shared
+    monkeypatch.setattr(store, "assess_joint_logic", reused_report)
+    result = evaluate_formal_replay(store, project, [case])
+    assert result["failed"] == 1
+    assert result["results"][0]["checks"] == {"report_exact": False, "deterministic": False}
 
     def operational_failure(*args, **kwargs):
         raise RuntimeError("Synthetic operational failure")
