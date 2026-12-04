@@ -970,3 +970,83 @@ def test_multi_challenge_revision_rejects_whole_batch(projects, failure):
         store.revise_joint_counterexamples(project, [single, combined])
     assert passport(store, project, asset_ids=ids) == before
     assert not store.db.conn.in_transaction
+
+
+def test_cumulative_revision_impact_preserves_each_historical_premise(projects):
+    store, project, foreign = projects
+    first = _put(store, project, "root")
+    intermediate = store.put(project, "old-link", "method", "Synthetic intermediate",
+                             "Synthetic rationale", [_exact_ref(first)])
+    second = _put(store, project, "root", "Second root", 1)
+    leaf = store.put(project, "leaf", "method", "Synthetic leaf",
+                     "Synthetic rationale", [_exact_ref(intermediate), _exact_ref(second)])
+    old_only = store.put(project, "old-only", "method", "Synthetic older dependent",
+                         "Synthetic rationale", [_exact_ref(first)])
+    _put(store, project, "old-link", "Independent replacement", 1)
+    third = _put(store, project, "root", "Third root", 2)
+    other_first = _put(store, project, "other-root")
+    other_second = _put(store, project, "other-root", "Other revised", 1)
+    ids = ["root", "old-link", "leaf", "old-only", "other-root"]
+    before = passport(store, project, asset_ids=ids)
+    refs = [_exact_ref(third), _exact_ref(other_second)]
+    baselines = [_exact_ref(first), _exact_ref(other_first)]
+    default = store.review_revision_impact(project, refs)
+    assert old_only not in [a["identity"] for a in default["affected_current"]]
+    report = store.review_revision_impact(project, refs, baseline_refs=baselines)
+    assert report == store.review_revision_impact(
+        project, refs[::-1], baseline_refs=baselines[::-1])
+    assert report == store.review_revision_impact(
+        project, refs, baseline_refs=baselines[::-1])
+    affected = {a["identity"]["asset_id"]: a for a in report["affected_current"]}
+    assert affected["leaf"] == {"identity": leaf, "changed_premises": [first, second]}
+    assert affected["old-only"] == {"identity": old_only, "changed_premises": [first]}
+    assert "old-link" not in affected
+    assert len(report["impacts"]) == 3
+    assert report["status"] == "review_required"
+    assert report["semantic_validity"] == "not_assessed"
+    assert not report["graph_truncated"]
+    bounded = store.review_revision_impact(
+        project, refs, baseline_refs=baselines, max_depth=0)
+    assert bounded["graph_truncated"] and bounded["status"] == "review_required"
+    assert not bounded["affected_current"]
+    assert passport(store, project, asset_ids=ids) == before
+    assert store.review_revision_impact(foreign, refs, baseline_refs=baselines) is None
+    assert not store.db.conn.in_transaction
+
+
+def test_cumulative_revision_impact_exact_baselines_and_total_root_bound(projects):
+    store, project, foreign = projects
+    first = _put(store, project, "root")
+    second = _put(store, project, "root", "Second root", 1)
+    third = _put(store, project, "root", "Third root", 2)
+    ref = _exact_ref(third)
+    baseline = _exact_ref(first)
+    foreign_ref = _exact_ref(_put(store, foreign, "foreign-only"))
+    other = _put(store, project, "other-root")
+    other_next = _put(store, project, "other-root", "Other revised", 1)
+    for invalid in ([], baseline, [baseline, baseline], ["invalid"]):
+        with pytest.raises(ValueError):
+            store.review_revision_impact(project, [ref], baseline_refs=invalid)
+    for invalid in (foreign_ref, ref, _exact_ref(other), baseline[:-64] + "0" * 64):
+        assert store.review_revision_impact(project, [ref], baseline_refs=[invalid]) is None
+    assert store.review_revision_impact(
+        project, [ref, _exact_ref(other_next)],
+        baseline_refs=[baseline, _exact_ref(second)]) is None
+    assert store.review_revision_impact(
+        project, [ref], baseline_refs=[_exact_ref(second)]) == (
+            store.review_revision_impact(project, [ref]))
+    current = third
+    for rev in range(3, 18):
+        current = _put(store, project, "root", f"Root revision {rev + 1}", rev)
+    with pytest.raises(ValueError, match="historical impact roots"):
+        store.review_revision_impact(project, [_exact_ref(current)], baseline_refs=[baseline])
+    assert not store.db.conn.in_transaction
+    # Sixteen roots are allowed; adding even one other root is rejected.
+    report = store.review_revision_impact(
+        project, [_exact_ref(current)], baseline_refs=[_exact_ref(second)])
+    assert len(report["impacts"]) == 16
+    with pytest.raises(ValueError, match="historical impact roots"):
+        store.review_revision_impact(
+            project, [_exact_ref(current), _exact_ref(other_next)],
+            baseline_refs=[_exact_ref(second), _exact_ref(other)])
+    assert not store.db.conn.in_transaction
