@@ -353,7 +353,10 @@ def test_reviewed_revision_respects_all_historical_pins(projects, changed_digest
         "0" * 64 if changed_digest == "source" else pair[1],
     )
     pin = ref + "@" + ":".join(altered)
-    store.put(project, "historical", "method", "Historical", "Synthetic", [pin])
+    if changed_digest:
+        _legacy_pin_revision(store, project, "historical", "Historical", [pin])
+    else:
+        store.put(project, "historical", "method", "Historical", "Synthetic", [pin])
     _put(store, project, "historical", "Superseded", 1)
     # A contradictory pin in another project must not influence this decision.
     store.put(foreign, "foreign", "method", "Foreign", "Synthetic",
@@ -444,9 +447,8 @@ def test_counterexample_preflight_excludes_unusable_evidence(projects, defect):
         project, "challenge", "counterexample", "Synthetic counterexample",
         "Synthetic rationale", [_exact_ref(target), ref])
     if defect == "historical_pin":
-        store.put(project, "history", "method", "Synthetic history",
-                  "Synthetic rationale",
-                  [ref + "@" + "0" * 64 + ":" + source["content_hash"]])
+        _legacy_pin_revision(store, project, "history", "Synthetic history",
+                             [ref + "@" + "0" * 64 + ":" + source["content_hash"]])
         _put(store, project, "history", "Superseded synthetic history", 1)
     elif defect == "damaged_quote":
         with store.db.conn:
@@ -534,3 +536,55 @@ def test_local_declaration_does_not_rewrite_legacy_conflicting_history(projects)
     # Unrelated work and diagnostic export are not blocked by a legacy conflict.
     _put(store, project, "unrelated")
     assert not store.db.conn.in_transaction
+
+
+@pytest.mark.parametrize("defect", ["span", "source", "damaged_quote", "binary_quote"])
+def test_local_pin_matches_registered_evidence(projects, defect):
+    store, project, foreign = projects
+    _, source, span = _evidence_fixture(store, project)
+    ref = "steelprint:" + span["id"]
+    pair = (span["content_hash"], source["content_hash"])
+    if defect == "span":
+        pair = ("0" * 64, pair[1])
+    elif defect == "source":
+        pair = (pair[0], "0" * 64)
+    else:
+        with store.db.conn:
+            store.db.conn.execute("UPDATE evidence_spans SET quoted_text=? WHERE id=?",
+                                  (b"corrupt" if defect == "binary_quote" else "corrupt",
+                                   span["id"]))
+        recalled = store.recall(project, "Synthetic rule")
+        assert recalled["context"][0]["evidence_details"][0]["status"] == "integrity_mismatch"
+    pin = ref + "@" + ":".join(pair)
+    before = passport(store, project, asset_ids=["with-evidence"])
+    with pytest.raises(ValueError, match="Declared pin conflicts with local evidence"):
+        store.put(project, "with-evidence", "method", "New", "Synthetic", [pin],
+                  expected_revision=1)
+    assert passport(store, project, asset_ids=["with-evidence"]) == before
+    assert not store.db.conn.in_transaction
+    # A foreign span is intentionally indistinguishable from a missing span.
+    store.put(foreign, "pending", "method", "Synthetic", "Synthetic", [pin])
+    if defect in ("span", "source"):
+        correct = ref + "@" + span["content_hash"] + ":" + source["content_hash"]
+        store.put(project, "with-evidence", "method", "New", "Synthetic", [correct],
+                  expected_revision=1)
+
+
+def test_local_pin_validation_uses_persisted_snapshot(projects, monkeypatch):
+    store, project, _ = projects
+    first = "steelprint:synthetic-span@" + "a" * 64 + ":" + "b" * 64
+    second = "steelprint:synthetic-span@" + "c" * 64 + ":" + "b" * 64
+    store.put(project, "first", "method", "Synthetic", "Synthetic", [first])
+    refs = [second]
+    original_init = store._init
+
+    def mutate_caller_list():
+        original_init()
+        refs[:] = ["synthetic-reference"]
+
+    monkeypatch.setattr(store, "_init", mutate_caller_list)
+    with pytest.raises(ValueError, match="Conflicting historical reviewed evidence pins"):
+        store.put(project, "second", "method", "Synthetic", "Synthetic", refs)
+    assert not store.db.conn.in_transaction
+    with pytest.raises(ValueError, match="not found"):
+        passport(store, project, asset_ids=["second"])

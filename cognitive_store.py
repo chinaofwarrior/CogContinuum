@@ -141,6 +141,9 @@ def _resolve_evidence(conn, project_id, refs):
         if row is None:
             results.append({"reference": ref, "status": "unresolved"})
             continue
+        if not isinstance(row["quoted_text"], str):
+            results.append({"reference": ref, "status": "integrity_mismatch"})
+            continue
         actual = hashlib.sha256(row["quoted_text"].encode("utf-8")).hexdigest()
         if (actual != row["content_hash"]
                 or (expected_span is not None
@@ -392,6 +395,9 @@ class CognitiveStore:
         fields = dict(kind=kind, statement=statement, rationale=rationale, evidence=evidence)
         _validate_asset_payload(fields)
         payload = canonical(fields)
+        # Validate and persist the same detached snapshot, not a caller-owned list.
+        fields = json.loads(payload)
+        _validate_asset_payload(fields)
         self._init()
         conn = self.db.conn
         with conn:
@@ -411,13 +417,19 @@ class CognitiveStore:
                 prior = latest.get(asset_id)
                 if _historical_pin_conflicts(revisions, pairs):
                     raise ValueError("Conflicting historical reviewed evidence pins")
+                # Match the Passport import invariant for already registered spans.
+                pinned_refs = sorted({ref for ref in fields["evidence"]
+                                      if _span_reference(ref)[1] is not None})
+                if any(d["status"] == "integrity_mismatch"
+                       for d in _resolve_evidence(conn, project_id, pinned_refs)):
+                    raise ValueError("Declared pin conflicts with local evidence")
             else:
                 prior = _verified_history(conn, project_id, asset_id).get(asset_id)
             current = prior["revision"] if prior else 0
             if current != expected_revision:
                 raise ValueError("Revision conflict")
             revision = current + 1
-            digest = hashlib.sha256(canonical([asset_id,revision,json.loads(payload)]).encode()).hexdigest()
+            digest = hashlib.sha256(canonical([asset_id,revision,fields]).encode()).hexdigest()
             conn.execute("INSERT INTO cognitive_revisions VALUES (?,?,?,?,?)",(project_id,asset_id,revision,payload,digest))
         return dict(asset_id=asset_id,revision=revision,digest=digest)
 
