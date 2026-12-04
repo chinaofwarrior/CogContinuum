@@ -474,6 +474,70 @@ def _prepare_counterexample_review(conn, project_id, target_ref, challenger_ref,
     return result
 
 
+# Explicit opt-in formal fragment; never infer a proposition from free text.
+_LOGIC_LITERAL = re.compile(r"!?[A-Za-z][A-Za-z0-9_.-]{0,63}")
+
+
+def _formal_rule(statement):
+    if not statement.startswith("logic:") or len(statement) > 4096:
+        return None
+    try:
+        rule = json.loads(statement[6:])
+        # Canonical encoding rejects duplicate keys and ambiguous encodings.
+        if statement != "logic:" + canonical(rule):
+            return None
+    except (ValueError, TypeError, RecursionError):
+        return None
+    if (not isinstance(rule, dict) or set(rule) != {"if", "then"}
+            or not isinstance(rule["if"], list) or len(rule["if"]) > 16
+            or not all(isinstance(x, str) and _LOGIC_LITERAL.fullmatch(x)
+                       for x in rule["if"] + [rule["then"]])
+            or len(set(rule["if"])) != len(rule["if"])):
+        return None
+    return tuple(sorted(rule["if"])), rule["then"]
+
+
+def _formal_closure(rules):
+    """Forward chaining over explicitly signed literals; no explosion."""
+    derived = {}
+    while True:
+        changed = False
+        for identity, premises, conclusion in rules:
+            if conclusion in derived or not all(p in derived for p in premises):
+                continue
+            witness = {identity}
+            for premise in premises:
+                witness.update(derived[premise])
+            derived[conclusion] = witness
+            changed = True
+        if not changed:
+            break
+    conflicts = []
+    for literal in sorted(derived):
+        if not literal.startswith("!") and "!" + literal in derived:
+            def identities(witness):
+                return [dict(zip(("asset_id", "revision", "digest"), key))
+                        for key in sorted(witness)]
+            conflicts.append({"symbol": literal,
+                              "positive_witness": identities(derived[literal]),
+                              "negative_witness": identities(derived["!" + literal])})
+    return conflicts
+
+
+def _joint_review_pairs(pairs):
+    if not isinstance(pairs, (list, tuple)):
+        raise ValueError("Explicit review pairs required")
+    pairs = tuple(tuple(pair) if isinstance(pair, (list, tuple)) else ()
+                  for pair in pairs)
+    if (not 1 <= len(pairs) <= 16
+            or any(len(pair) != 2 or not all(isinstance(ref, str)
+                   and _COGNITIVE_REF.fullmatch(ref) for ref in pair)
+                   for pair in pairs)
+            or len(set(pairs)) != len(pairs)):
+        raise ValueError("Invalid or duplicate review pairs")
+    return pairs
+
+
 class CognitiveStore:
     def __init__(self, db):
         self.db = db
@@ -559,16 +623,7 @@ class CognitiveStore:
         forward/reverse impact graphs. No semantic adjudication, automatic
         revision, remote exposure or additional permission is implied.
         """
-        if not isinstance(pairs, (list, tuple)):
-            raise ValueError("Explicit review pairs required")
-        pairs = tuple(tuple(pair) if isinstance(pair, (list, tuple)) else ()
-                      for pair in pairs)
-        if (not 1 <= len(pairs) <= 16
-                or any(len(pair) != 2 or not all(isinstance(ref, str)
-                       and _COGNITIVE_REF.fullmatch(ref) for ref in pair)
-                       for pair in pairs)
-                or len(set(pairs)) != len(pairs)):
-            raise ValueError("Invalid or duplicate review pairs")
+        pairs = _joint_review_pairs(pairs)
         for value, lower, upper in ((max_depth, 0, 16), (max_nodes, 1, 256),
                                     (max_edges, 1, 1024)):
             if type(value) is not int or not lower <= value <= upper:
@@ -629,6 +684,52 @@ class CognitiveStore:
                     for direction in ("dependencies", "dependents")),
                 "semantic_validity": "not_assessed",
             }
+
+    def assess_joint_logic(self, project_id, pairs):
+        """Read-only formal conflict assessment of selected current claims.
+
+        Only explicitly encoded signed rules are assessed. This does not
+        establish natural-language entailment, evidence truth or authority
+        to revise; the existing approved writer remains the sole write path.
+        """
+        pairs = _joint_review_pairs(pairs)
+        self._init()
+        conn = self.db.conn
+        with conn:
+            conn.execute("BEGIN")
+            revisions = {}
+            current = _verified_history(conn, project_id, revision_index=revisions)
+            selected = {}
+            unavailable = False
+            for target_ref, challenger_ref in sorted(pairs):
+                report = _prepare_counterexample_review(
+                    conn, project_id, target_ref, challenger_ref, revisions, current)
+                if report is None:
+                    return None
+                if report["status"] != "review_available":
+                    unavailable = True
+                for ref in (target_ref, challenger_ref):
+                    asset = _resolve_cognitive_reference(ref, revisions)
+                    identity = _revision_identity(asset)
+                    key = (identity["asset_id"], identity["revision"], identity["digest"])
+                    selected[key] = asset
+            result = {"status": "not_assessed", "reason": None, "conflicts": [],
+                      "semantic_validity": "not_assessed",
+                      "selected": [_revision_identity(a) for _, a in sorted(selected.items())]}
+            if unavailable:
+                result["reason"] = "review_unavailable"
+                return result
+            rules = []
+            for key, asset in sorted(selected.items()):
+                rule = _formal_rule(asset["statement"])
+                if rule is None or asset["kind"] == "constraint":
+                    result["reason"] = "unsupported_statement"
+                    return result
+                rules.append((key, *rule))
+            result["conflicts"] = _formal_closure(rules)
+            result["status"] = ("formal_conflict" if result["conflicts"]
+                                else "no_derived_conflict")
+            return result
 
     def revise_from_counterexample(self, project_id, target, challenger, *,
                                    statement, rationale, reviewed_evidence):
