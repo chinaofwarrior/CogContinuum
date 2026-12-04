@@ -374,6 +374,55 @@ def _dependency_review(conn, project_id, graph, index, latest):
             "semantic_validity": "not_assessed"}
 
 
+def _eligible_review_spans(conn, project_id, asset, revisions):
+    """Resolve only digest-valid, historically consistent declared spans."""
+    refs = sorted({ref for ref in asset["evidence"]
+                   if _span_reference(ref)[0] is not None})
+    details = _resolve_evidence(conn, project_id, refs)
+    # Only SHA-256 identities accepted by the existing writer qualify.
+    candidates = {}
+    for detail in details:
+        if (detail["status"] == "registered_local_span"
+                and all(isinstance(detail[k], str)
+                        and re.fullmatch(r"[0-9a-f]{64}", detail[k])
+                        for k in ("span_digest", "source_digest"))):
+            candidates.setdefault(detail["span_id"], detail)
+    pairs = {key: (d["span_digest"], d["source_digest"])
+             for key, d in candidates.items()}
+    conflicts = _historical_pin_conflicts(revisions, pairs)
+    return [
+        {k: d[k] for k in ("reference", "span_digest", "source_digest")}
+        for key, d in sorted(candidates.items()) if key not in conflicts
+    ]
+
+
+def _joint_evidence_groups(target, target_evidence, reviews):
+    """Group identical source content, not statistical or semantic support."""
+    groups = {}
+    def group(evidence):
+        return groups.setdefault(evidence["source_digest"], {
+            "source_digest": evidence["source_digest"],
+            "target_span_ids": set(), "challenge_uses": {}})
+
+    for evidence in target_evidence:
+        group(evidence)["target_span_ids"].add(_span_reference(evidence["reference"])[0])
+    for review in reviews:
+        identity = review["challenger"]
+        key = (identity["asset_id"], identity["revision"], identity["digest"])
+        for evidence in review["eligible_evidence"]:
+            uses = group(evidence)["challenge_uses"]
+            uses.setdefault(key, set()).add(_span_reference(evidence["reference"])[0])
+    output = []
+    for source_digest, entry in sorted(groups.items()):
+        uses = [{"challenger": dict(zip(("asset_id", "revision", "digest"), key)),
+                 "span_ids": sorted(spans)}
+                for key, spans in sorted(entry["challenge_uses"].items())]
+        output.append({"source_digest": source_digest,
+                       "target_span_ids": sorted(entry["target_span_ids"]),
+                       "challenge_uses": uses})
+    return {"target": _revision_identity(target), "sources": output}
+
+
 def _prepare_counterexample_review(conn, project_id, target_ref, challenger_ref, revisions, current):
     """Shared structural preflight in the caller's verified snapshot."""
     target = _resolve_cognitive_reference(target_ref, revisions)
@@ -390,24 +439,7 @@ def _prepare_counterexample_review(conn, project_id, target_ref, challenger_ref,
               "eligible_evidence": [], "semantic_validity": "not_assessed"}
     if target["kind"] == "constraint":
         return {**result, "status": "constraint_requires_separate_revision"}
-    refs = sorted({ref for ref in challenger["evidence"]
-                   if _span_reference(ref)[0] is not None})
-    details = _resolve_evidence(conn, project_id, refs)
-    # Only SHA-256 identities accepted by the existing writer qualify.
-    candidates = {}
-    for detail in details:
-        if (detail["status"] == "registered_local_span"
-                and all(isinstance(detail[k], str)
-                        and re.fullmatch(r"[0-9a-f]{64}", detail[k])
-                        for k in ("span_digest", "source_digest"))):
-            candidates.setdefault(detail["span_id"], detail)
-    pairs = {key: (d["span_digest"], d["source_digest"])
-             for key, d in candidates.items()}
-    conflicts = _historical_pin_conflicts(revisions, pairs)
-    result["eligible_evidence"] = [
-        {k: d[k] for k in ("reference", "span_digest", "source_digest")}
-        for key, d in sorted(candidates.items()) if key not in conflicts
-    ]
+    result["eligible_evidence"] = _eligible_review_spans(conn, project_id, challenger, revisions)
     result["status"] = ("review_available" if result["eligible_evidence"]
                         else "no_eligible_evidence")
     return result
@@ -545,9 +577,20 @@ class CognitiveStore:
                     impacts[target_ref] = {"target": report["target"],
                                            "dependencies": forward,
                                            "dependents": reverse}
+            # Group by source content digest even when different spans or
+            # source registrations were used. A shared source is not independent
+            # corroboration, and a declared target span is not proof of support.
+            evidence_groups = []
+            for target_ref in impacts:
+                target = _resolve_cognitive_reference(target_ref, revisions)
+                target_reviews = [r for r in reviews if r["target"] == _revision_identity(target)]
+                declared = (_eligible_review_spans(conn, project_id, target, revisions)
+                            if target["kind"] != "constraint" else [])
+                evidence_groups.append(_joint_evidence_groups(target, declared, target_reviews))
             return {
                 "reviews": reviews,
                 "impacts": list(impacts.values()),
+                "evidence_groups": evidence_groups,
                 "shared_spans": [{"span_id": key, "uses": uses}
                                  for key, uses in sorted(span_uses.items())
                                  if len(uses) > 1],

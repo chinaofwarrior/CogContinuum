@@ -721,6 +721,10 @@ def test_joint_review_multiple_targets_and_constraint_boundary(projects):
     assert statuses == {"target": "review_available",
                         "constraint": "constraint_requires_separate_revision"}
     assert not report["shared_spans"]
+    groups = {g["target"]["asset_id"]: g["sources"] for g in report["evidence_groups"]}
+    assert groups["constraint"] == []
+    assert groups["target"][0]["challenge_uses"] == [
+        {"challenger": challenge, "span_ids": [span["id"]]}]
     assert not store.db.conn.in_transaction
 
 
@@ -1050,3 +1054,62 @@ def test_cumulative_revision_impact_exact_baselines_and_total_root_bound(project
             project, [_exact_ref(current), _exact_ref(other_next)],
             baseline_refs=[_exact_ref(second), _exact_ref(other)])
     assert not store.db.conn.in_transaction
+
+
+def test_joint_review_groups_distinct_spans_by_source_content(projects):
+    store, project, foreign = projects
+    steel, source, span = _evidence_fixture(store, project)
+    duplicate_source = steel.register_source(project, "synthetic://copy",
+                                             content="Synthetic manual")
+    assert duplicate_source["id"] != source["id"]
+    second_span = steel.add_evidence(duplicate_source["id"], "Synthetic second rule",
+                                     locator="section 2")
+    independent = steel.register_source(project, "synthetic://other", content="Other synthetic manual")
+    third_span = steel.add_evidence(independent["id"], "Synthetic third rule")
+    _, _, foreign_span = _evidence_fixture(store, foreign)
+    target = store.put(project, "target", "method", "Synthetic target",
+                       "Synthetic rationale", [span["id"], "steelprint:" + span["id"]])
+    first = store.put(project, "first", "counterexample", "Synthetic first",
+                      "Synthetic rationale", [_exact_ref(target), second_span["id"],
+                                              foreign_span["id"]])
+    second = store.put(project, "second", "counterexample", "Synthetic second",
+                       "Synthetic rationale", [_exact_ref(target), span["id"], third_span["id"]])
+    pairs = [(_exact_ref(target), _exact_ref(first)),
+             (_exact_ref(target), _exact_ref(second))]
+    ids = ["target", "first", "second"]
+    before = passport(store, project, asset_ids=ids)
+    report = store.prepare_joint_review(project, pairs)
+    assert report == store.prepare_joint_review(project, pairs[::-1])
+    assert not report["shared_spans"]
+    assert len(report["evidence_groups"]) == 1
+    group = report["evidence_groups"][0]
+    assert group["target"] == target
+    sources = {entry["source_digest"]: entry for entry in group["sources"]}
+    manual = hashlib.sha256(b"Synthetic manual").hexdigest()
+    other = hashlib.sha256(b"Other synthetic manual").hexdigest()
+    assert sources == {
+        manual: {"source_digest": manual, "target_span_ids": [span["id"]],
+                 "challenge_uses": [
+                     {"challenger": first, "span_ids": [second_span["id"]]},
+                     {"challenger": second, "span_ids": [span["id"]]}]},
+        other: {"source_digest": other, "target_span_ids": [],
+                "challenge_uses": [{"challenger": second, "span_ids": [third_span["id"]]}]},
+    }
+    assert foreign_span["id"] not in str(report)
+    assert "Synthetic" not in str(report)
+    assert "synthetic://" not in str(report)
+    assert report["semantic_validity"] == "not_assessed"
+    assert passport(store, project, asset_ids=ids) == before
+    assert not store.db.conn.in_transaction
+
+    # Damage one quote: the group must retain only independently verified spans.
+    with store.db.conn:
+        store.db.conn.execute("UPDATE evidence_spans SET quoted_text=? WHERE id=?",
+                              ("Damaged synthetic quote", second_span["id"]))
+    report = store.prepare_joint_review(project, pairs)
+    sources = {entry["source_digest"]: entry
+               for entry in report["evidence_groups"][0]["sources"]}
+    assert sources[manual]["challenge_uses"] == [
+        {"challenger": second, "span_ids": [span["id"]]}]
+    assert report["reviews"][0]["status"] == "no_eligible_evidence"
+    assert passport(store, project, asset_ids=ids) == before
