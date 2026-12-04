@@ -588,3 +588,49 @@ def test_local_pin_validation_uses_persisted_snapshot(projects, monkeypatch):
     assert not store.db.conn.in_transaction
     with pytest.raises(ValueError, match="not found"):
         passport(store, project, asset_ids=["second"])
+
+
+@pytest.mark.parametrize("mutation", ["clear", "replace", "edit", "identity"])
+def test_reviewed_revision_freezes_authorization_inputs(projects, monkeypatch, mutation):
+    store, project, _ = projects
+    _, source, span = _evidence_fixture(store, project)
+    target = _put(store, project, "target")
+    ref = "steelprint:" + span["id"]
+    challenge = store.put(
+        project, "challenge", "counterexample", "Synthetic challenge",
+        "Synthetic rationale", [_exact_ref(target), ref])
+    valid = dict(reference=ref, span_digest=span["content_hash"],
+                 source_digest=source["content_hash"])
+    reviewed = [dict(valid)]
+    if mutation != "identity":
+        reviewed[0]["span_digest"] = "0" * 64
+    before = passport(store, project, asset_ids=["target"])
+    original_init = store._init
+
+    def mutate_caller_inputs():
+        original_init()
+        if mutation == "clear":
+            reviewed.clear()
+        elif mutation == "replace":
+            reviewed[:] = [valid]
+        elif mutation == "edit":
+            reviewed[0].update(valid)
+        else:
+            target["digest"] = "0" * 64
+            challenge.clear()
+
+    monkeypatch.setattr(store, "_init", mutate_caller_inputs)
+    kwargs = dict(statement="Revised synthetic target", rationale="Synthetic review",
+                  reviewed_evidence=reviewed)
+    if mutation == "identity":
+        new = store.revise_from_counterexample(project, target, challenge, **kwargs)
+        assert new["revision"] == 2
+        after = passport(store, project, asset_ids=["target"])
+        assert after["payload"]["assets"][0] == before["payload"]["assets"][0]
+        assert ref + "@" + valid["span_digest"] + ":" + valid["source_digest"] in (
+            after["payload"]["assets"][1]["payload"]["evidence"])
+    else:
+        with pytest.raises(ValueError, match="Reviewed evidence changed or unavailable"):
+            store.revise_from_counterexample(project, target, challenge, **kwargs)
+        assert passport(store, project, asset_ids=["target"]) == before
+    assert not store.db.conn.in_transaction

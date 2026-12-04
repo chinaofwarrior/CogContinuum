@@ -493,6 +493,19 @@ class CognitiveStore:
         This records a human/host decision, not verified semantic entailment.
         Never expose this method as a new remote or automatic mutation tool.
         """
+        # Freeze caller-owned authorization inputs before validating them.
+        # The same reviewed identities and digest pairs must reach the write
+        # transaction even if the host mutates its original containers.
+        if not isinstance(target, dict) or not isinstance(challenger, dict):
+            raise ValueError("Exact reviewed revision identity required")
+        if not isinstance(reviewed_evidence, list):
+            raise ValueError("Explicit reviewed evidence required")
+        target = dict(target)
+        challenger = dict(challenger)
+        reviewed_evidence = [
+            dict(item) if isinstance(item, dict) else item
+            for item in reviewed_evidence
+        ]
         for identity in (target, challenger):
             if (not isinstance(identity, dict)
                     or set(identity) != {"asset_id", "revision", "digest"}
