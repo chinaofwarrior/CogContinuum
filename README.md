@@ -401,7 +401,17 @@ each replacement can submit `store.revise_joint_counterexamples(project_id,
 reviews)`. Each of the one to sixteen entries has exactly the fields
 `target`, `challenger`, `statement`, `rationale` and `reviewed_evidence`,
 using the same exact identities and digest pairs as the individual reviewed
-writer. The preflight report is not itself an approval. The host supplies
+writer. Alternatively, replace the two fields `challenger` and
+`reviewed_evidence` with `challenges`, a list of objects each containing
+exactly those two fields. There may be at most sixteen target/challenger
+pairs in the entire batch, with distinct challengers per target. Every pair
+must independently pass the original reviewed writer's exact identity,
+membership, evidence digest and historical pin checks. One approved
+replacement binds all selected challengers and the union of their pinned
+spans, with identical shared spans stored once. Multiple-challenge evidence
+is sorted deterministically; the original single-challenge behavior is
+unchanged. Shared evidence is not independent corroboration. The
+preflight report is not itself an approval. The host supplies
 the replacement statements and rationales and selects reviewed evidence.
 
 Every target must be distinct, and no target may also serve as a challenger
