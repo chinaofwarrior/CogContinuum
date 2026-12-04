@@ -540,6 +540,19 @@ def _joint_review_pairs(pairs):
     return pairs
 
 
+def _formal_context_refs(context_refs, pairs):
+    """Freeze explicitly selected additional premises, not an implicit search."""
+    if not isinstance(context_refs, (list, tuple)) or len(context_refs) > 16:
+        raise ValueError("Invalid formal context references (0–16)")
+    refs = tuple(context_refs)
+    if (not all(isinstance(ref, str) and _COGNITIVE_REF.fullmatch(ref)
+                for ref in refs)
+            or len(set(refs)) != len(refs)
+            or set(refs) & {ref for pair in pairs for ref in pair}):
+        raise ValueError("Invalid or duplicate formal context references")
+    return tuple(sorted(refs))
+
+
 class CognitiveStore:
     def __init__(self, db):
         self.db = db
@@ -687,7 +700,8 @@ class CognitiveStore:
                 "semantic_validity": "not_assessed",
             }
 
-    def assess_joint_logic(self, project_id, pairs, *, proposed_statements=None):
+    def assess_joint_logic(self, project_id, pairs, *, proposed_statements=None,
+                           context_refs=()):
         """Read-only formal conflict assessment of selected current claims.
 
         Only explicitly encoded signed rules are assessed. This does not
@@ -697,6 +711,7 @@ class CognitiveStore:
         snapshot; neither an improved result nor a witness grants approval.
         """
         pairs = _joint_review_pairs(pairs)
+        context_refs = _formal_context_refs(context_refs, pairs)
         proposals = None
         if proposed_statements is not None:
             if not isinstance(proposed_statements, dict):
@@ -715,10 +730,11 @@ class CognitiveStore:
             revisions = {}
             current = _verified_history(conn, project_id, revision_index=revisions)
             return self._assess_joint_logic_snapshot(
-                conn, project_id, pairs, proposals, revisions, current)
+                conn, project_id, pairs, proposals, revisions, current, context_refs)
 
     @staticmethod
-    def _assess_joint_logic_snapshot(conn, project_id, pairs, proposals, revisions, current):
+    def _assess_joint_logic_snapshot(conn, project_id, pairs, proposals, revisions, current,
+                                     context_refs=()):
         """Evaluate in the caller's already verified read or write snapshot."""
         selected = {}
         pair_reports = []
@@ -736,6 +752,16 @@ class CognitiveStore:
                 identity = _revision_identity(asset)
                 key = (identity["asset_id"], identity["revision"], identity["digest"])
                 selected[key] = asset
+        context_reports = []
+        for ref in context_refs:
+            asset = _resolve_cognitive_reference(ref, revisions)
+            if asset is None or asset != current.get(asset["asset_id"]):
+                return None
+            identity = _revision_identity(asset)
+            key = (identity["asset_id"], identity["revision"], identity["digest"])
+            selected[key] = asset
+            evidence = _eligible_review_spans(conn, project_id, asset, revisions)
+            context_reports.append({"identity": identity, "eligible_evidence": evidence})
         result = {"status": "not_assessed", "reason": None, "conflicts": [],
                   "semantic_validity": "not_assessed",
                   "selected": [_revision_identity(a) for _, a in sorted(selected.items())]}
@@ -744,6 +770,9 @@ class CognitiveStore:
                                   "reason": "baseline_not_assessed"}
         if unavailable:
             result["reason"] = "review_unavailable"
+            return result
+        if context_refs and any(not item["eligible_evidence"] for item in context_reports):
+            result["reason"] = "context_evidence_unavailable"
             return result
         rules = []
         for key, asset in sorted(selected.items()):
@@ -803,9 +832,12 @@ class CognitiveStore:
         if proposals is not None:
             # Bind exact pair relations, eligible evidence and both closures
             # to this project. A digest is a consistency check, not approval.
-            result["proposal"]["preview_digest"] = hashlib.sha256(canonical([
-                "cognitive-formal-preview/2", project_id, pair_reports, result
-            ]).encode("utf-8")).hexdigest()
+            # Preserve V2 for callers that do not select additional premises.
+            binding = (["cognitive-formal-preview/3", project_id, pair_reports,
+                        context_reports, result] if context_refs else
+                       ["cognitive-formal-preview/2", project_id, pair_reports, result])
+            result["proposal"]["preview_digest"] = hashlib.sha256(
+                canonical(binding).encode("utf-8")).hexdigest()
         return result
 
     def revise_from_counterexample(self, project_id, target, challenger, *,
@@ -962,15 +994,17 @@ class CognitiveStore:
         if targets & challengers:
             raise ValueError("Joint revision target cannot also be a challenger")
         preview_pairs = None
+        context_refs = ()
         if logic_preview is not None:
             if not isinstance(logic_preview, dict):
                 raise ValueError("Invalid formal logic preview")
             preview = dict(logic_preview)
-            if (set(preview) != {"pairs", "digest"}
+            if (set(preview) not in ({"pairs", "digest"}, {"pairs", "digest", "context_refs"})
                     or not isinstance(preview["digest"], str)
                     or not re.fullmatch(r"[0-9a-f]{64}", preview["digest"])):
                 raise ValueError("Invalid formal logic preview")
             preview_pairs = _joint_review_pairs(preview["pairs"])
+            context_refs = _formal_context_refs(preview.get("context_refs", ()), preview_pairs)
             expected_digest = preview["digest"]
             approved_pairs = {(f[6], f[7]) for group in groups for f in group}
             proposals = {group[0][6]: group[0][2] for group in groups}
@@ -985,7 +1019,7 @@ class CognitiveStore:
             current = _verified_history(conn, project_id, revision_index=revisions)
             if preview_pairs is not None:
                 assessment = self._assess_joint_logic_snapshot(
-                    conn, project_id, preview_pairs, proposals, revisions, current)
+                    conn, project_id, preview_pairs, proposals, revisions, current, context_refs)
                 if (assessment is None or
                         assessment.get("proposal", {}).get("preview_digest") != expected_digest):
                     raise ValueError("Formal logic preview changed or unavailable")
