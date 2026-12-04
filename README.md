@@ -305,8 +305,15 @@ histories omitted from the incoming bundle. A mismatch rolls back the
 whole import. History-only transfers (v1 or v2) also check incoming pinned references
 against already registered spans in the destination project, even for
 superseded revisions. A mismatch or damaged local quote rolls back the
-entire import; missing or foreign spans remain unresolved. Neither check
-inspects other projects' evidence or grants trust to imported evidence.
+entire import; missing or foreign spans remain unresolved. Even before a
+span arrives, importing a pinned history must not create or retain two
+different digest pairs for the same touched evidence ID in the destination
+project. The check includes superseded revisions and previous batches,
+and rejects the whole transaction on conflict. Conflicting source histories
+can still be exported without evidence for diagnosis, but cannot be restored
+as a consistent history under that same evidence ID. Use distinct span IDs
+for distinct evidence; never rewrite historical pins. These checks do not
+inspect other projects' evidence or grant trust to imported evidence.
 Earlier unpinned histories remain readable but cannot retroactively prove
 which digests were reviewed. Constraints must use the separate existing
 explicit record path.
