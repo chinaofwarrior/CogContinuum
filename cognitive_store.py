@@ -526,12 +526,12 @@ def _formal_closure(rules, *, include_literals=False):
     return conflicts
 
 
-def _joint_review_pairs(pairs):
+def _joint_review_pairs(pairs, *, allow_empty=False):
     if not isinstance(pairs, (list, tuple)):
         raise ValueError("Explicit review pairs required")
     pairs = tuple(tuple(pair) if isinstance(pair, (list, tuple)) else ()
                   for pair in pairs)
-    if (not 1 <= len(pairs) <= 16
+    if (not (0 if allow_empty else 1) <= len(pairs) <= 16
             or any(len(pair) != 2 or not all(isinstance(ref, str)
                    and _COGNITIVE_REF.fullmatch(ref) for ref in pair)
                    for pair in pairs)
@@ -700,7 +700,7 @@ class CognitiveStore:
                 "semantic_validity": "not_assessed",
             }
 
-    def assess_joint_logic(self, project_id, pairs, *, proposed_statements=None,
+    def assess_joint_logic(self, project_id, pairs=(), *, proposed_statements=None,
                            context_refs=()):
         """Read-only formal conflict assessment of selected current claims.
 
@@ -709,9 +709,15 @@ class CognitiveStore:
         to revise; the existing approved writer remains the sole write path.
         Optional proposed statements are assessed hypothetically in the same
         snapshot; neither an improved result nor a witness grants approval.
+        Ordinary explicitly selected premises may be assessed without a
+        counterexample pair. Such a scope is read-only, not a revision preview.
         """
-        pairs = _joint_review_pairs(pairs)
+        pairs = _joint_review_pairs(pairs, allow_empty=True)
         context_refs = _formal_context_refs(context_refs, pairs)
+        if not pairs and not context_refs:
+            raise ValueError("Explicit formal assessment scope required")
+        if not pairs and proposed_statements is not None:
+            raise ValueError("Formal revision preview requires review pairs")
         proposals = None
         if proposed_statements is not None:
             if not isinstance(proposed_statements, dict):
