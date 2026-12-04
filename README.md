@@ -394,6 +394,28 @@ obtain explicit approval for each actual replacement and call the
 existing reviewed writer, which rechecks current identities and evidence.
 No remote/MCP endpoint or new permission is introduced.
 
+### Atomic authorized joint revision
+
+A trusted local host that has independently reviewed and explicitly approved
+each replacement can submit `store.revise_joint_counterexamples(project_id,
+reviews)`. Each of the one to sixteen entries has exactly the fields
+`target`, `challenger`, `statement`, `rationale` and `reviewed_evidence`,
+using the same exact identities and digest pairs as the individual reviewed
+writer. The preflight report is not itself an approval. The host supplies
+the replacement statements and rationales and selects reviewed evidence.
+
+Every target must be distinct, and no target may also serve as a challenger
+in the same batch. One `BEGIN IMMEDIATE` transaction verifies the current
+project history, all approved identities, evidence and immutable historical
+pins before staging any writes. Any invalid decision or insertion failure
+rolls back the entire batch. Returned revision identities follow input order.
+The original single-revision API delegates to the same implementation and
+keeps its single identity return value. Previous revisions and evidence
+bindings remain intact; constraint revisions still require their separate
+explicit path. This does not infer semantic validity, resolve disagreement
+between multiple challengers automatically, rewrite dependent claims, or
+grant additional authority. No remote endpoint is added.
+
 ## Local cognitive context compilation
 
 `compile_cognitive_context(project_name, task, max_bytes=16384,

@@ -559,13 +559,15 @@ class CognitiveStore:
 
     def revise_from_counterexample(self, project_id, target, challenger, *,
                                    statement, rationale, reviewed_evidence):
-        """Trusted local write: apply an explicitly reviewed counterexample.
+        """Trusted local write of one explicitly reviewed counterexample."""
+        return self.revise_joint_counterexamples(project_id, [{
+            "target": target, "challenger": challenger,
+            "statement": statement, "rationale": rationale,
+            "reviewed_evidence": reviewed_evidence,
+        }])[0]
 
-        Both identities must be current in this project. Each selected span
-        must be referenced by the challenger and match the reviewed digests.
-        This records a human/host decision, not verified semantic entailment.
-        Never expose this method as a new remote or automatic mutation tool.
-        """
+    @staticmethod
+    def _freeze_reviewed_revision(target, challenger, *, statement, rationale, reviewed_evidence):
         # Freeze caller-owned authorization inputs before validating them.
         # The same reviewed identities and digest pairs must reach the write
         # transaction even if the host mutates its original containers.
@@ -607,56 +609,91 @@ class CognitiveStore:
             raise ValueError("Duplicate reviewed evidence")
         target_ref = "cognitive:{asset_id}@{revision}:{digest}".format(**target)
         challenge_ref = "cognitive:{asset_id}@{revision}:{digest}".format(**challenger)
+        if not isinstance(statement, str) or not statement.strip() or not isinstance(rationale, str) or not rationale.strip():
+            raise ValueError("Statement and rationale required")
+        return target, challenger, statement, rationale, reviewed_evidence, refs, target_ref, challenge_ref
+
+    @staticmethod
+    def _stage_reviewed_revision(conn, project_id, revisions, current, frozen):
+        target, challenger, statement, rationale, reviewed_evidence, refs, target_ref, challenge_ref = frozen
+        prior = current.get(target["asset_id"])
+        counter = current.get(challenger["asset_id"])
+        if (prior is None or counter is None
+                or _revision_identity(prior) != target
+                or _revision_identity(counter) != challenger):
+            raise ValueError("Reviewed revision conflict")
+        if (counter["kind"] != "counterexample" or target_ref not in counter["evidence"]
+                or not set(refs).issubset(counter["evidence"])):
+            raise ValueError("No matching current counterexample and evidence")
+        # Constraints remain subject to the existing explicit record path.
+        if prior["kind"] == "constraint":
+            raise ValueError("Constraint requires separate explicit revision")
+        if statement == prior["statement"] and rationale == prior["rationale"]:
+            raise ValueError("Review must change statement or rationale")
+        resolved = _resolve_evidence(conn, project_id, refs)
+        for expected, actual in zip(reviewed_evidence, resolved):
+            if (actual["status"] != "registered_local_span"
+                    or any(actual[k] != expected[k]
+                           for k in ("span_digest", "source_digest"))):
+                raise ValueError("Reviewed evidence changed or unavailable")
+        # A reviewed write must not create an unrestorable history.
+        # Include superseded revisions, even if their evidence was absent
+        # when those revisions were imported or recorded.
+        reviewed_pairs = {
+            actual["span_id"]: (actual["span_digest"], actual["source_digest"])
+            for actual in resolved
+        }
+        if _historical_pin_conflicts(revisions, reviewed_pairs):
+            raise ValueError("Conflicting historical reviewed evidence pins")
+        pinned = [
+            "steelprint:{0}@{1}:{2}".format(actual["span_id"],
+                                             actual["span_digest"],
+                                             actual["source_digest"])
+            for actual in resolved
+        ]
+        fields = dict(kind=prior["kind"], statement=statement, rationale=rationale,
+                      evidence=[challenge_ref, *pinned])
+        _validate_asset_payload(fields)
+        revision = prior["revision"] + 1
+        key = prior["asset_id"]
+        digest = hashlib.sha256(canonical([key, revision, fields]).encode("utf-8")).hexdigest()
+        return dict(asset_id=key, revision=revision, digest=digest), canonical(fields)
+
+    def revise_joint_counterexamples(self, project_id, reviews):
+        """Atomically apply 1–16 explicitly approved, distinct target revisions.
+
+        All decisions are checked against the same pre-write snapshot. A
+        target cannot also be a challenger in this batch. This is a trusted
+        local host operation, not a semantic solver or a grant of authority.
+        """
+        if not isinstance(reviews, (list, tuple)) or not 1 <= len(reviews) <= 16:
+            raise ValueError("Explicit joint reviews required (1–16)")
+        snapshots = tuple(dict(item) if isinstance(item, dict) else None
+                          for item in reviews)
+        if any(item is None or set(item) != {
+                "target", "challenger", "statement", "rationale", "reviewed_evidence"}
+               for item in snapshots):
+            raise ValueError("Invalid joint reviewed revision")
+        frozen = [self._freeze_reviewed_revision(**item) for item in snapshots]
+        targets = {item[0]["asset_id"] for item in frozen}
+        challengers = {item[1]["asset_id"] for item in frozen}
+        if len(targets) != len(frozen):
+            raise ValueError("Duplicate joint revision target")
+        if targets & challengers:
+            raise ValueError("Joint revision target cannot also be a challenger")
         self._init()
         conn = self.db.conn
         with conn:
             conn.execute("BEGIN IMMEDIATE")
             revisions = {}
             current = _verified_history(conn, project_id, revision_index=revisions)
-            prior = current.get(target["asset_id"])
-            counter = current.get(challenger["asset_id"])
-            if (prior is None or counter is None
-                    or _revision_identity(prior) != target
-                    or _revision_identity(counter) != challenger):
-                raise ValueError("Reviewed revision conflict")
-            if (counter["kind"] != "counterexample" or target_ref not in counter["evidence"]
-                    or not set(refs).issubset(counter["evidence"])):
-                raise ValueError("No matching current counterexample and evidence")
-            # Constraints remain subject to the existing explicit record path.
-            if prior["kind"] == "constraint":
-                raise ValueError("Constraint requires separate explicit revision")
-            if statement == prior["statement"] and rationale == prior["rationale"]:
-                raise ValueError("Review must change statement or rationale")
-            resolved = _resolve_evidence(conn, project_id, refs)
-            for expected, actual in zip(reviewed_evidence, resolved):
-                if (actual["status"] != "registered_local_span"
-                        or any(actual[k] != expected[k]
-                               for k in ("span_digest", "source_digest"))):
-                    raise ValueError("Reviewed evidence changed or unavailable")
-            # A reviewed write must not create an unrestorable history.
-            # Include superseded revisions, even if their evidence was absent
-            # when those revisions were imported or recorded.
-            reviewed_pairs = {
-                actual["span_id"]: (actual["span_digest"], actual["source_digest"])
-                for actual in resolved
-            }
-            if _historical_pin_conflicts(revisions, reviewed_pairs):
-                raise ValueError("Conflicting historical reviewed evidence pins")
-            pinned = [
-                "steelprint:{0}@{1}:{2}".format(actual["span_id"],
-                                                 actual["span_digest"],
-                                                 actual["source_digest"])
-                for actual in resolved
-            ]
-            fields = dict(kind=prior["kind"], statement=statement, rationale=rationale,
-                          evidence=[challenge_ref, *pinned])
-            _validate_asset_payload(fields)
-            revision = prior["revision"] + 1
-            key = prior["asset_id"]
-            digest = hashlib.sha256(canonical([key, revision, fields]).encode("utf-8")).hexdigest()
-            conn.execute("INSERT INTO cognitive_revisions VALUES (?,?,?,?,?)",
-                         (project_id, key, revision, canonical(fields), digest))
-        return dict(asset_id=key, revision=revision, digest=digest)
+            staged = [self._stage_reviewed_revision(
+                conn, project_id, revisions, current, item) for item in frozen]
+            for identity, payload in staged:
+                conn.execute("INSERT INTO cognitive_revisions VALUES (?,?,?,?,?)",
+                             (project_id, identity["asset_id"], identity["revision"],
+                              payload, identity["digest"]))
+        return [identity for identity, _ in staged]
 
     def recall_revision(self, project_id, reference):
         """Read an exact revision and its direct dependency identities locally.

@@ -722,3 +722,98 @@ def test_joint_review_multiple_targets_and_constraint_boundary(projects):
                         "constraint": "constraint_requires_separate_revision"}
     assert not report["shared_spans"]
     assert not store.db.conn.in_transaction
+
+
+def _joint_revision_fixture(store, project):
+    _, _, span = _evidence_fixture(store, project)
+    first = _put(store, project, "joint-first")
+    second = _put(store, project, "joint-second")
+    challenge = store.put(
+        project, "joint-challenge", "counterexample", "Synthetic joint challenge",
+        "Synthetic rationale", [_exact_ref(first), _exact_ref(second),
+                                "steelprint:" + span["id"]])
+    report = store.prepare_joint_review(project, [
+        (_exact_ref(first), _exact_ref(challenge)),
+        (_exact_ref(second), _exact_ref(challenge))])
+    return [dict(target=item["target"], challenger=item["challenger"],
+                 statement="Revised " + item["target"]["asset_id"],
+                 rationale="Explicit synthetic review",
+                 reviewed_evidence=item["eligible_evidence"])
+            for item in report["reviews"]]
+
+
+def test_atomic_joint_revision_round_trip(projects):
+    store, project, _ = projects
+    reviews = _joint_revision_fixture(store, project)
+    ids = [item["target"]["asset_id"] for item in reviews]
+    before = [passport(store, project, asset_ids=[key]) for key in ids]
+    identities = store.revise_joint_counterexamples(project, reviews)
+    assert [i["asset_id"] for i in identities] == ids
+    for index, (identity, review) in enumerate(zip(identities, reviews)):
+        assert identity["revision"] == 2
+        after = passport(store, project, asset_ids=[identity["asset_id"]])
+        assert after["payload"]["assets"][0] == before[index]["payload"]["assets"][0]
+        recalled = store.recall_revision(project, _exact_ref(identity))
+        assert recalled["asset"]["statement"] == review["statement"]
+        evidence = review["reviewed_evidence"][0]
+        ref = evidence["reference"]
+        assert _exact_ref(review["challenger"]) in recalled["asset"]["evidence"]
+        assert ref + "@" + evidence["span_digest"] + ":" + evidence["source_digest"] in (
+            recalled["asset"]["evidence"])
+    assert not store.db.conn.in_transaction
+
+
+@pytest.mark.parametrize("failure", ["digest", "stale", "duplicate", "foreign"])
+def test_atomic_joint_revision_rejects_entire_batch(projects, failure):
+    store, project, foreign = projects
+    reviews = _joint_revision_fixture(store, project)
+    if failure == "digest":
+        reviews[1]["reviewed_evidence"][0]["span_digest"] = "0" * 64
+    elif failure == "stale":
+        _put(store, project, reviews[1]["target"]["asset_id"], "Synthetic successor", 1)
+    elif failure == "duplicate":
+        reviews[1] = dict(reviews[0])
+    else:
+        reviews[1]["target"] = _put(store, foreign, "foreign-target")
+    ids = ["joint-first", "joint-second", "joint-challenge"]
+    before = passport(store, project, asset_ids=ids)
+    with pytest.raises(ValueError):
+        store.revise_joint_counterexamples(project, reviews)
+    assert passport(store, project, asset_ids=ids) == before
+    assert not store.db.conn.in_transaction
+
+
+def test_atomic_joint_revision_rolls_back_insert_failure(projects):
+    store, project, _ = projects
+    reviews = _joint_revision_fixture(store, project)
+    ids = ["joint-first", "joint-second"]
+    before = passport(store, project, asset_ids=ids)
+    conn = store.db.conn
+    # The first INSERT succeeds; a simulated storage failure on the second
+    # must roll the entire transaction back, not just the failing row.
+    import sqlite3
+    conn.execute("""CREATE TEMP TRIGGER joint_revision_failure
+                    BEFORE INSERT ON cognitive_revisions
+                    WHEN NEW.asset_id = 'joint-second' AND NEW.revision = 2
+                    BEGIN SELECT RAISE(ABORT, 'synthetic insert failure'); END""")
+    try:
+        with pytest.raises(sqlite3.IntegrityError, match="synthetic insert failure"):
+            store.revise_joint_counterexamples(project, reviews)
+        assert not conn.in_transaction
+        assert passport(store, project, asset_ids=ids) == before
+    finally:
+        conn.execute("DROP TRIGGER joint_revision_failure")
+
+
+def test_atomic_joint_revision_preserves_host_transaction(projects):
+    store, project, _ = projects
+    reviews = _joint_revision_fixture(store, project)
+    conn = store.db.conn
+    conn.execute("BEGIN")
+    try:
+        with pytest.raises(ValueError, match="own transaction"):
+            store.revise_joint_counterexamples(project, reviews)
+        assert conn.in_transaction
+    finally:
+        conn.rollback()
+    assert [i["revision"] for i in store.revise_joint_counterexamples(project, reviews)] == [2, 2]
