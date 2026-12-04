@@ -1591,3 +1591,56 @@ def test_standalone_formal_scope_preserves_authorization_and_evidence_gates(proj
     _put(store, project, "premise", _logic_statement([], "q"), premise["revision"])
     assert store.assess_joint_logic(project, context_refs=[ref]) is None
     assert not store.db.conn.in_transaction
+
+def test_standalone_derivation_witnesses_and_evidence_bindings(projects):
+    store, project, foreign = projects
+    _, _, evidence = _evidence_fixture(store, project)
+    def premise(key, conditions, conclusion):
+        return store.put(project, key, "method", _logic_statement(conditions, conclusion),
+                         "Synthetic premise", [evidence["id"]])
+    a = premise("a", [], "p")
+    b = premise("b", ["p"], "q")
+    c = premise("c", ["q", "p"], "!r")
+    d = premise("d", ["never"], "never")
+    e = premise("e", [], "unrelated")
+    premise("unselected", [], "private")
+    _put(store, foreign, "foreign", _logic_statement([], "secret"))
+    refs = [_exact_ref(x) for x in (a, b, c, d, e)]
+    before = passport(store, project, asset_ids=["a", "b", "c", "d", "e"])
+    report = store.assess_joint_logic(project, context_refs=refs)
+    assert report["status"] == "no_derived_conflict"
+    assert report["derived_literals"] == ["!r", "p", "q", "unrelated"]
+    assert report["derivation_witnesses"] == [
+        {"literal": "!r", "witness": [a, b, c]},
+        {"literal": "p", "witness": [a]},
+        {"literal": "q", "witness": [a, b]},
+        {"literal": "unrelated", "witness": [e]},
+    ]
+    assert [item["identity"] for item in report["premise_evidence"]] == [a, b, c, d, e]
+    for item in report["premise_evidence"]:
+        assert len(item["eligible_evidence"]) == 1
+        binding = item["eligible_evidence"][0]
+        assert set(binding) == {"reference", "span_digest", "source_digest"}
+        assert binding["reference"] == evidence["id"]
+        assert len(binding["span_digest"]) == len(binding["source_digest"]) == 64
+    assert "private" not in str(report) and "secret" not in str(report)
+    assert report == store.assess_joint_logic(project, context_refs=refs[::-1])
+    assert passport(store, project, asset_ids=["a", "b", "c", "d", "e"]) == before
+    assert not store.db.conn.in_transaction
+
+
+def test_standalone_derivation_empty_and_abstained_are_distinct(projects):
+    store, project, _ = projects
+    _, _, evidence = _evidence_fixture(store, project)
+    loop = store.put(project, "loop", "method", _logic_statement(["p"], "p"),
+                     "Synthetic cycle", [evidence["id"]])
+    unsupported = store.put(project, "unsupported", "method", "Ordinary text",
+                            "Synthetic premise", [evidence["id"]])
+    report = store.assess_joint_logic(project, context_refs=[_exact_ref(loop)])
+    assert report["derived_literals"] == report["derivation_witnesses"] == []
+    assert len(report["premise_evidence"]) == 1
+    report = store.assess_joint_logic(
+        project, context_refs=[_exact_ref(loop), _exact_ref(unsupported)])
+    assert report["status"] == "not_assessed"
+    assert "derivation_witnesses" not in report and "premise_evidence" not in report
+    assert not store.db.conn.in_transaction

@@ -497,7 +497,7 @@ def _formal_rule(statement):
     return tuple(sorted(rule["if"])), rule["then"]
 
 
-def _formal_closure(rules, *, include_literals=False):
+def _formal_closure(rules, *, include_literals=False, include_witnesses=False):
     """Forward chaining over explicitly signed literals; no explosion."""
     derived = {}
     while True:
@@ -512,15 +512,21 @@ def _formal_closure(rules, *, include_literals=False):
             changed = True
         if not changed:
             break
+    def identities(witness):
+        return [dict(zip(("asset_id", "revision", "digest"), key))
+                for key in sorted(witness)]
+
     conflicts = []
     for literal in sorted(derived):
         if not literal.startswith("!") and "!" + literal in derived:
-            def identities(witness):
-                return [dict(zip(("asset_id", "revision", "digest"), key))
-                        for key in sorted(witness)]
             conflicts.append({"symbol": literal,
                               "positive_witness": identities(derived[literal]),
                               "negative_witness": identities(derived["!" + literal])})
+    if include_witnesses:
+        return conflicts, sorted(derived), [
+            {"literal": literal, "witness": identities(derived[literal])}
+            for literal in sorted(derived)
+        ]
     if include_literals:
         return conflicts, sorted(derived)
     return conflicts
@@ -787,8 +793,17 @@ class CognitiveStore:
                 result["reason"] = "unsupported_statement"
                 return result
             rules.append((key, *rule))
-        result["conflicts"], result["derived_literals"] = _formal_closure(
-            rules, include_literals=True)
+        if not pairs:
+            # Standalone inference exposes a proof for each conclusion, not
+            # just conflicting conclusions. Keep existing pair/preview
+            # result shapes and their versioned digest bindings unchanged.
+            (result["conflicts"], result["derived_literals"],
+             result["derivation_witnesses"]) = _formal_closure(
+                rules, include_witnesses=True)
+            result["premise_evidence"] = context_reports
+        else:
+            result["conflicts"], result["derived_literals"] = _formal_closure(
+                rules, include_literals=True)
         result["status"] = ("formal_conflict" if result["conflicts"]
                             else "no_derived_conflict")
         if proposals is not None:
