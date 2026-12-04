@@ -634,3 +634,91 @@ def test_reviewed_revision_freezes_authorization_inputs(projects, monkeypatch, m
             store.revise_from_counterexample(project, target, challenge, **kwargs)
         assert passport(store, project, asset_ids=["target"]) == before
     assert not store.db.conn.in_transaction
+
+def test_joint_review_shared_evidence_and_impact(projects):
+    store, project, foreign = projects
+    _, source, span = _evidence_fixture(store, project)
+    _, _, foreign_span = _evidence_fixture(store, foreign)
+    premise = _put(store, project, "premise")
+    target = store.put(project, "target", "method", "Synthetic target",
+                       "Synthetic rationale", [_exact_ref(premise)])
+    dependent = store.put(project, "dependent", "method", "Synthetic dependent",
+                          "Synthetic rationale", [_exact_ref(target)])
+    first = store.put(project, "first", "counterexample", "Synthetic first",
+                      "Synthetic rationale", [_exact_ref(target), span["id"]])
+    second = store.put(project, "second", "counterexample", "Synthetic second",
+                       "Synthetic rationale", [_exact_ref(target), "steelprint:" + span["id"],
+                                              "steelprint:" + foreign_span["id"]])
+    pairs = [(_exact_ref(target), _exact_ref(first)),
+             (_exact_ref(target), _exact_ref(second))]
+    ids = ["premise", "target", "dependent", "first", "second"]
+    before = passport(store, project, asset_ids=ids)
+    report = store.prepare_joint_review(project, pairs)
+    assert report == store.prepare_joint_review(project, list(reversed(pairs)))
+    assert report["reviews"] == [
+        store.prepare_counterexample_review(project, *pair) for pair in pairs]
+    assert len(report["impacts"]) == 1
+    impact = report["impacts"][0]
+    assert impact["target"] == target
+    assert premise in [n["identity"] for n in impact["dependencies"]["nodes"]]
+    assert dependent in [n["identity"] for n in impact["dependents"]["nodes"]]
+    assert report["shared_spans"] == [{
+        "span_id": span["id"],
+        "uses": [{"target": target, "challenger": first},
+                 {"target": target, "challenger": second}]}]
+    assert report["semantic_validity"] == "not_assessed"
+    assert not report["graph_truncated"]
+    assert "Synthetic" not in str(report)
+    assert foreign_span["id"] not in str(report)
+    assert source["uri"] not in str(report)
+    assert store.prepare_joint_review(project, pairs, max_depth=0)["graph_truncated"]
+    assert passport(store, project, asset_ids=ids) == before
+    assert not store.db.conn.in_transaction
+
+
+def test_joint_review_rejects_invalid_pairs_and_preserves_transaction(projects):
+    store, project, foreign = projects
+    target = _put(store, project, "target")
+    challenge = store.put(project, "challenge", "counterexample", "Synthetic challenge",
+                          "Synthetic rationale", [_exact_ref(target)])
+    pair = (_exact_ref(target), _exact_ref(challenge))
+    other = _put(store, foreign, "other")
+    assert store.prepare_joint_review(project, [pair])["reviews"][0]["status"] == (
+        "no_eligible_evidence")
+    assert store.prepare_joint_review(project, [pair, (pair[0], _exact_ref(other))]) is None
+    for pairs in ([], [pair, pair], [("bad", pair[1])], [pair] * 17):
+        with pytest.raises(ValueError, match="review pairs"):
+            store.prepare_joint_review(project, pairs)
+    with pytest.raises(ValueError, match="network bound"):
+        store.prepare_joint_review(project, [pair], max_nodes=True)
+    conn = store.db.conn
+    conn.execute("BEGIN")
+    try:
+        with pytest.raises(ValueError, match="own transaction"):
+            store.prepare_joint_review(project, [pair])
+        assert conn.in_transaction
+    finally:
+        conn.rollback()
+    _put(store, project, "challenge", "Superseded synthetic challenge", 1)
+    assert store.prepare_joint_review(project, [pair]) is None
+    assert not conn.in_transaction
+
+
+def test_joint_review_multiple_targets_and_constraint_boundary(projects):
+    store, project, _ = projects
+    _, _, span = _evidence_fixture(store, project)
+    target = _put(store, project, "target")
+    constraint = store.put(project, "constraint", "constraint", "Synthetic constraint",
+                           "Synthetic rationale", ["synthetic-reference"])
+    challenge = store.put(project, "challenge", "counterexample", "Synthetic challenge",
+                          "Synthetic rationale", [_exact_ref(target), _exact_ref(constraint),
+                                                 "steelprint:" + span["id"]])
+    report = store.prepare_joint_review(project, [
+        (_exact_ref(target), _exact_ref(challenge)),
+        (_exact_ref(constraint), _exact_ref(challenge))])
+    assert len(report["impacts"]) == 2
+    statuses = {item["target"]["asset_id"]: item["status"] for item in report["reviews"]}
+    assert statuses == {"target": "review_available",
+                        "constraint": "constraint_requires_separate_revision"}
+    assert not report["shared_spans"]
+    assert not store.db.conn.in_transaction
