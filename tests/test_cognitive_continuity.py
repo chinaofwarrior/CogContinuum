@@ -896,3 +896,77 @@ def test_post_revision_impact_exact_scope_and_transaction(projects):
         conn.rollback()
     _put(store, project, "root", "Third revision", 2)
     assert store.review_revision_impact(project, [ref]) is None
+
+
+def _multi_challenge_fixture(store, project):
+    reviews = _joint_revision_fixture(store, project)
+    first, second = reviews
+    span_ref = first["reviewed_evidence"][0]["reference"]
+    other = store.put(project, "joint-other-challenge", "counterexample",
+                      "Synthetic second challenge", "Synthetic rationale",
+                      [_exact_ref(first["target"]), span_ref])
+    report = store.prepare_joint_review(project, [
+        (_exact_ref(first["target"]), _exact_ref(first["challenger"])),
+        (_exact_ref(first["target"]), _exact_ref(other))])
+    combined = {k: first[k] for k in ("target", "statement", "rationale")}
+    combined["challenges"] = [
+        {"challenger": review["challenger"],
+         "reviewed_evidence": review["eligible_evidence"]}
+        for review in report["reviews"]
+    ]
+    return second, combined
+
+
+def test_multi_challenge_revision_binds_all_and_round_trips(projects):
+    store, project, foreign = projects
+    single, combined = _multi_challenge_fixture(store, project)
+    ids = ["joint-first", "joint-second", "joint-challenge", "joint-other-challenge"]
+    before = passport(store, project, asset_ids=ids)
+    _import(store, foreign, before)
+    # Evidence must be registered locally before authorizing a new revision;
+    # importing a Passport is not authorization to execute a fresh revision.
+    combined["challenges"].reverse()
+    identities = store.revise_joint_counterexamples(project, [single, combined])
+    assert [i["asset_id"] for i in identities] == ["joint-second", "joint-first"]
+    assert all(i["revision"] == 2 for i in identities)
+    recalled = store.recall_revision(project, _exact_ref(identities[1]))["asset"]
+    expected = {_exact_ref(c["challenger"]) for c in combined["challenges"]}
+    for c in combined["challenges"]:
+        for e in c["reviewed_evidence"]:
+            expected.add(e["reference"] + "@" + e["span_digest"] + ":" + e["source_digest"])
+    assert len(expected) == 3  # Two distinct challengers, one shared pinned span.
+    assert recalled["evidence"] == sorted(expected)
+    assert recalled["statement"] == combined["statement"]
+    after = passport(store, project, asset_ids=ids)
+    assert _import(store, foreign, after)["inserted"] == 2
+    assert passport(store, foreign, asset_ids=ids) == after
+    assert not store.db.conn.in_transaction
+
+
+@pytest.mark.parametrize("failure", ["digest", "stale", "duplicate", "unrelated", "foreign", "empty"])
+def test_multi_challenge_revision_rejects_whole_batch(projects, failure):
+    store, project, foreign = projects
+    single, combined = _multi_challenge_fixture(store, project)
+    challenges = combined["challenges"]
+    if failure == "digest":
+        challenges[1]["reviewed_evidence"][0]["source_digest"] = "0" * 64
+    elif failure == "stale":
+        _put(store, project, challenges[1]["challenger"]["asset_id"], "Superseded", 1)
+    elif failure == "duplicate":
+        challenges[1] = dict(challenges[0])
+    elif failure == "unrelated":
+        other = store.put(project, "unrelated", "counterexample",
+                          "Synthetic unrelated", "Synthetic rationale",
+                          [_exact_ref(single["target"]),
+                           challenges[1]["reviewed_evidence"][0]["reference"]])
+        challenges[1]["challenger"] = other
+    elif failure == "foreign":
+        challenges[1]["challenger"] = _put(store, foreign, "foreign-challenger")
+    else:
+        challenges[1]["reviewed_evidence"] = []
+    ids = ["joint-first", "joint-second", "joint-challenge", "joint-other-challenge"]
+    before = passport(store, project, asset_ids=ids)
+    with pytest.raises(ValueError):
+        store.revise_joint_counterexamples(project, [single, combined])
+    assert passport(store, project, asset_ids=ids) == before
+    assert not store.db.conn.in_transaction
