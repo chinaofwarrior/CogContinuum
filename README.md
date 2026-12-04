@@ -514,6 +514,15 @@ The host explicitly selects the scope; there is no implicit discovery.
 Context rules are read-only and cannot be replacement targets unless
 selected through the original review pair interface instead.
 
+For ordinary read-only inference without any declared counterexample,
+call `assess_joint_logic(project_id, context_refs=[...])` (or pass an
+empty list of pairs). At least one exact explicitly selected premise is
+required. The same current-version, evidence, constraint and project
+gates apply; no implicit search or write is performed. Standalone
+assessment cannot accept proposed statements or produce a revision
+preview digest. Authorized revision and joint review still require
+nonempty counterexample pairs.
+
 When writing with a preview that used context, include the same
 `context_refs` in `logic_preview` alongside `pairs` and `digest`.
 Preview V3 binds the exact context identities and their eligible evidence
