@@ -1644,3 +1644,105 @@ def test_standalone_derivation_empty_and_abstained_are_distinct(projects):
     assert report["status"] == "not_assessed"
     assert "derivation_witnesses" not in report and "premise_evidence" not in report
     assert not store.db.conn.in_transaction
+
+
+def test_formal_replay_across_authorized_passport_evidence_migration(projects, tmp_path):
+    from memory_server.cognitive_replay import FormalReplayCase, evaluate_formal_replay
+
+    store, source, foreign = projects
+    steel, _, evidence = _evidence_fixture(store, source)
+    a = store.put(source, "a", "method", _logic_statement([], "p"),
+                  "Synthetic premise", [evidence["id"]])
+    b = store.put(source, "b", "method", _logic_statement(["p"], "!p"),
+                  "Synthetic premise", [evidence["id"]])
+    foreign_asset = _put(store, foreign, "foreign", _logic_statement([], "secret"))
+    hidden = _put(store, source, "unselected", _logic_statement([], "private"))
+    refs = (_exact_ref(a), _exact_ref(b))
+    binding = {"reference": evidence["id"],
+               "span_digest": hashlib.sha256(b"Synthetic rule").hexdigest(),
+               "source_digest": hashlib.sha256(b"Synthetic manual").hexdigest()}
+    base = {"status": "formal_conflict", "reason": None,
+            "semantic_validity": "not_assessed", "selected": [a, b],
+            "conflicts": [{"symbol": "p", "positive_witness": [a],
+                           "negative_witness": [a, b]}]}
+    expected = {**base, "derived_literals": ["!p", "p"],
+                "derivation_witnesses": [{"literal": "!p", "witness": [a, b]},
+                                         {"literal": "p", "witness": [a]}],
+                "premise_evidence": [
+                    {"identity": identity, "eligible_evidence": [binding]}
+                    for identity in (a, b)]}
+    case = FormalReplayCase("completed", refs, expected)
+    assert evaluate_formal_replay(store, source, [case])["passed"] == 1
+    history = passport(store, source, asset_ids=["a", "b"])
+    bundle = passport(store, source, asset_ids=["a", "b"],
+                      evidence_ids=[evidence["id"]])
+    dest_db = MemoryDB(str(tmp_path / "formal-destination.db"))
+    try:
+        dest = CognitiveStore(dest_db)
+        project = dest_db.create_project("synthetic-formal-destination")["id"]
+        _import(dest, project, history)
+        abstained = {**base, "status": "not_assessed",
+                     "reason": "context_evidence_unavailable", "conflicts": []}
+        missing = FormalReplayCase("missing", (_exact_ref(hidden),), None)
+        foreign_case = FormalReplayCase("foreign", (_exact_ref(foreign_asset),), None)
+        cases = [FormalReplayCase("abstained", refs, abstained), missing, foreign_case]
+        assert evaluate_formal_replay(dest, project, cases)["passed"] == 3
+        assert evaluate_formal_replay(dest, project, [case])["failed"] == 1
+        _import(dest, project, bundle)
+        before = passport(dest, project, asset_ids=["a", "b"],
+                          evidence_ids=[evidence["id"]])
+        replay = evaluate_formal_replay(dest, project, [case, missing, foreign_case])
+        assert replay["passed"] == 3 and replay["failed"] == 0
+        assert replay["scope"] == "local_standalone_formal_replay_only"
+        assert all(all(item["checks"].values()) for item in replay["results"])
+        for private in (a["digest"], b["digest"], evidence["id"], binding["source_digest"],
+                        "Synthetic manual", "Synthetic rule", "unselected", "private"):
+            assert private not in canonical(replay)
+        assert passport(dest, project, asset_ids=["a", "b"],
+                        evidence_ids=[evidence["id"]]) == before
+        assert not dest_db.conn.in_transaction
+    finally:
+        dest_db.close()
+
+
+def test_formal_replay_rejects_wrong_oracle_and_malformed_output(projects, monkeypatch):
+    from memory_server.cognitive_replay import FormalReplayCase, evaluate_formal_replay
+
+    store, project, _ = projects
+    _, _, evidence = _evidence_fixture(store, project)
+    a = store.put(project, "a", "method", _logic_statement(["p"], "p"),
+                  "Synthetic cycle", [evidence["id"]])
+    refs = (_exact_ref(a),)
+    expected = {"status": "no_derived_conflict", "reason": None,
+                "conflicts": [], "semantic_validity": "not_assessed", "selected": [a],
+                "derived_literals": [], "derivation_witnesses": [],
+                "premise_evidence": [{"identity": a, "eligible_evidence": [
+                    {"reference": evidence["id"],
+                     "span_digest": hashlib.sha256(b"Synthetic rule").hexdigest(),
+                     "source_digest": hashlib.sha256(b"Synthetic manual").hexdigest()}]}]}
+    case = FormalReplayCase("empty", refs, expected)
+    wrong = FormalReplayCase("wrong", refs, {**expected, "derived_literals": ["p"]})
+    assert evaluate_formal_replay(store, project, [case, wrong])["passed"] == 1
+    with pytest.raises(ValueError):
+        evaluate_formal_replay(store, project, [case, case])
+    with pytest.raises(ValueError):
+        evaluate_formal_replay(store, project, [FormalReplayCase("bad", refs, {})])
+    with pytest.raises(ValueError):
+        evaluate_formal_replay(store, project, [])
+    # Unexpected fields and non-serializable output must fail without echoing data.
+    for output in ({**expected, "extra": "private marker"}, {"bad": object()}):
+        monkeypatch.setattr(store, "assess_joint_logic", lambda *args, **kwargs: output)
+        result = evaluate_formal_replay(store, project, [case])
+        assert result["failed"] == 1
+        assert not result["results"][0]["checks"]["report_exact"]
+        assert "private marker" not in canonical(result)
+    outputs = iter([expected, {**expected, "derived_literals": ["p"]}])
+    monkeypatch.setattr(store, "assess_joint_logic", lambda *args, **kwargs: next(outputs))
+    checks = evaluate_formal_replay(store, project, [case])["results"][0]["checks"]
+    assert checks == {"report_exact": True, "deterministic": False}
+
+    def operational_failure(*args, **kwargs):
+        raise RuntimeError("Synthetic operational failure")
+    monkeypatch.setattr(store, "assess_joint_logic", operational_failure)
+    with pytest.raises(RuntimeError):
+        evaluate_formal_replay(store, project, [case])

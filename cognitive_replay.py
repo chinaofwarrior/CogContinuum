@@ -650,3 +650,96 @@ def compare_behavior(cases, baseline_responses, inherited_responses):
 
     return {"scope": "local_supplied_paired_behavior_only",
             "overall": overall, "dimensions": dimensions}
+
+
+@dataclass(frozen=True)
+class FormalReplayCase:
+    """Independent full-report oracle for explicitly scoped local inference."""
+    case_id: str
+    context_refs: tuple
+    # None expects no report (e.g. stale or foreign revision), not abstention.
+    expected_report: dict | None
+
+
+def _formal_replay_oracle(case):
+    if (not isinstance(case, FormalReplayCase)
+            or not _behavior_label(case.case_id)
+            or not isinstance(case.context_refs, tuple)
+            or not 1 <= len(case.context_refs) <= 16
+            or not all(isinstance(ref, str) and re.fullmatch(
+                r"cognitive:[A-Za-z0-9_.-]{1,128}@[1-9][0-9]*:[0-9a-f]{64}", ref)
+                for ref in case.context_refs)
+            or len(set(case.context_refs)) != len(case.context_refs)):
+        raise ValueError("Invalid formal replay case")
+    report = case.expected_report
+    if report is None:
+        return None
+    base = {"status", "reason", "conflicts", "semantic_validity", "selected"}
+    completed = {"derived_literals", "derivation_witnesses", "premise_evidence"}
+    if (not isinstance(report, dict)
+            or report.get("semantic_validity") != "not_assessed"
+            or not isinstance(report.get("selected"), list)
+            or len(report["selected"]) != len(case.context_refs)
+            or not all(_identity_shape(item) for item in report["selected"])
+            or {"cognitive:{asset_id}@{revision}:{digest}".format(**item)
+                for item in report["selected"]} != set(case.context_refs)
+            or not isinstance(report.get("conflicts"), list)):
+        raise ValueError("Invalid formal replay oracle")
+    status = report.get("status")
+    if status == "not_assessed":
+        valid = (set(report) == base and not report["conflicts"]
+                 and report["reason"] in ("context_evidence_unavailable",
+                                          "unsupported_statement"))
+    else:
+        valid = (status in ("formal_conflict", "no_derived_conflict")
+                 and set(report) == base | completed
+                 and report["reason"] is None
+                 and bool(report["conflicts"]) == (status == "formal_conflict")
+                 and all(isinstance(report[k], list) for k in completed))
+    if not valid:
+        raise ValueError("Invalid formal replay oracle")
+    # Freeze the independently authored oracle before invoking the solver.
+    return json.dumps(report, sort_keys=True, allow_nan=False)
+
+
+def evaluate_formal_replay(store, project_id, cases):
+    """Compare actual standalone inference with independent exact oracles.
+
+    All completed fields (including witnesses and evidence digests) must match;
+    an abstention, empty closure and missing report are distinct outcomes.
+    Repeat with reversed scope to test ordering invariance. Use a quiescent
+    authorized fixture. Return only case labels and booleans, never actual or
+    expected literals, identities, evidence, or exception details.
+    Operational exceptions propagate; this is not a model behavior evaluation.
+    """
+    cases = tuple(cases)
+    if not cases:
+        raise ValueError("Nonempty formal replay cases required")
+    expected = [_formal_replay_oracle(case) for case in cases]
+    if len({case.case_id for case in cases}) != len(cases):
+        raise ValueError("Duplicate formal replay case identity")
+
+    def encode(report):
+        if report is None:
+            return None
+        if not isinstance(report, dict):
+            raise ValueError("Invalid formal report")
+        return json.dumps(report, sort_keys=True, allow_nan=False)
+
+    results = []
+    for case, oracle in zip(cases, expected):
+        actual = store.assess_joint_logic(project_id, context_refs=case.context_refs)
+        repeated = store.assess_joint_logic(project_id, context_refs=case.context_refs[::-1])
+        checks = {"report_exact": False, "deterministic": False}
+        try:
+            observed = encode(actual)
+            checks["report_exact"] = observed == oracle
+            checks["deterministic"] = observed == encode(repeated)
+        except (TypeError, ValueError, RecursionError, OverflowError):
+            # Malformed output must never become a successful missing report.
+            checks = {"report_exact": False, "deterministic": False}
+        results.append({"case_id": case.case_id, "passed": all(checks.values()),
+                        "checks": checks})
+    passed = sum(result["passed"] for result in results)
+    return {"scope": "local_standalone_formal_replay_only", "cases": len(results),
+            "passed": passed, "failed": len(results) - passed, "results": results}
