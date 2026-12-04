@@ -340,6 +340,14 @@ def _dependency_review(conn, project_id, graph, index, latest):
         target = key(notice["target"])
         counts[target] = counts.get(target, 0) + 1
     missing = {key(item["source"]): item["count"] for item in graph["unresolved"]}
+    # Index immutable pins from the whole verified project history. A legacy
+    # disagreement remains a structural alert even if its quote is absent.
+    history_pins = {}
+    for revision in index.values():
+        for ref in revision["evidence"]:
+            span_id, span_digest, source_digest = _span_reference(ref)
+            if span_digest is not None:
+                history_pins.setdefault(span_id, set()).add((span_digest, source_digest))
     reviews = []
     for node in graph["nodes"]:
         identity = node["identity"]
@@ -347,9 +355,15 @@ def _dependency_review(conn, project_id, graph, index, latest):
         pinned = {"registered_local_span": 0, "unresolved": 0, "integrity_mismatch": 0}
         other = dict(pinned)
         refs = sorted({ref for ref in asset["evidence"] if not ref.startswith("cognitive:")})
+        conflicts = set()
         for detail in _resolve_evidence(conn, project_id, refs):
-            bucket = pinned if _span_reference(detail["reference"])[1] is not None else other
+            span_id, span_digest, _ = _span_reference(detail["reference"])
+            bucket = pinned if span_digest is not None else other
             bucket[detail["status"]] += 1
+            known = history_pins.get(span_id, set())
+            if (len(known) > 1 or (known and detail["status"] == "registered_local_span"
+                                  and (detail["span_digest"], detail["source_digest"]) not in known)):
+                conflicts.add(span_id)
         challenges = counts.get(key(identity), 0)
         unresolved = missing.get(key(identity), 0)
         reasons = []
@@ -361,17 +375,32 @@ def _dependency_review(conn, project_id, graph, index, latest):
             reasons.append("declared_challenge")
         if pinned["integrity_mismatch"] or other["integrity_mismatch"]:
             reasons.append("evidence_integrity_mismatch")
+        if conflicts:
+            reasons.append("historical_evidence_pin_conflict")
         if pinned["unresolved"]:
             reasons.append("unresolved_pinned_evidence")
         if other["unresolved"]:
             reasons.append("unresolved_other_evidence")
         reviews.append({"identity": identity, "challenge_count": challenges,
                         "unresolved_dependencies": unresolved, "pinned_evidence": pinned,
-                        "other_evidence": other, "reasons": reasons})
+                        "other_evidence": other, "historical_pin_conflicts": len(conflicts),
+                        "reasons": reasons})
     return {"status": ("review_required" if graph["truncated"] or any(r["reasons"] for r in reviews)
                        else "no_structural_alert"),
             "graph_truncated": graph["truncated"], "nodes": reviews,
             "semantic_validity": "not_assessed"}
+
+
+def _review_dependents(conn, project_id, graph, index, latest):
+    """Review outgoing unresolved links on the visible reverse traversal."""
+    for node in graph["nodes"]:
+        identity = node["identity"]
+        asset = index[(identity["asset_id"], identity["revision"])]
+        missing = {d["reference"] for d in _direct_dependencies(asset, index, latest)
+                   if d["status"] == "unresolved"}
+        if missing:
+            graph["unresolved"].append({"source": identity, "count": len(missing)})
+    graph["review"] = _dependency_review(conn, project_id, graph, index, latest)
 
 
 def _eligible_review_spans(conn, project_id, asset, revisions):
@@ -574,6 +603,7 @@ class CognitiveStore:
                     reverse = _dependency_network(root, revisions, current,
                                                   "dependents", max_depth,
                                                   max_nodes, max_edges)
+                    _review_dependents(conn, project_id, reverse, revisions, current)
                     impacts[target_ref] = {"target": report["target"],
                                            "dependencies": forward,
                                            "dependents": reverse}
@@ -852,17 +882,7 @@ class CognitiveStore:
             for prior, successor in roots:
                 graph = _dependency_network(prior, index, latest, "dependents",
                                             max_depth, max_nodes, max_edges)
-                # Reverse traversal discovers impact paths, not outgoing
-                # unresolved references. Check those for every visible node
-                # before reusing the structural review.
-                for node in graph["nodes"]:
-                    identity = node["identity"]
-                    asset = index[(identity["asset_id"], identity["revision"])]
-                    missing = sum(d["status"] == "unresolved" for d in
-                                  _direct_dependencies(asset, index, latest))
-                    if missing:
-                        graph["unresolved"].append({"source": identity, "count": missing})
-                graph["review"] = _dependency_review(conn, project_id, graph, index, latest)
+                _review_dependents(conn, project_id, graph, index, latest)
                 current_dependents = []
                 for node in graph["nodes"]:
                     identity = node["identity"]
