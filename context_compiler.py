@@ -167,7 +167,7 @@ def _serialize(payload, output_format):
 
 def compile_context(store, project_id, task, *, max_bytes=16384,
                     candidate_limit=100, output_format="json", include_dependencies=False,
-                    network_depth=None, include_review=False):
+                    network_depth=None, include_review=False, formal_refs=None):
     """Compile one verified, project-scoped recall into bounded UTF-8 JSON.
 
     No network calls, credentials, provider SDKs or permission changes.
@@ -199,6 +199,8 @@ def compile_context(store, project_id, task, *, max_bytes=16384,
         kwargs["network_depth"] = network_depth
     if include_review:
         kwargs["include_review"] = True
+    if formal_refs is not None:
+        kwargs["formal_refs"] = formal_refs
     recall = store.recall(project_id, task, candidate_limit, **kwargs)
     constraints = [_project_asset(a, include_dependencies, network_depth, include_review) for a in recall["constraints"]]
     candidates = [_project_asset(a, include_dependencies, network_depth, include_review) for a in recall["context"]]
@@ -216,14 +218,30 @@ def compile_context(store, project_id, task, *, max_bytes=16384,
         "conflict_status": recall["conflict_status"],
         "evidence_status": recall["evidence_status"],
     }
+    selected = []
+    if formal_refs is not None:
+        # The formal result and ALL its explicit premises are indivisible.
+        # Never emit a proof whose premises were dropped by the byte budget.
+        report = recall["formal_assessment"]
+        formal_ids = {tuple(_project_identity(a).values()) for a in report["selected"]}
+        selected = [a for a in candidates
+                    if tuple(_project_identity(a).values()) in formal_ids]
+        if len(selected) != len(formal_ids):
+            raise ValueError("Formal scope projection mismatch")
+        payload.update(base_schema=payload["schema"], schema="cogcontinuum/context/5",
+                       formal_assessment=report, context=selected,
+                       omitted_due_to_budget=len(candidates) - len(selected),
+                       conflicts=_relevant_notices(recall["conflicts"], constraints + selected))
     encoded = _serialize(payload, output_format)
     if len(encoded) > max_bytes:
         raise ContextBudgetError("Required cognitive context exceeds byte budget")
     # Deterministic ranked greedy selection. Each optional claim and its
     # relevant conflict notices are an indivisible inclusion decision.
-    selected = []
     for candidate in candidates:
-        trial = selected + [candidate]
+        if candidate in selected:
+            continue
+        # Preserve original ranking even when formal premises are mandatory.
+        trial = [a for a in candidates if a in selected or a is candidate]
         proposed = {
             **payload,
             "context": trial,
