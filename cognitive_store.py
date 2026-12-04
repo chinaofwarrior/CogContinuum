@@ -660,24 +660,51 @@ class CognitiveStore:
         return dict(asset_id=key, revision=revision, digest=digest), canonical(fields)
 
     def revise_joint_counterexamples(self, project_id, reviews):
-        """Atomically apply 1–16 explicitly approved, distinct target revisions.
+        """Atomically apply explicitly approved revisions to distinct targets.
 
-        All decisions are checked against the same pre-write snapshot. A
-        target cannot also be a challenger in this batch. This is a trusted
-        local host operation, not a semantic solver or a grant of authority.
+        A review may use the original single challenger/evidence fields or
+        a list of independently reviewed challenges. All pairs are checked
+        against one pre-write snapshot (at most 16 pairs per batch). This
+        local host operation neither adjudicates truth nor grants authority.
         """
         if not isinstance(reviews, (list, tuple)) or not 1 <= len(reviews) <= 16:
             raise ValueError("Explicit joint reviews required (1–16)")
         snapshots = tuple(dict(item) if isinstance(item, dict) else None
                           for item in reviews)
-        if any(item is None or set(item) != {
-                "target", "challenger", "statement", "rationale", "reviewed_evidence"}
-               for item in snapshots):
-            raise ValueError("Invalid joint reviewed revision")
-        frozen = [self._freeze_reviewed_revision(**item) for item in snapshots]
-        targets = {item[0]["asset_id"] for item in frozen}
-        challengers = {item[1]["asset_id"] for item in frozen}
-        if len(targets) != len(frozen):
+        common = {"target", "statement", "rationale"}
+        groups = []
+        pair_count = 0
+        for item in snapshots:
+            if item is None:
+                raise ValueError("Invalid joint reviewed revision")
+            if set(item) == common | {"challenger", "reviewed_evidence"}:
+                challenges = [dict(challenger=item["challenger"],
+                                   reviewed_evidence=item["reviewed_evidence"])]
+            elif set(item) == common | {"challenges"}:
+                raw = item["challenges"]
+                if not isinstance(raw, (list, tuple)) or not 1 <= len(raw) <= 16:
+                    raise ValueError("Explicit reviewed challenges required (1–16)")
+                challenges = tuple(dict(c) if isinstance(c, dict) else None for c in raw)
+                if any(c is None or set(c) != {"challenger", "reviewed_evidence"}
+                       for c in challenges):
+                    raise ValueError("Invalid reviewed challenge")
+            else:
+                raise ValueError("Invalid joint reviewed revision")
+            pair_count += len(challenges)
+            if pair_count > 16:
+                raise ValueError("Too many reviewed challenge pairs")
+            args = {key: item[key] for key in common}
+            group = [self._freeze_reviewed_revision(**args, **c) for c in challenges]
+            # A single approved replacement must bind one exact target,
+            # even if the caller mutates the original identity container.
+            if any(f[0] != group[0][0] for f in group):
+                raise ValueError("Inconsistent reviewed target identity")
+            if len({f[1]["asset_id"] for f in group}) != len(group):
+                raise ValueError("Duplicate reviewed challenger")
+            groups.append(group)
+        targets = {group[0][0]["asset_id"] for group in groups}
+        challengers = {f[1]["asset_id"] for group in groups for f in group}
+        if len(targets) != len(groups):
             raise ValueError("Duplicate joint revision target")
         if targets & challengers:
             raise ValueError("Joint revision target cannot also be a challenger")
@@ -687,8 +714,25 @@ class CognitiveStore:
             conn.execute("BEGIN IMMEDIATE")
             revisions = {}
             current = _verified_history(conn, project_id, revision_index=revisions)
-            staged = [self._stage_reviewed_revision(
-                conn, project_id, revisions, current, item) for item in frozen]
+            staged = []
+            for group in groups:
+                checked = [self._stage_reviewed_revision(
+                    conn, project_id, revisions, current, f) for f in group]
+                if len(checked) == 1:
+                    staged.append(checked[0])
+                    continue
+                # Each challenge was independently revalidated, including
+                # membership and digest checks. Bind all exact challengers
+                # and deduplicate identical pinned spans in one successor.
+                identity, payload = checked[0]
+                fields = json.loads(payload)
+                refs = {ref for _, data in checked for ref in json.loads(data)["evidence"]}
+                fields["evidence"] = sorted(refs)
+                _validate_asset_payload(fields)
+                digest = hashlib.sha256(canonical(
+                    [identity["asset_id"], identity["revision"], fields]
+                ).encode("utf-8")).hexdigest()
+                staged.append(({**identity, "digest": digest}, canonical(fields)))
             for identity, payload in staged:
                 conn.execute("INSERT INTO cognitive_revisions VALUES (?,?,?,?,?)",
                              (project_id, identity["asset_id"], identity["revision"],
