@@ -14,7 +14,8 @@ def test_passport_tamper():
 
 
 from memory_server.cognitive_continuity import import_passport, passport
-from memory_server.cognitive_store import CognitiveStore
+from memory_server.cognitive_store import CognitiveStore, canonical
+import hashlib
 from memory_server.db import MemoryDB
 
 
@@ -279,6 +280,15 @@ def test_recall_keeps_revision_and_evidence_reads_in_one_transaction(projects, m
     assert not store.db.conn.in_transaction
 
 
+def _legacy_pin_revision(store, project, key, statement, evidence, revision=1):
+    """Model pre-guard, internally hash-consistent history for import tests."""
+    fields = dict(kind="method", statement=statement, rationale="Synthetic", evidence=evidence)
+    sha = hashlib.sha256(canonical([key, revision, fields]).encode("utf-8")).hexdigest()
+    with store.db.conn:
+        store.db.conn.execute("INSERT INTO cognitive_revisions VALUES (?,?,?,?,?)",
+                              (project, key, revision, canonical(fields), sha))
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("changed_digest", ["span", "source"])
 def test_pending_pins_conflict_even_without_local_evidence(projects, reverse, changed_digest):
@@ -288,7 +298,7 @@ def test_pending_pins_conflict_even_without_local_evidence(projects, reverse, ch
         "c" * 64 + ":" + "b" * 64 if changed_digest == "span"
         else "a" * 64 + ":" + "c" * 64)
     store.put(source, "first", "method", "First", "Synthetic", [pin_a])
-    store.put(source, "second", "method", "Second", "Synthetic", [pin_b])
+    _legacy_pin_revision(store, source, "second", "Second", [pin_b])
     bundles = [passport(store, source, asset_ids=[key]) for key in ("first", "second")]
     if reverse:
         bundles.reverse()
@@ -296,7 +306,7 @@ def test_pending_pins_conflict_even_without_local_evidence(projects, reverse, ch
     assert _import(store, target, first)["inserted"] == 1
     # Matching pin from a separate asset is allowed even without the span.
     same = first["payload"]["assets"][0]["payload"]["evidence"]
-    store.put(source, "matching", "method", "Matching", "Synthetic", same)
+    _legacy_pin_revision(store, source, "matching", "Matching", same)
     assert _import(store, target, passport(store, source, asset_ids=["matching"]))["inserted"] == 1
     _put(store, source, "aaa-extra")
     rejected_key = second["payload"]["assets"][0]["asset_id"]
@@ -315,13 +325,13 @@ def test_pending_pins_conflict_in_one_history_and_are_project_local(projects):
     pin_a = "steelprint:synthetic-span@" + "a" * 64 + ":" + "b" * 64
     pin_b = "steelprint:synthetic-span@" + "a" * 64 + ":" + "c" * 64
     store.put(source, "history", "method", "First", "Synthetic", [pin_a])
-    store.put(source, "history", "method", "Second", "Synthetic", [pin_b], expected_revision=1)
+    _legacy_pin_revision(store, source, "history", "Second", [pin_b], revision=2)
     with pytest.raises(ValueError, match="conflicting reviewed evidence pins"):
         _import(store, target, passport(store, source, asset_ids=["history"]))
     with pytest.raises(ValueError, match="not found"):
         passport(store, target, asset_ids=["history"])
     # A conflicting history in a different project is not a target conflict.
-    store.put(source, "independent", "method", "Independent", "Synthetic", [pin_a])
+    _legacy_pin_revision(store, source, "independent", "Independent", [pin_a])
     bundle = passport(store, source, asset_ids=["independent"])
     assert _import(store, target, bundle)["inserted"] == 1
     assert not store.db.conn.in_transaction
@@ -480,3 +490,47 @@ def test_counterexample_preflight_constraint_stale_and_outer_transaction(project
         assert conn.in_transaction
     finally:
         conn.rollback()
+
+
+@pytest.mark.parametrize("changed_digest", ["span", "source"])
+def test_local_pinned_declarations_preserve_restorable_history(projects, changed_digest):
+    store, project, foreign = projects
+    first = "steelprint:synthetic-span@" + "a" * 64 + ":" + "b" * 64
+    second = "steelprint:synthetic-span@" + (
+        "c" * 64 + ":" + "b" * 64 if changed_digest == "span"
+        else "a" * 64 + ":" + "c" * 64)
+    # Reject incompatible pins inside one payload, even without local evidence.
+    with pytest.raises(ValueError, match="Conflicting historical reviewed evidence pins"):
+        store.put(project, "initial", "method", "Synthetic", "Synthetic", [first, second])
+    store.put(project, "history", "method", "Synthetic", "Synthetic", [first])
+    _put(store, project, "history", "Superseded", 1)
+    before = passport(store, project, asset_ids=["history"])
+    # Both new assets and updates must respect superseded historical pins.
+    for key, expected in [("initial", 0), ("history", 2)]:
+        with pytest.raises(ValueError, match="Conflicting historical reviewed evidence pins"):
+            store.put(project, key, "method", "Synthetic", "Synthetic", [second],
+                      expected_revision=expected)
+        assert not store.db.conn.in_transaction
+    assert passport(store, project, asset_ids=["history"]) == before
+    with pytest.raises(ValueError, match="not found"):
+        passport(store, project, asset_ids=["initial"])
+    # Matching exact declarations and plain opaque references retain their meaning.
+    store.put(project, "matching", "method", "Synthetic", "Synthetic", [first, first])
+    _put(store, project, "plain")
+    # The same span ID in an independent project does not constrain this project.
+    store.put(foreign, "foreign", "method", "Synthetic", "Synthetic", [second])
+
+
+def test_local_declaration_does_not_rewrite_legacy_conflicting_history(projects):
+    store, project, _ = projects
+    first = "steelprint:synthetic-span@" + "a" * 64 + ":" + "b" * 64
+    second = "steelprint:synthetic-span@" + "c" * 64 + ":" + "b" * 64
+    store.put(project, "first", "method", "Synthetic", "Synthetic", [first])
+    _legacy_pin_revision(store, project, "legacy", "Synthetic", [second])
+    before = passport(store, project, asset_ids=["first", "legacy"])
+    with pytest.raises(ValueError, match="Conflicting historical reviewed evidence pins"):
+        store.put(project, "matching", "method", "Synthetic", "Synthetic", [first])
+    assert passport(store, project, asset_ids=["first", "legacy"]) == before
+    # Unrelated work and diagnostic export are not blocked by a legacy conflict.
+    _put(store, project, "unrelated")
+    assert not store.db.conn.in_transaction
