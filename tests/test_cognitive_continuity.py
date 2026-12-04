@@ -1382,3 +1382,62 @@ def test_formal_preview_binding_rejects_without_writing(projects, failure):
         store.revise_joint_counterexamples(project, [approved], logic_preview=binding)
     assert conn.execute("SELECT * FROM cognitive_revisions ORDER BY project_id, asset_id, revision").fetchall() == before
     assert not conn.in_transaction
+
+
+def test_formal_preview_exposes_lost_consequences_even_when_conflict_resolves(projects):
+    store, project, foreign = projects
+    _, _, evidence = _evidence_fixture(store, project)
+    _, _, a = _logic_pair(store, project, "a", _logic_statement([], "p"),
+                          _logic_statement([], "!p"), evidence["id"])
+    _, _, b = _logic_pair(store, project, "b", _logic_statement(["p"], "q"),
+                          _logic_statement(["q"], "!r"), evidence["id"])
+    _put(store, project, "unselected", _logic_statement([], "secret"))
+    _put(store, foreign, "foreign", _logic_statement([], "private"))
+    ids = ["a", "a-challenge", "b", "b-challenge"]
+    before = passport(store, project, asset_ids=ids)
+    report = store.assess_joint_logic(project, [a, b],
+                                      proposed_statements={a[0]: _logic_statement([], "s")})
+    assert report["derived_literals"] == ["!p", "!r", "p", "q"]
+    proposal = report["proposal"]
+    assert proposal["removed_conflicts"] == ["p"]
+    assert proposal["introduced_conflicts"] == []
+    assert proposal["derived_literals"] == ["!p", "s"]
+    assert proposal["removed_literals"] == ["!r", "p", "q"]
+    assert proposal["introduced_literals"] == ["s"]
+    assert proposal["remaining_literals"] == ["!p"]
+    assert "secret" not in str(report) and "private" not in str(report)
+    assert store.assess_joint_logic(project, [b, a],
+                                    proposed_statements={a[0]: _logic_statement([], "s")}) == report
+    assert passport(store, project, asset_ids=ids) == before
+    assert not store.db.conn.in_transaction
+
+
+def test_formal_preview_keeps_consequences_with_alternative_proof(projects):
+    store, project, _ = projects
+    _, _, evidence = _evidence_fixture(store, project)
+    _, _, a = _logic_pair(store, project, "a", _logic_statement([], "p"),
+                          _logic_statement([], "!p"), evidence["id"])
+    _, _, b = _logic_pair(store, project, "b", _logic_statement(["p"], "q"),
+                          _logic_statement([], "q"), evidence["id"])
+    report = store.assess_joint_logic(project, [a, b],
+                                      proposed_statements={a[0]: _logic_statement([], "s")})
+    assert report["derived_literals"] == ["!p", "p", "q"]
+    assert report["proposal"]["removed_literals"] == ["p"]
+    assert report["proposal"]["remaining_literals"] == ["!p", "q"]
+    assert report["proposal"]["introduced_literals"] == ["s"]
+
+
+def test_formal_preview_cycle_is_empty_not_abstained(projects):
+    store, project, _ = projects
+    _, _, evidence = _evidence_fixture(store, project)
+    _, _, pair = _logic_pair(store, project, "a", _logic_statement(["q"], "p"),
+                             _logic_statement(["p"], "q"), evidence["id"])
+    report = store.assess_joint_logic(project, [pair],
+                                      proposed_statements={pair[0]: _logic_statement([], "p")})
+    assert report["derived_literals"] == []
+    assert report["proposal"]["derived_literals"] == ["p", "q"]
+    assert report["proposal"]["introduced_literals"] == ["p", "q"]
+    assert report["proposal"]["removed_literals"] == []
+    unsupported = store.assess_joint_logic(project, [pair],
+                                            proposed_statements={pair[0]: "Ordinary prose"})
+    assert "derived_literals" not in unsupported["proposal"]
