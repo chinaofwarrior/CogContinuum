@@ -287,6 +287,11 @@ counterexample, which must challenge the exact current target revision.
 
 One write transaction rechecks both revision identities, the explicit link,
 project ownership and evidence digests before appending the revision. It
+also checks every historical pin for the selected span IDs in the same
+project, including superseded revisions. A different historical digest pair
+rejects the reviewed write atomically; unrelated or foreign pins do not
+participate. Generic asset recording remains a declaration path, not a
+reviewed write or proof of evidence validity. The reviewed write
 preserves the target kind and prior history; the new evidence list contains
 the exact challenger revision reference and only the selected span
 references, now pinned as
