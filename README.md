@@ -467,6 +467,15 @@ on the selected rules, cannot validate natural-language evidence or authorize
 revision, and does not write cognition. The existing explicitly reviewed
 writer remains responsible for all authorization and transaction rechecks.
 
+A completed assessment exposes sorted `derived_literals` for the selected
+formal closure. A completed proposal also reports `removed_literals`,
+`introduced_literals` and `remaining_literals`. This exposes lost downstream
+consequences even when a proposal resolves all conflicts, and preserves
+consequences that remain derivable through another rule. Explicit negation is
+a separate signed literal; removal means no longer derived, not disproved.
+An empty completed closure is distinct from abstention (no closure field).
+These are local formal consequences, not semantic truth or authorization.
+
 A successfully assessed proposal also contains a versioned `preview_digest`
 binding the project, exact selected pairs, their eligible evidence identities
 and digests, and the baseline and hypothetical results (including proposed
@@ -489,7 +498,9 @@ Additional selected context pairs are allowed and rechecked. Existing evidence
 authorization and digest checks still run; the preview digest is not a signature,
 approval, or proof of semantic truth. It does not bind the rationale or replace
 the host's explicit review of that rationale and evidence. It is not a persisted
-decision log. Calls without a preview retain their original behavior.
+decision log. Preview version 2 binds the new closure fields; previously
+generated version 1 preview digests must be recomputed before a bound write.
+Calls without a preview retain their original behavior.
 
 ### Atomic authorized joint revision
 

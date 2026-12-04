@@ -497,7 +497,7 @@ def _formal_rule(statement):
     return tuple(sorted(rule["if"])), rule["then"]
 
 
-def _formal_closure(rules):
+def _formal_closure(rules, *, include_literals=False):
     """Forward chaining over explicitly signed literals; no explosion."""
     derived = {}
     while True:
@@ -521,6 +521,8 @@ def _formal_closure(rules):
             conflicts.append({"symbol": literal,
                               "positive_witness": identities(derived[literal]),
                               "negative_witness": identities(derived["!" + literal])})
+    if include_literals:
+        return conflicts, sorted(derived)
     return conflicts
 
 
@@ -750,7 +752,8 @@ class CognitiveStore:
                 result["reason"] = "unsupported_statement"
                 return result
             rules.append((key, *rule))
-        result["conflicts"] = _formal_closure(rules)
+        result["conflicts"], result["derived_literals"] = _formal_closure(
+            rules, include_literals=True)
         result["status"] = ("formal_conflict" if result["conflicts"]
                             else "no_derived_conflict")
         if proposals is not None:
@@ -767,7 +770,9 @@ class CognitiveStore:
                 (key, *replacements[key][0]) if key in replacements else (key, premises, conclusion)
                 for key, premises, conclusion in rules
             ]
-            conflicts = _formal_closure(candidate_rules)
+            conflicts, literals = _formal_closure(candidate_rules, include_literals=True)
+            before_literals = set(result["derived_literals"])
+            after_literals = set(literals)
             # An identity in a hypothetical witness anchors the original
             # target, not a persisted revision of the proposed statement.
             for conflict in conflicts:
@@ -787,6 +792,10 @@ class CognitiveStore:
                     for key, (_, digest) in sorted(replacements.items())
                 ],
                 "conflicts": conflicts,
+                "derived_literals": literals,
+                "removed_literals": sorted(before_literals - after_literals),
+                "introduced_literals": sorted(after_literals - before_literals),
+                "remaining_literals": sorted(before_literals & after_literals),
                 "removed_conflicts": sorted(before - after),
                 "introduced_conflicts": sorted(after - before),
                 "remaining_conflicts": sorted(before & after),
@@ -795,7 +804,7 @@ class CognitiveStore:
             # Bind exact pair relations, eligible evidence and both closures
             # to this project. A digest is a consistency check, not approval.
             result["proposal"]["preview_digest"] = hashlib.sha256(canonical([
-                "cognitive-formal-preview/1", project_id, pair_reports, result
+                "cognitive-formal-preview/2", project_id, pair_reports, result
             ]).encode("utf-8")).hexdigest()
         return result
 
