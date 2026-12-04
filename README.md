@@ -331,6 +331,30 @@ validator, external source authentication or proof that the correction is true.
 The trusted host must obtain approval for the actual replacement text and
 evidence before calling it. No new MCP or remote mutation endpoint is exposed.
 
+### Local read-only counterexample review preflight
+
+An already authorized local host can call
+`CognitiveStore.prepare_counterexample_review(project_id, target_ref, challenger_ref)`
+using two explicitly selected exact cognitive references. It verifies both
+current revision identities and the declared challenge in one read snapshot.
+Missing, stale, foreign, malformed or unlinked pairs return `None`.
+Constraints require their separate explicit revision path.
+
+For an eligible pair the report contains the target and challenger identities,
+`eligible_evidence` (reference, span digest and source digest for each distinct
+usable local span), and a status of `review_available` or `no_eligible_evidence`.
+It excludes unavailable, damaged, invalid-digest or historically conflicting
+spans and does not disclose evidence text, source URIs or unrelated assets.
+Aliases for the same usable span are reduced deterministically to one reference.
+
+The report is a structural preflight only, with
+`semantic_validity: not_assessed`. It grants no approval or write authority.
+The host must independently inspect the actual target, counterexample and
+selected evidence, obtain explicit approval for the replacement text and
+then call the existing reviewed revision method. That method rechecks the
+identities and evidence in its own write transaction; a stale preflight
+cannot authorize a write. This API is not exposed remotely or to MCP.
+
 ## Local cognitive context compilation
 
 `compile_cognitive_context(project_name, task, max_bytes=16384,

@@ -370,3 +370,113 @@ def test_reviewed_revision_respects_all_historical_pins(projects, changed_digest
         assert bundle["payload"]["assets"][0] == before["payload"]["assets"][0]
         assert ref + "@" + ":".join(pair) in bundle["payload"]["assets"][1]["payload"]["evidence"]
     assert not store.db.conn.in_transaction
+
+
+def _exact_ref(identity):
+    return "cognitive:{asset_id}@{revision}:{digest}".format(**identity)
+
+
+def test_counterexample_review_preflight_is_read_only_and_writer_compatible(projects):
+    store, project, foreign = projects
+    steel, source, span = _evidence_fixture(store, project)
+    _, _, foreign_span = _evidence_fixture(store, foreign)
+    target = _put(store, project, "target")
+    ref = "steelprint:" + span["id"]
+    challenge = store.put(
+        project, "challenge", "counterexample", "Synthetic counterexample",
+        "Synthetic rationale",
+        [_exact_ref(target), ref, span["id"],
+         "steelprint:" + foreign_span["id"], "steelprint:missing-span"],
+    )
+    before = passport(store, project, asset_ids=["target", "challenge"])
+    report = store.prepare_counterexample_review(
+        project, _exact_ref(target), _exact_ref(challenge))
+    assert report == {
+        "target": target, "challenger": challenge,
+        "status": "review_available", "semantic_validity": "not_assessed",
+        "eligible_evidence": [dict(reference=span["id"],
+                                  span_digest=span["content_hash"],
+                                  source_digest=source["content_hash"])],
+    }
+    assert foreign_span["id"] not in str(report)
+    assert "Synthetic" not in str(report)
+    assert source["uri"] not in str(report)
+    assert passport(store, project, asset_ids=["target", "challenge"]) == before
+    assert not store.db.conn.in_transaction
+    assert store.prepare_counterexample_review(
+        foreign, _exact_ref(target), _exact_ref(challenge)) is None
+    assert store.prepare_counterexample_review(
+        project, _exact_ref(target), _exact_ref(target)) is None
+    assert store.prepare_counterexample_review(
+        project, _exact_ref(target), "invalid") is None
+    # The host still explicitly supplies the replacement, and chooses evidence.
+    revised = store.revise_from_counterexample(
+        project, report["target"], report["challenger"],
+        statement="Explicit synthetic correction", rationale="Synthetic review",
+        reviewed_evidence=report["eligible_evidence"])
+    assert revised["revision"] == 2
+    assert store.prepare_counterexample_review(
+        project, _exact_ref(target), _exact_ref(challenge)) is None
+    with pytest.raises(ValueError, match="Reviewed revision conflict"):
+        store.revise_from_counterexample(
+            project, report["target"], report["challenger"],
+            statement="Stale synthetic correction", rationale="Synthetic review",
+            reviewed_evidence=report["eligible_evidence"])
+
+
+@pytest.mark.parametrize("defect", ["historical_pin", "damaged_quote", "invalid_source_digest"])
+def test_counterexample_preflight_excludes_unusable_evidence(projects, defect):
+    store, project, _ = projects
+    _, source, span = _evidence_fixture(store, project)
+    target = _put(store, project, "target")
+    ref = "steelprint:" + span["id"]
+    challenge = store.put(
+        project, "challenge", "counterexample", "Synthetic counterexample",
+        "Synthetic rationale", [_exact_ref(target), ref])
+    if defect == "historical_pin":
+        store.put(project, "history", "method", "Synthetic history",
+                  "Synthetic rationale",
+                  [ref + "@" + "0" * 64 + ":" + source["content_hash"]])
+        _put(store, project, "history", "Superseded synthetic history", 1)
+    elif defect == "damaged_quote":
+        with store.db.conn:
+            store.db.conn.execute("UPDATE evidence_spans SET quoted_text=? WHERE id=?",
+                                  ("Changed synthetic quote", span["id"]))
+    else:
+        with store.db.conn:
+            store.db.conn.execute("UPDATE provenance_sources SET content_hash=? WHERE id=?",
+                                  ("not-a-digest", source["id"]))
+    before = passport(store, project, asset_ids=["target", "challenge"])
+    report = store.prepare_counterexample_review(
+        project, _exact_ref(target), _exact_ref(challenge))
+    assert report["status"] == "no_eligible_evidence"
+    assert report["eligible_evidence"] == []
+    assert report["semantic_validity"] == "not_assessed"
+    assert passport(store, project, asset_ids=["target", "challenge"]) == before
+    assert not store.db.conn.in_transaction
+
+
+def test_counterexample_preflight_constraint_stale_and_outer_transaction(projects):
+    store, project, _ = projects
+    _, _, span = _evidence_fixture(store, project)
+    target = store.put(project, "constraint", "constraint", "Synthetic constraint",
+                       "Synthetic rationale", ["synthetic-reference"])
+    challenge = store.put(
+        project, "challenge", "counterexample", "Synthetic counterexample",
+        "Synthetic rationale", [_exact_ref(target), "steelprint:" + span["id"]])
+    report = store.prepare_counterexample_review(
+        project, _exact_ref(target), _exact_ref(challenge))
+    assert report["status"] == "constraint_requires_separate_revision"
+    assert report["eligible_evidence"] == []
+    _put(store, project, "challenge", "Superseded challenge", 1)
+    assert store.prepare_counterexample_review(
+        project, _exact_ref(target), _exact_ref(challenge)) is None
+    conn = store.db.conn
+    conn.execute("BEGIN")
+    try:
+        with pytest.raises(ValueError, match="own transaction"):
+            store.prepare_counterexample_review(
+                project, _exact_ref(target), _exact_ref(challenge))
+        assert conn.in_transaction
+    finally:
+        conn.rollback()
