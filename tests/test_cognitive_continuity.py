@@ -1441,3 +1441,97 @@ def test_formal_preview_cycle_is_empty_not_abstained(projects):
     unsupported = store.assess_joint_logic(project, [pair],
                                             proposed_statements={pair[0]: "Ordinary prose"})
     assert "derived_literals" not in unsupported["proposal"]
+
+
+def _independent_premise_fixture(store, project):
+    steel, source, evidence = _evidence_fixture(store, project)
+    a, ca, pair = _logic_pair(store, project, "a", _logic_statement([], "p"),
+                              _logic_statement(["q"], "!p"), evidence["id"])
+    span = steel.add_evidence(source["id"], "Synthetic premise", locator="section 2")
+    premise = store.put(project, "premise", "method", _logic_statement([], "q"),
+                        "Synthetic rationale", [span["id"]])
+    return a, ca, pair, premise, span
+
+
+def test_independent_formal_premise_enables_inference_and_bound_revision(projects):
+    store, project, foreign = projects
+    a, ca, pair, premise, span = _independent_premise_fixture(store, project)
+    _put(store, project, "private-unselected", _logic_statement([], "secret"))
+    _put(store, foreign, "private-foreign", _logic_statement([], "secret"))
+    context = [_exact_ref(premise)]
+    proposal = {pair[0]: _logic_statement([], "s")}
+    baseline = store.assess_joint_logic(project, [pair], proposed_statements=proposal)
+    assert baseline["status"] == "no_derived_conflict"
+    assert store.assess_joint_logic(project, [pair], proposed_statements=proposal,
+                                    context_refs=[]) == baseline
+    ids = ["a", "a-challenge", "premise"]
+    before = passport(store, project, asset_ids=ids)
+    report = store.assess_joint_logic(project, [pair], proposed_statements=proposal,
+                                      context_refs=context)
+    assert report["conflicts"] == [{"symbol": "p", "positive_witness": [a],
+                                    "negative_witness": [ca, premise]}]
+    assert report["proposal"]["removed_conflicts"] == ["p"]
+    assert report["proposal"]["remaining_literals"] == ["!p", "q"]
+    assert "secret" not in str(report) and "private" not in str(report)
+    assert passport(store, project, asset_ids=ids) == before
+    review = store.prepare_counterexample_review(project, *pair)
+    approved = dict(target=a, challenger=ca, statement=proposal[pair[0]],
+                    rationale="Synthetic approved replacement",
+                    reviewed_evidence=review["eligible_evidence"])
+    binding = dict(pairs=[pair], digest=report["proposal"]["preview_digest"])
+    with pytest.raises(ValueError, match="preview changed"):
+        store.revise_joint_counterexamples(project, [approved], logic_preview=binding)
+    assert passport(store, project, asset_ids=ids) == before
+    revised, = store.revise_joint_counterexamples(
+        project, [approved], logic_preview={**binding, "context_refs": context})
+    assert revised["revision"] == 2
+    assert store.recall_revision(project, _exact_ref(premise))["asset"]["statement"] == _logic_statement([], "q")
+    assert not store.db.conn.in_transaction
+
+
+@pytest.mark.parametrize("defect", ["stale", "damaged"])
+def test_independent_premise_rechecked_inside_write_transaction(projects, defect):
+    store, project, _ = projects
+    a, ca, pair, premise, span = _independent_premise_fixture(store, project)
+    context = [_exact_ref(premise)]
+    proposed = _logic_statement([], "s")
+    report = store.assess_joint_logic(project, [pair],
+                                      proposed_statements={pair[0]: proposed}, context_refs=context)
+    approved = dict(target=a, challenger=ca, statement=proposed,
+                    rationale="Synthetic approved replacement",
+                    reviewed_evidence=store.prepare_counterexample_review(project, *pair)["eligible_evidence"])
+    if defect == "stale":
+        _put(store, project, "premise", _logic_statement([], "r"), premise["revision"])
+        assert store.assess_joint_logic(project, [pair], context_refs=context) is None
+    else:
+        with store.db.conn:
+            store.db.conn.execute("UPDATE evidence_spans SET quoted_text=? WHERE id=?",
+                                  ("Damaged synthetic premise", span["id"]))
+        assert store.assess_joint_logic(project, [pair], context_refs=context)["reason"] == "context_evidence_unavailable"
+    conn = store.db.conn
+    before = conn.execute("SELECT * FROM cognitive_revisions ORDER BY project_id, asset_id, revision").fetchall()
+    with pytest.raises(ValueError, match="preview changed"):
+        store.revise_joint_counterexamples(project, [approved], logic_preview={
+            "pairs": [pair], "context_refs": context, "digest": report["proposal"]["preview_digest"]})
+    assert conn.execute("SELECT * FROM cognitive_revisions ORDER BY project_id, asset_id, revision").fetchall() == before
+    assert not conn.in_transaction
+
+
+def test_independent_premise_scope_and_abstention(projects):
+    store, project, foreign = projects
+    a, ca, pair, premise, span = _independent_premise_fixture(store, project)
+    ref = _exact_ref(premise)
+    other = _put(store, foreign, "other", _logic_statement([], "q"))
+    unverified = _put(store, project, "unverified", _logic_statement([], "q"))
+    constraint = store.put(project, "constraint", "constraint", _logic_statement([], "q"),
+                           "Synthetic constraint", [span["id"]])
+    assert store.assess_joint_logic(project, [pair], context_refs=[_exact_ref(other)]) is None
+    assert store.assess_joint_logic(project, [pair], context_refs=[_exact_ref(unverified)])["reason"] == "context_evidence_unavailable"
+    assert store.assess_joint_logic(project, [pair], context_refs=[_exact_ref(constraint)])["reason"] == "unsupported_statement"
+    for invalid in ([ref, ref], [pair[0]], [ref] * 17, [None], ref):
+        with pytest.raises(ValueError, match="formal context"):
+            store.assess_joint_logic(project, [pair], context_refs=invalid)
+    with pytest.raises(ValueError, match="Invalid proposed"):
+        store.assess_joint_logic(project, [pair], context_refs=[ref],
+                                 proposed_statements={ref: _logic_statement([], "r")})
+    assert not store.db.conn.in_transaction
