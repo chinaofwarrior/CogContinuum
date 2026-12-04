@@ -416,6 +416,27 @@ explicit path. This does not infer semantic validity, resolve disagreement
 between multiple challengers automatically, rewrite dependent claims, or
 grant additional authority. No remote endpoint is added.
 
+### Post-revision impact review
+
+After an approved single or joint revision, a trusted local host can call
+`store.review_revision_impact(project_id, successor_refs)` with one to sixteen
+distinct exact references to current revisions numbered two or higher.
+Within one verified project snapshot, each immediate predecessor is traced
+through reverse dependency edges, including historical intermediates.
+Current dependent revisions are deduplicated across the selected roots in
+`affected_current`, with the exact changed predecessor identities retained.
+The root's own successor is excluded from its own dependent list, but may
+appear in another root's list. Each graph includes structural review of
+visible nodes and their unresolved outgoing references. Bounds apply per
+root; a truncated graph always requires further review. Missing, stale or
+first-version successors return no partial report.
+
+These are review candidates, not automatic invalidations: a declared link
+may be a premise, counterexample or historical provenance. Only identities,
+counts and structural statuses are returned. This operation cannot modify
+cognition, authenticate semantic entailment or grant authority to revise
+affected assets. No remote endpoint is introduced.
+
 ## Local cognitive context compilation
 
 `compile_cognitive_context(project_name, task, max_bytes=16384,

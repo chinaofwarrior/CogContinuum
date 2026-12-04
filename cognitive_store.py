@@ -695,6 +695,76 @@ class CognitiveStore:
                               payload, identity["digest"]))
         return [identity for identity, _ in staged]
 
+    def review_revision_impact(self, project_id, successor_refs, *, max_depth=4,
+                               max_nodes=100, max_edges=300):
+        """Review current dependents of explicitly selected new revisions.
+
+        Traverse the exact previous revisions, including paths through
+        superseded intermediates. Never substitute a latest revision for
+        an exact edge. Report structural alerts, not semantic invalidity.
+        The host must authorize the project and any subsequent revisions.
+        """
+        if not isinstance(successor_refs, (list, tuple)):
+            raise ValueError("Explicit successor references required")
+        refs = tuple(successor_refs)
+        if (not 1 <= len(refs) <= 16
+                or any(not isinstance(ref, str) or not _COGNITIVE_REF.fullmatch(ref)
+                       for ref in refs)
+                or len(set(refs)) != len(refs)):
+            raise ValueError("Invalid or duplicate successor references")
+        for value, lower, upper in ((max_depth, 0, 16), (max_nodes, 1, 256),
+                                    (max_edges, 1, 1024)):
+            if type(value) is not int or not lower <= value <= upper:
+                raise ValueError("Invalid dependency network bound")
+        self._init()
+        conn = self.db.conn
+        with conn:
+            conn.execute("BEGIN")
+            index = {}
+            latest = _verified_history(conn, project_id, revision_index=index)
+            impacts = []
+            affected = {}
+            for ref in sorted(refs):
+                successor = _resolve_cognitive_reference(ref, index)
+                if (successor is None or successor != latest[successor["asset_id"]]
+                        or successor["revision"] < 2):
+                    return None
+                prior = index[(successor["asset_id"], successor["revision"] - 1)]
+                graph = _dependency_network(prior, index, latest, "dependents",
+                                            max_depth, max_nodes, max_edges)
+                # Reverse traversal discovers impact paths, not outgoing
+                # unresolved references. Check those for every visible node
+                # before reusing the structural review.
+                for node in graph["nodes"]:
+                    identity = node["identity"]
+                    asset = index[(identity["asset_id"], identity["revision"])]
+                    missing = sum(d["status"] == "unresolved" for d in
+                                  _direct_dependencies(asset, index, latest))
+                    if missing:
+                        graph["unresolved"].append({"source": identity, "count": missing})
+                graph["review"] = _dependency_review(conn, project_id, graph, index, latest)
+                current_dependents = []
+                for node in graph["nodes"]:
+                    identity = node["identity"]
+                    if (identity != node["current"]
+                            or identity["asset_id"] == successor["asset_id"]):
+                        continue
+                    current_dependents.append(identity)
+                    key = (identity["asset_id"], identity["revision"])
+                    entry = affected.setdefault(key, {"identity": identity, "changed_premises": []})
+                    entry["changed_premises"].append(_revision_identity(prior))
+                impacts.append({"previous": _revision_identity(prior),
+                                "successor": _revision_identity(successor),
+                                "dependents": graph,
+                                "current_dependents": current_dependents})
+            truncated = any(item["dependents"]["truncated"] for item in impacts)
+            return {"impacts": impacts,
+                    "affected_current": [affected[key] for key in sorted(affected)],
+                    "graph_truncated": truncated,
+                    "status": ("review_required" if affected or truncated
+                               else "no_current_dependents_found"),
+                    "semantic_validity": "not_assessed"}
+
     def recall_revision(self, project_id, reference):
         """Read an exact revision and its direct dependency identities locally.
 
