@@ -1229,7 +1229,11 @@ class CognitiveStore:
             return graph
 
     def recall(self, project_id, task, limit=10, *, include_dependencies=False, network_depth=None,
-               include_review=False):
+               include_review=False, formal_refs=None):
+        if formal_refs is not None:
+            formal_refs = _formal_context_refs(formal_refs, ())
+            if not formal_refs:
+                raise ValueError("Explicit formal assessment scope required")
         if type(include_review) is not bool:
             raise ValueError("include_review must be boolean")
         if include_review and network_depth is None:
@@ -1261,6 +1265,20 @@ class CognitiveStore:
             ranked.sort(key=lambda pair: (*(-n for n in pair[0]), pair[1]["asset_id"]))
             optional = [asset for _, asset in ranked[:max(0, min(100, limit))]]
             selected = required + optional
+            formal_report = None
+            if formal_refs is not None:
+                # No hidden premises or cross-project lookup: the caller's
+                # explicit scope must be among the ranked optional candidates.
+                available = {"cognitive:{asset_id}@{revision}:{digest}".format(**a)
+                             for a in optional}
+                if not set(formal_refs).issubset(available):
+                    raise ValueError("Formal scope is not in current recalled candidates")
+                # Compute before adding recall projections, in the same read
+                # transaction and verified revision/evidence snapshot.
+                formal_report = self._assess_joint_logic_snapshot(
+                    conn, project_id, (), None, revision_index, latest, formal_refs)
+                if formal_report is None:
+                    raise CognitiveIntegrityError("Formal scope could not be verified")
             for asset in selected:
                 asset["revision_lineage"] = _lineage(asset, revision_index)
                 asset["evidence_details"] = _resolve_evidence(conn, project_id, asset["evidence"])
@@ -1280,7 +1298,10 @@ class CognitiveStore:
             }
             conflicts = _declared_conflicts(
                 assets, revision_index, {a["asset_id"] for a in selected}, graph_targets)
-            return {"constraints": required, "context": optional,
-                    "conflicts": conflicts,
-                    "conflict_status": "explicit counterexample links only; semantic contradiction and resolution are not verified",
-                    "evidence_status": "local span integrity checked; source authenticity and claim entailment are not verified"}
+            result = {"constraints": required, "context": optional,
+                      "conflicts": conflicts,
+                      "conflict_status": "explicit counterexample links only; semantic contradiction and resolution are not verified",
+                      "evidence_status": "local span integrity checked; source authenticity and claim entailment are not verified"}
+            if formal_refs is not None:
+                result["formal_assessment"] = formal_report
+            return result
