@@ -721,6 +721,10 @@ def test_joint_review_multiple_targets_and_constraint_boundary(projects):
     assert statuses == {"target": "review_available",
                         "constraint": "constraint_requires_separate_revision"}
     assert not report["shared_spans"]
+    groups = {g["target"]["asset_id"]: g["sources"] for g in report["evidence_groups"]}
+    assert groups["constraint"] == []
+    assert groups["target"][0]["challenge_uses"] == [
+        {"challenger": challenge, "span_ids": [span["id"]]}]
     assert not store.db.conn.in_transaction
 
 
@@ -1055,7 +1059,11 @@ def test_cumulative_revision_impact_exact_baselines_and_total_root_bound(project
 def test_joint_review_groups_distinct_spans_by_source_content(projects):
     store, project, foreign = projects
     steel, source, span = _evidence_fixture(store, project)
-    second_span = steel.add_evidence(source["id"], "Synthetic second rule", locator="section 2")
+    duplicate_source = steel.register_source(project, "synthetic://copy",
+                                             content="Synthetic manual")
+    assert duplicate_source["id"] != source["id"]
+    second_span = steel.add_evidence(duplicate_source["id"], "Synthetic second rule",
+                                     locator="section 2")
     independent = steel.register_source(project, "synthetic://other", content="Other synthetic manual")
     third_span = steel.add_evidence(independent["id"], "Synthetic third rule")
     _, _, foreign_span = _evidence_fixture(store, foreign)
