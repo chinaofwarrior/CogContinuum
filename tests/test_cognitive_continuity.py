@@ -1252,3 +1252,73 @@ def test_formal_joint_assessment_cycles_do_not_create_facts(projects):
     _, _, pair = _logic_pair(store, project, "a", _logic_statement(["q"], "p"),
                               _logic_statement(["p"], "q"), evidence["id"])
     assert store.assess_joint_logic(project, [pair])["status"] == "no_derived_conflict"
+
+
+def test_formal_revision_preview_compares_conflicts_without_writing(projects):
+    store, project, _ = projects
+    _, _, evidence = _evidence_fixture(store, project)
+    a, ca, pair_a = _logic_pair(store, project, "a", _logic_statement([], "p"),
+                                _logic_statement([], "!p"), evidence["id"])
+    b, cb, pair_b = _logic_pair(store, project, "b", _logic_statement([], "q"),
+                                _logic_statement([], "!r"), evidence["id"])
+    before = passport(store, project, asset_ids=["a", "a-challenge", "b", "b-challenge"])
+    proposed = _logic_statement([], "r")
+    baseline = store.assess_joint_logic(project, [pair_a, pair_b])
+    report = store.assess_joint_logic(project, [pair_a, pair_b],
+                                      proposed_statements={pair_a[0]: proposed})
+    preview = report.pop("proposal")
+    assert report == baseline
+    assert preview["status"] == "formal_conflict"
+    assert preview["removed_conflicts"] == ["p"]
+    assert preview["introduced_conflicts"] == ["r"]
+    assert preview["remaining_conflicts"] == []
+    assert preview["replacement_targets"] == [{
+        "target": a, "statement_digest": hashlib.sha256(proposed.encode()).hexdigest()}]
+    assert preview["conflicts"] == [{
+        "symbol": "r", "positive_witness": [{**a, "hypothetical": True}],
+        "negative_witness": [{**cb, "hypothetical": False}]}]
+    assert preview["semantic_validity"] == "not_assessed"
+    assert store.assess_joint_logic(project, [pair_b, pair_a],
+                                    proposed_statements={pair_a[0]: proposed})["proposal"] == preview
+    clean = store.assess_joint_logic(project, [pair_a, pair_b],
+                                     proposed_statements={pair_a[0]: _logic_statement([], "s")})
+    assert clean["proposal"]["status"] == "no_derived_conflict"
+    assert clean["proposal"]["removed_conflicts"] == ["p"]
+    same = store.assess_joint_logic(project, [pair_a, pair_b],
+                                    proposed_statements={pair_a[0]: _logic_statement([], "p")})
+    assert same["proposal"]["remaining_conflicts"] == ["p"]
+    assert passport(store, project, asset_ids=["a", "a-challenge", "b", "b-challenge"]) == before
+    assert not store.db.conn.in_transaction
+
+
+def test_formal_revision_preview_rejects_unselected_and_stale_targets(projects):
+    store, project, foreign = projects
+    _, _, evidence = _evidence_fixture(store, project)
+    a, _, pair = _logic_pair(store, project, "a", _logic_statement([], "p"),
+                              _logic_statement([], "!p"), evidence["id"])
+    private = _put(store, project, "private", _logic_statement([], "q"))
+    other = _put(store, foreign, "foreign", _logic_statement([], "q"))
+    replacement = _logic_statement([], "q")
+    for invalid in ({}, {pair[1]: replacement}, {_exact_ref(private): replacement},
+                    {_exact_ref(other): replacement}, {pair[0]: True}):
+        with pytest.raises(ValueError, match="Invalid proposed"):
+            store.assess_joint_logic(project, [pair], proposed_statements=invalid)
+    unsupported = store.assess_joint_logic(project, [pair],
+                                            proposed_statements={pair[0]: "Ordinary prose"})
+    assert unsupported["status"] == "formal_conflict"
+    assert unsupported["proposal"] == {"status": "not_assessed", "reason": "unsupported_statement"}
+    _put(store, project, "a", replacement, a["revision"])
+    assert store.assess_joint_logic(project, [pair],
+                                    proposed_statements={pair[0]: replacement}) is None
+
+
+def test_formal_revision_preview_requires_baseline_evidence(projects):
+    store, project, foreign = projects
+    _, _, evidence = _evidence_fixture(store, project)
+    _, _, pair = _logic_pair(store, foreign, "a", _logic_statement([], "p"),
+                              _logic_statement([], "!p"), evidence["id"])
+    report = store.assess_joint_logic(foreign, [pair],
+                                      proposed_statements={pair[0]: _logic_statement([], "q")})
+    assert report["reason"] == "review_unavailable"
+    assert report["proposal"] == {"status": "not_assessed", "reason": "baseline_not_assessed"}
+    assert not store.db.conn.in_transaction
