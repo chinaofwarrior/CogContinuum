@@ -375,7 +375,7 @@ def test_review_replay_independent_oracle_after_passport(migrated, fmt):
         return {"identity": ident(i), "challenge_count": count, "unresolved_dependencies": 0,
                 "pinned_evidence": {"registered_local_span": 0, "unresolved": 0, "integrity_mismatch": 0},
                 "other_evidence": {"registered_local_span": 0, "unresolved": missing, "integrity_mismatch": 0},
-                "reasons": list(reasons)}
+                "historical_pin_conflicts": 0, "reasons": list(reasons)}
     def review(nodes):
         return {"status": "review_required", "graph_truncated": False,
                 "nodes": nodes, "semantic_validity": "not_assessed"}
@@ -405,7 +405,8 @@ def test_review_replay_independent_oracle_after_passport(migrated, fmt):
     assert old[2] not in json.dumps(report)
 
 
-@pytest.mark.parametrize("mutation", ["nested", "truth", "reason", "count"])
+@pytest.mark.parametrize("mutation", ["nested", "truth", "reason", "count",
+                                      "historical_count", "historical_reason"])
 def test_review_replay_rejects_rehashed_contamination(migrated, monkeypatch, mutation):
     import hashlib
     import memory_server.cognitive_replay as replay
@@ -423,6 +424,10 @@ def test_review_replay_rejects_rehashed_contamination(migrated, monkeypatch, mut
             review["semantic_validity"] = "verified"
         elif mutation == "reason":
             review["nodes"][1]["reasons"] = []
+        elif mutation == "historical_count":
+            review["nodes"][1]["historical_pin_conflicts"] = True
+        elif mutation == "historical_reason":
+            review["nodes"][1]["historical_pin_conflicts"] = 1
         else:
             review["nodes"][1]["challenge_count"] = True
         raw = json.dumps(data).encode("utf-8")
