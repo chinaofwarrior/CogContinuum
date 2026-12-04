@@ -382,7 +382,18 @@ read snapshot and the same eligibility rules as individual preflight.
 The result contains deterministic per-pair `reviews`, one forward and
 reverse graph per distinct target in `impacts`, and `shared_spans`
 identifying eligible spans used by multiple selected pairs. Shared span
-identities are not independent corroboration. The forward graph carries
+identities are not independent corroboration. The per-target
+`evidence_groups` additionally groups eligible declared target spans and
+each selected challenger's eligible spans by exact source content digest.
+Different spans from one source, or different registrations of identical
+source content, remain in the same group. Aliases of a span are deduplicated;
+damaged, foreign, unresolved and historically inconsistent spans are
+excluded using the existing preflight rules. Constraints have no eligible
+revision evidence groups. Only source digests, span IDs and exact revision
+identities are returned. Target declarations are not necessarily supporting
+evidence; source digests do not authenticate origin, and distinct digests
+do not establish independence. No numeric confidence or semantic verdict
+is inferred. The forward graph carries
 the existing structural review; reverse edges identify declared
 dependents, including historical revisions, rather than prove semantic
 impact. Bounds apply separately to each graph, and `graph_truncated`
