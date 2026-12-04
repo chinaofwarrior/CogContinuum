@@ -172,9 +172,11 @@ def _review_shape(graph):
     for item, node in zip(review["nodes"], graph["nodes"]):
         if (not isinstance(item, dict)
                 or set(item) != {"identity", "challenge_count", "unresolved_dependencies",
-                                 "pinned_evidence", "other_evidence", "reasons"}
+                                 "pinned_evidence", "other_evidence", "historical_pin_conflicts", "reasons"}
                 or not _identity_shape(item["identity"]) or item["identity"] != node["identity"]
                 or type(item["challenge_count"]) is not int or item["challenge_count"] < 0
+                or type(item["historical_pin_conflicts"]) is not int
+                or item["historical_pin_conflicts"] < 0
                 or type(item["unresolved_dependencies"]) is not int
                 or item["unresolved_dependencies"] != missing.get(_identity(node["identity"]), 0)):
             return False
@@ -193,6 +195,8 @@ def _review_shape(graph):
             reasons.append("declared_challenge")
         if pinned["integrity_mismatch"] or other["integrity_mismatch"]:
             reasons.append("evidence_integrity_mismatch")
+        if item["historical_pin_conflicts"]:
+            reasons.append("historical_evidence_pin_conflict")
         if pinned["unresolved"]:
             reasons.append("unresolved_pinned_evidence")
         if other["unresolved"]:
