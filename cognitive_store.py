@@ -157,6 +157,18 @@ def _resolve_evidence(conn, project_id, refs):
     return results
 
 
+def _historical_pin_conflicts(revisions, reviewed_pairs):
+    """Return touched IDs whose immutable historical digest pairs disagree."""
+    conflicts = set()
+    for asset in revisions.values():
+        for ref in asset["evidence"]:
+            span_id, span_digest, source_digest = _span_reference(ref)
+            if (span_digest is not None and span_id in reviewed_pairs
+                    and reviewed_pairs[span_id] != (span_digest, source_digest)):
+                conflicts.add(span_id)
+    return conflicts
+
+
 # A counterexample may explicitly challenge an exact cognitive revision.
 # These links are declarations, not verified semantic contradictions.
 _COGNITIVE_REF = re.compile(r"cognitive:([A-Za-z0-9_.-]{1,128})@([1-9][0-9]{0,18}):([0-9a-f]{64})")
@@ -393,6 +405,57 @@ class CognitiveStore:
             conn.execute("INSERT INTO cognitive_revisions VALUES (?,?,?,?,?)",(project_id,asset_id,revision,payload,digest))
         return dict(asset_id=asset_id,revision=revision,digest=digest)
 
+    def prepare_counterexample_review(self, project_id, target_ref, challenger_ref):
+        """Local read-only preflight for an explicitly selected pair of revisions.
+
+        Return only exact identities and eligible evidence references/digests.
+        This is not approval, semantic assessment, or a write capability.
+        The host must independently review the actual content and replacement.
+        The existing writer rechecks everything in its own write transaction.
+        Missing, foreign, stale and unlinked pairs all return None.
+        """
+        self._init()
+        conn = self.db.conn
+        with conn:
+            conn.execute("BEGIN")
+            revisions = {}
+            current = _verified_history(conn, project_id, revision_index=revisions)
+            target = _resolve_cognitive_reference(target_ref, revisions)
+            challenger = _resolve_cognitive_reference(challenger_ref, revisions)
+            if (target is None or challenger is None
+                    or target["asset_id"] == challenger["asset_id"]
+                    or target != current[target["asset_id"]]
+                    or challenger != current[challenger["asset_id"]]
+                    or challenger["kind"] != "counterexample"
+                    or target_ref not in challenger["evidence"]):
+                return None
+            result = {"target": _revision_identity(target),
+                      "challenger": _revision_identity(challenger),
+                      "eligible_evidence": [], "semantic_validity": "not_assessed"}
+            if target["kind"] == "constraint":
+                return {**result, "status": "constraint_requires_separate_revision"}
+            refs = sorted({ref for ref in challenger["evidence"]
+                           if _span_reference(ref)[0] is not None})
+            details = _resolve_evidence(conn, project_id, refs)
+            # Only SHA-256 identities accepted by the existing writer qualify.
+            candidates = {}
+            for detail in details:
+                if (detail["status"] == "registered_local_span"
+                        and all(isinstance(detail[k], str)
+                                and re.fullmatch(r"[0-9a-f]{64}", detail[k])
+                                for k in ("span_digest", "source_digest"))):
+                    candidates.setdefault(detail["span_id"], detail)
+            pairs = {key: (d["span_digest"], d["source_digest"])
+                     for key, d in candidates.items()}
+            conflicts = _historical_pin_conflicts(revisions, pairs)
+            result["eligible_evidence"] = [
+                {k: d[k] for k in ("reference", "span_digest", "source_digest")}
+                for key, d in sorted(candidates.items()) if key not in conflicts
+            ]
+            result["status"] = ("review_available" if result["eligible_evidence"]
+                                else "no_eligible_evidence")
+            return result
+
     def revise_from_counterexample(self, project_id, target, challenger, *,
                                    statement, rationale, reviewed_evidence):
         """Trusted local write: apply an explicitly reviewed counterexample.
@@ -463,12 +526,8 @@ class CognitiveStore:
                 actual["span_id"]: (actual["span_digest"], actual["source_digest"])
                 for actual in resolved
             }
-            for asset in revisions.values():
-                for ref in asset["evidence"]:
-                    span_id, span_digest, source_digest = _span_reference(ref)
-                    if (span_digest is not None and span_id in reviewed_pairs
-                            and reviewed_pairs[span_id] != (span_digest, source_digest)):
-                        raise ValueError("Conflicting historical reviewed evidence pins")
+            if _historical_pin_conflicts(revisions, reviewed_pairs):
+                raise ValueError("Conflicting historical reviewed evidence pins")
             pinned = [
                 "steelprint:{0}@{1}:{2}".format(actual["span_id"],
                                                  actual["span_digest"],
