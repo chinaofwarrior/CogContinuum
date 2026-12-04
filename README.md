@@ -414,6 +414,42 @@ obtain explicit approval for each actual replacement and call the
 existing reviewed writer, which rechecks current identities and evidence.
 No remote/MCP endpoint or new permission is introduced.
 
+### Local bounded formal conflict assessment
+
+An authorized local host may explicitly opt in to
+`store.assess_joint_logic(project_id, pairs)` for the same one to sixteen
+exact current target/challenger pairs as joint preflight. It uses a single
+verified read snapshot and requires all selected pairs to have eligible
+review evidence. Missing, stale, foreign or unlinked pairs return `None`;
+unavailable evidence or unsupported statements return `not_assessed`
+with a fixed reason. Constraints retain their separate review path.
+
+This first formal fragment accepts only explicit stored statements of the
+form `logic:` followed by canonical JSON, e.g.
+`logic:{"if":[],"then":"p"}` or `logic:{"if":["p"],"then":"!q"}`.
+An empty premise list is an asserted fact, and `!` denotes explicit
+negation (not negation by failure). A rule has at most sixteen distinct
+premises; each literal is an ASCII identifier with an optional leading
+exclamation mark. Statements exceeding 4096 characters or not conforming
+to this encoding are unsupported. Ordinary natural-language statements
+are never silently translated to rules.
+
+The deterministic forward closure derives only consequences of selected
+rules. If both a symbol and its explicit negation are derived, the result
+is `formal_conflict` with the symbol and exact revision identities of one
+witness for each side. Witnesses are not necessarily minimal. Otherwise
+it is `no_derived_conflict`, not a proof of global consistency. Cycles
+without facts do not invent conclusions, and contradiction does not
+imply arbitrary unrelated claims. Selected identities and conflict
+symbols are returned only to the authorized local host; no unselected
+claim or evidence body, network call or remote/MCP endpoint is added.
+
+The output retains `semantic_validity: not_assessed`: this is a
+conditional deduction over explicitly asserted formal rules, not
+natural-language interpretation, evidence entailment or source
+authentication. It does not select a winner, produce approval, write
+cognition or change the existing authorized revision mechanism.
+
 ### Atomic authorized joint revision
 
 A trusted local host that has independently reviewed and explicitly approved
