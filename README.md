@@ -165,6 +165,37 @@ independent fixtures, not compiler output. Replay checks topology, identity
 allowlists, bounds and exact oracle equality; its report contains counts
 and checks only.
 
+### Opt-in formal inference context
+
+Trusted local callers may pass `formal_refs=(exact_ref_a, exact_ref_b, ...)`
+to `compile_context()` to select `cogcontinuum/context/5`. The
+`base_schema` field identifies the existing asset/dependency projection
+(context/1 through /4); calls without formal_refs keep their existing wire
+contract. The explicit scope is limited to 1–16 distinct exact current
+non-constraint references among the ranked candidates. Stale, foreign,
+missing or out-of-ranking scope is rejected rather than silently substituted.
+
+The `formal_assessment` is computed by the existing standalone signed-rule
+solver inside the same verified read transaction as recall, before
+projection. The result and every selected premise are indivisible for
+the serialized byte budget, including their conflict notices; insufficient
+budget raises ContextBudgetError. Remaining optional assets still use ranked
+greedy selection. The assessment includes only the explicitly selected
+premises, not other ranked assets. Evidence-ineligible or unsupported
+premises produce an explicit abstention, not a proof. Registered evidence
+identity and digest bindings are included, not extra quotations or source
+locations. The compiled context remains untrusted user-level data, not
+authority to revise, proof of semantic truth or consent to transmit.
+
+For independent compiler replay supply `ReplayCase(formal_refs=...,
+formal_report=..., ...)` with a separately authored standalone formal
+report oracle. Replay validates the report structure, checks exact
+equality, and verifies all selected identities and eligible evidence
+bindings against the actual visible asset projection. The local host
+remains responsible for project authorization and separate external
+disclosure consent. Existing MCP interfaces are unchanged; no model
+invocation or hidden state migration is involved.
+
 ### Opt-in structural review context
 
 Trusted local callers can explicitly request `include_review=True` together
