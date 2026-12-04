@@ -543,7 +543,12 @@ exact cognitive references and the expected full standalone report (or
 conflicts, witness identities and evidence digests independently; do not
 copy the solver output to manufacture a passing oracle. The evaluator compares
 the entire report, repeats with reversed input order and distinguishes absent
-reports, abstention and completed empty closure. It reports only case labels
+reports, abstention and completed empty closure. Completed oracles must contain
+one proof per derived literal, exactly matching signed conflicts and nonempty
+eligible evidence for every selected identity. Witnesses cannot refer to
+unselected identities; evidence pins must match their digests. These checks
+validate structural consistency, not entailment. The first observation is
+serialized before the second invocation, even when a provider reuses objects. It reports only case labels
 and checks, not the observed or expected cognition or evidence. Unexpected
 operational errors propagate. Use a quiescent authorized fixture and synthetic
 case labels; this is local formal replay, not model reasoning, proof of

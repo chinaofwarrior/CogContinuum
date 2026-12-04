@@ -661,13 +661,94 @@ class FormalReplayCase:
     expected_report: dict | None
 
 
+def _formal_report_bindings(report):
+    """Independently check standalone report structure, not logical entailment."""
+    selected = {_identity(item) for item in report["selected"]}
+    literals = report["derived_literals"]
+    if (not all(isinstance(item, str)
+                and re.fullmatch(r"!?[A-Za-z][A-Za-z0-9_.-]{0,63}", item)
+                for item in literals)
+            or literals != sorted(set(literals))):
+        return False
+
+    def witness_valid(witness):
+        return (isinstance(witness, list) and bool(witness)
+                and all(_identity_shape(item) for item in witness)
+                and [_identity(item) for item in witness]
+                == sorted({_identity(item) for item in witness})
+                and all(_identity(item) in selected for item in witness))
+
+    proofs = {}
+    for item in report["derivation_witnesses"]:
+        if (not isinstance(item, dict) or set(item) != {"literal", "witness"}
+                or not isinstance(item["literal"], str)
+                or item["literal"] in proofs or not witness_valid(item["witness"])):
+            return False
+        proofs[item["literal"]] = item["witness"]
+    if list(proofs) != literals:
+        return False
+    expected_conflicts = [
+        {"symbol": literal, "positive_witness": proofs[literal],
+         "negative_witness": proofs["!" + literal]}
+        for literal in literals if not literal.startswith("!") and "!" + literal in proofs
+    ]
+    # Validate witnesses before equality: Python considers True == 1.
+    for conflict in report["conflicts"]:
+        if (not isinstance(conflict, dict)
+                or set(conflict) != {"symbol", "positive_witness", "negative_witness"}
+                or not witness_valid(conflict["positive_witness"])
+                or not witness_valid(conflict["negative_witness"])):
+            return False
+    if report["conflicts"] != expected_conflicts:
+        return False
+
+    covered = set()
+    for item in report["premise_evidence"]:
+        if (not isinstance(item, dict) or set(item) != {"identity", "eligible_evidence"}
+                or not _identity_shape(item["identity"])
+                or not isinstance(item["eligible_evidence"], list)
+                or not item["eligible_evidence"]):
+            return False
+        key = _identity(item["identity"])
+        if key not in selected or key in covered:
+            return False
+        covered.add(key)
+        spans = set()
+        for binding in item["eligible_evidence"]:
+            if (not isinstance(binding, dict)
+                    or set(binding) != {"reference", "span_digest", "source_digest"}
+                    or not all(isinstance(binding[k], str)
+                               and re.fullmatch(r"[0-9a-f]{64}", binding[k])
+                               for k in ("span_digest", "source_digest"))
+                    or not isinstance(binding["reference"], str)):
+                return False
+            match = re.fullmatch(
+                r"steelprint:([A-Za-z0-9_.-]{1,128})@([0-9a-f]{64}):([0-9a-f]{64})",
+                binding["reference"])
+            if match:
+                span, span_digest, source_digest = match.groups()
+                if (span_digest, source_digest) != (binding["span_digest"],
+                                                     binding["source_digest"]):
+                    return False
+            else:
+                match = re.fullmatch(r"(?:steelprint:)?([A-Za-z0-9_.-]{1,128})",
+                                     binding["reference"])
+                if not match:
+                    return False
+                span = match.group(1)
+            if span in spans:
+                return False
+            spans.add(span)
+    return covered == selected
+
+
 def _formal_replay_oracle(case):
     if (not isinstance(case, FormalReplayCase)
             or not _behavior_label(case.case_id)
             or not isinstance(case.context_refs, tuple)
             or not 1 <= len(case.context_refs) <= 16
             or not all(isinstance(ref, str) and re.fullmatch(
-                r"cognitive:[A-Za-z0-9_.-]{1,128}@[1-9][0-9]*:[0-9a-f]{64}", ref)
+                r"cognitive:[A-Za-z0-9_.-]{1,128}@[1-9][0-9]{0,18}:[0-9a-f]{64}", ref)
                 for ref in case.context_refs)
             or len(set(case.context_refs)) != len(case.context_refs)):
         raise ValueError("Invalid formal replay case")
@@ -695,7 +776,8 @@ def _formal_replay_oracle(case):
                  and set(report) == base | completed
                  and report["reason"] is None
                  and bool(report["conflicts"]) == (status == "formal_conflict")
-                 and all(isinstance(report[k], list) for k in completed))
+                 and all(isinstance(report[k], list) for k in completed)
+                 and _formal_report_bindings(report))
     if not valid:
         raise ValueError("Invalid formal replay oracle")
     # Freeze the independently authored oracle before invoking the solver.
@@ -729,15 +811,22 @@ def evaluate_formal_replay(store, project_id, cases):
     results = []
     for case, oracle in zip(cases, expected):
         actual = store.assess_joint_logic(project_id, context_refs=case.context_refs)
+        # Serialize the first observation before a second call can mutate a
+        # reused report object. Invalid output is distinct from an absent report.
+        valid = True
+        try:
+            observed = encode(actual)
+        except (TypeError, ValueError, RecursionError, OverflowError):
+            valid = False
         repeated = store.assess_joint_logic(project_id, context_refs=case.context_refs[::-1])
         checks = {"report_exact": False, "deterministic": False}
         try:
-            observed = encode(actual)
-            checks["report_exact"] = observed == oracle
-            checks["deterministic"] = observed == encode(repeated)
+            second = encode(repeated)
+            if valid:
+                checks["report_exact"] = observed == oracle
+                checks["deterministic"] = observed == second
         except (TypeError, ValueError, RecursionError, OverflowError):
-            # Malformed output must never become a successful missing report.
-            checks = {"report_exact": False, "deterministic": False}
+            pass
         results.append({"case_id": case.case_id, "passed": all(checks.values()),
                         "checks": checks})
     passed = sum(result["passed"] for result in results)
