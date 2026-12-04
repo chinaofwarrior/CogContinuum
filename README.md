@@ -502,6 +502,27 @@ decision log. Preview version 2 binds the new closure fields; previously
 generated version 1 preview digests must be recomputed before a bound write.
 Calls without a preview retain their original behavior.
 
+A host may also pass `context_refs=[...]` to `assess_joint_logic` to
+select up to sixteen additional exact current cognitive revisions that
+are not already in the review pairs. These can supply ordinary premises
+without inventing a counterexample relation. Every additional revision
+must be in the same project, have at least one eligible local evidence
+span and use the supported formal fragment; constraints remain outside
+this solver. Missing, stale or foreign identities return no report.
+Unavailable context evidence or unsupported statements cause abstention.
+The host explicitly selects the scope; there is no implicit discovery.
+Context rules are read-only and cannot be replacement targets unless
+selected through the original review pair interface instead.
+
+When writing with a preview that used context, include the same
+`context_refs` in `logic_preview` alongside `pairs` and `digest`.
+Preview V3 binds the exact context identities and their eligible evidence
+to the proposal; the write transaction repeats these checks, rejecting
+a missing, stale or changed premise or evidence binding. Empty context
+retains the existing V2 result and digest. Evidence eligibility is an
+integrity gate, not proof that an ordinary premise is true. No new
+remote interface or authority is granted.
+
 ### Atomic authorized joint revision
 
 A trusted local host that has independently reviewed and explicitly approved
