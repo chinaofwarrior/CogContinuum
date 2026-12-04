@@ -291,7 +291,13 @@ also checks every historical pin for the selected span IDs in the same
 project, including superseded revisions. A different historical digest pair
 rejects the reviewed write atomically; unrelated or foreign pins do not
 participate. Generic asset recording remains a declaration path, not a
-reviewed write or proof of evidence validity. The reviewed write
+reviewed write or proof of evidence validity. A new exact evidence pin must,
+however, agree with every other pin for that span ID in the incoming
+payload and all verified historical revisions of the same project.
+The ordinary writer rejects incompatible digest pairs atomically even
+when the span is absent. Plain references, unrelated legacy conflicts and
+diagnostic exports retain their existing behavior. This does not authenticate
+the source or imply the declared pin has been reviewed. The reviewed write
 preserves the target kind and prior history; the new evidence list contains
 the exact challenger revision reference and only the selected span
 references, now pinned as
