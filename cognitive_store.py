@@ -396,7 +396,23 @@ class CognitiveStore:
         conn = self.db.conn
         with conn:
             conn.execute("BEGIN IMMEDIATE")
-            prior = _verified_history(conn, project_id, asset_id).get(asset_id)
+            # Plain references remain declarations. An exact pin, however,
+            # cannot introduce incompatible immutable digest pairs.
+            pairs = {}
+            for ref in fields["evidence"]:
+                key, span, source = _span_reference(ref)
+                if span is not None:
+                    pair = (span, source)
+                    if pairs.setdefault(key, pair) != pair:
+                        raise ValueError("Conflicting historical reviewed evidence pins")
+            if pairs:
+                revisions = {}
+                latest = _verified_history(conn, project_id, revision_index=revisions)
+                prior = latest.get(asset_id)
+                if _historical_pin_conflicts(revisions, pairs):
+                    raise ValueError("Conflicting historical reviewed evidence pins")
+            else:
+                prior = _verified_history(conn, project_id, asset_id).get(asset_id)
             current = prior["revision"] if prior else 0
             if current != expected_revision:
                 raise ValueError("Revision conflict")
