@@ -1322,3 +1322,63 @@ def test_formal_revision_preview_requires_baseline_evidence(projects):
     assert report["reason"] == "review_unavailable"
     assert report["proposal"] == {"status": "not_assessed", "reason": "baseline_not_assessed"}
     assert not store.db.conn.in_transaction
+
+def _formal_preview_write_fixture(store, project):
+    _, _, evidence = _evidence_fixture(store, project)
+    a, ca, pair_a = _logic_pair(store, project, "a", _logic_statement([], "p"),
+                                _logic_statement([], "!p"), evidence["id"])
+    b, cb, pair_b = _logic_pair(store, project, "b", _logic_statement([], "q"),
+                                _logic_statement([], "!r"), evidence["id"])
+    pairs = [pair_a, pair_b]
+    review = next(item for item in store.prepare_joint_review(project, pairs)["reviews"]
+                  if item["target"] == a)
+    proposed = _logic_statement([], "r")
+    report = store.assess_joint_logic(project, pairs,
+                                      proposed_statements={pair_a[0]: proposed})
+    approved = dict(target=a, challenger=ca, statement=proposed,
+                    rationale="Explicit synthetic approval",
+                    reviewed_evidence=review["eligible_evidence"])
+    binding = dict(pairs=pairs, digest=report["proposal"]["preview_digest"])
+    return approved, binding, b
+
+
+def test_formal_preview_binding_rechecks_and_applies_explicit_write(projects):
+    store, project, _ = projects
+    approved, binding, _ = _formal_preview_write_fixture(store, project)
+    # Even a preview introducing a conflict is not an authorization decision.
+    binding["pairs"].reverse()
+    identity, = store.revise_joint_counterexamples(project, [approved],
+                                                    logic_preview=binding)
+    assert identity["revision"] == 2
+    assert store.recall_revision(project, _exact_ref(identity))["asset"]["statement"] == approved["statement"]
+    assert not store.db.conn.in_transaction
+    with pytest.raises(ValueError, match="preview changed"):
+        store.revise_joint_counterexamples(project, [approved], logic_preview=binding)
+
+
+@pytest.mark.parametrize("failure", ["changed_statement", "wrong_digest", "stale_context",
+                                     "omitted_pair", "bad_evidence", "foreign"])
+def test_formal_preview_binding_rejects_without_writing(projects, failure):
+    store, project, foreign = projects
+    approved, binding, context = _formal_preview_write_fixture(store, project)
+    if failure == "changed_statement":
+        approved["statement"] = _logic_statement([], "s")
+    elif failure == "wrong_digest":
+        binding["digest"] = "0" * 64
+    elif failure == "stale_context":
+        _put(store, project, "b", _logic_statement([], "s"), context["revision"])
+    elif failure == "omitted_pair":
+        binding["pairs"] = binding["pairs"][1:]
+    elif failure == "bad_evidence":
+        approved["reviewed_evidence"][0]["span_digest"] = "0" * 64
+    else:
+        project = foreign
+    ids = ["a", "a-challenge", "b", "b-challenge"]
+    # For a foreign project there are no selected assets; inspect row counts
+    # instead of requesting a nonexistent Passport.
+    conn = store.db.conn
+    before = conn.execute("SELECT * FROM cognitive_revisions ORDER BY project_id, asset_id, revision").fetchall()
+    with pytest.raises(ValueError):
+        store.revise_joint_counterexamples(project, [approved], logic_preview=binding)
+    assert conn.execute("SELECT * FROM cognitive_revisions ORDER BY project_id, asset_id, revision").fetchall() == before
+    assert not conn.in_transaction
