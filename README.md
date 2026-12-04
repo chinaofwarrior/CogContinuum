@@ -467,6 +467,30 @@ on the selected rules, cannot validate natural-language evidence or authorize
 revision, and does not write cognition. The existing explicitly reviewed
 writer remains responsible for all authorization and transaction rechecks.
 
+A successfully assessed proposal also contains a versioned `preview_digest`
+binding the project, exact selected pairs, their eligible evidence identities
+and digests, and the baseline and hypothetical results (including proposed
+statement digests). An explicitly authorized joint revision can optionally
+require this preview:
+
+```python
+store.revise_joint_counterexamples(
+    project_id, approved_reviews,
+    logic_preview={"pairs": selected_pairs,
+                   "digest": report["proposal"]["preview_digest"]},
+)
+```
+
+All approved target/challenger pairs must occur in the selected preview scope.
+The writer derives replacement statements from the frozen approved reviews,
+recomputes the same assessment inside its existing `BEGIN IMMEDIATE`
+transaction, and rejects stale or mismatched previews before any writes.
+Additional selected context pairs are allowed and rechecked. Existing evidence
+authorization and digest checks still run; the preview digest is not a signature,
+approval, or proof of semantic truth. It does not bind the rationale or replace
+the host's explicit review of that rationale and evidence. It is not a persisted
+decision log. Calls without a preview retain their original behavior.
+
 ### Atomic authorized joint revision
 
 A trusted local host that has independently reviewed and explicitly approved
