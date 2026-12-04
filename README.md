@@ -104,7 +104,8 @@ explicit current counterexamples targeting that exact revision, and distinct
 non-cognitive references by registered, unresolved or integrity-mismatch
 status (pinned and other references counted separately). Superseded nodes,
 unresolved references, explicit challenges and evidence mismatches receive
-specific review reasons. No quotation, source URI, raw reference or
+specific review reasons. Historical pin conflicts are counted by distinct span
+identity and reported as `historical_evidence_pin_conflict`. No quotation, source URI, raw reference or
 unselected counterexample identity is added to the graph.
 
 The overall status is `review_required` when a reason is present or traversal
@@ -173,7 +174,9 @@ context/3 consumers must not silently receive extra fields. Context/1–3
 defaults and the MCP interface remain unchanged. Each included forward
 graph carries its structural review from the same verified recall
 transaction. Only exact visible identities, integer counts, fixed reasons,
-truncation and structural status are projected; no extra reference strings,
+truncation and structural status are projected, including the additive
+`historical_pin_conflicts` count and its corresponding fixed reason in the
+opt-in context/4 contract; no extra reference strings,
 evidence quotation, source location or premise body are added.
 
 A review, graph, root asset and relevant conflict notices share the existing
