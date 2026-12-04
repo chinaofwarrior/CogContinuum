@@ -295,7 +295,10 @@ reviewed write or proof of evidence validity. A new exact evidence pin must,
 however, agree with every other pin for that span ID in the incoming
 payload and all verified historical revisions of the same project.
 The ordinary writer rejects incompatible digest pairs atomically even
-when the span is absent. Plain references, unrelated legacy conflicts and
+when the span is absent. If the span is registered locally, its quote and
+source digests must also match the declared pin, just as for Passport import.
+Missing or foreign spans remain unresolved. Validation and persistence use
+the same detached payload snapshot. Plain references, unrelated legacy conflicts and
 diagnostic exports retain their existing behavior. This does not authenticate
 the source or imply the declared pin has been reviewed. The reviewed write
 preserves the target kind and prior history; the new evidence list contains
