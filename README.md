@@ -534,6 +534,26 @@ not a proof of evidence entailment. An empty completed closure has an
 empty witness list; an abstained assessment omits both additional fields.
 Pair-based assessment and preview digest contracts remain unchanged.
 
+A trusted local host can replay standalone inference against an independently
+authored full-report oracle using `FormalReplayCase(case_id, context_refs,
+expected_report)` and `evaluate_formal_replay(store, project_id, cases)` from
+`memory_server.cognitive_replay`. Each case supplies an explicit tuple of
+exact cognitive references and the expected full standalone report (or
+`None` for an absent report). Author expected selected identities, literals,
+conflicts, witness identities and evidence digests independently; do not
+copy the solver output to manufacture a passing oracle. The evaluator compares
+the entire report, repeats with reversed input order and distinguishes absent
+reports, abstention and completed empty closure. It reports only case labels
+and checks, not the observed or expected cognition or evidence. Unexpected
+operational errors propagate. Use a quiescent authorized fixture and synthetic
+case labels; this is local formal replay, not model reasoning, proof of
+natural-language entailment or a grant of read/write/transfer permission.
+
+The migration regression independently checks that history-only Passport
+import cannot silently supply missing evidence, while explicit evidence
+import into a separate database restores the expected formal derivation
+and exact proof/evidence bindings without disclosing unselected assets.
+
 When writing with a preview that used context, include the same
 `context_refs` in `logic_preview` alongside `pairs` and `digest`.
 Preview V3 binds the exact context identities and their eligible evidence
