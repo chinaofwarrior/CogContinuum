@@ -374,6 +374,45 @@ def _dependency_review(conn, project_id, graph, index, latest):
             "semantic_validity": "not_assessed"}
 
 
+def _prepare_counterexample_review(conn, project_id, target_ref, challenger_ref, revisions, current):
+    """Shared structural preflight in the caller's verified snapshot."""
+    target = _resolve_cognitive_reference(target_ref, revisions)
+    challenger = _resolve_cognitive_reference(challenger_ref, revisions)
+    if (target is None or challenger is None
+            or target["asset_id"] == challenger["asset_id"]
+            or target != current[target["asset_id"]]
+            or challenger != current[challenger["asset_id"]]
+            or challenger["kind"] != "counterexample"
+            or target_ref not in challenger["evidence"]):
+        return None
+    result = {"target": _revision_identity(target),
+              "challenger": _revision_identity(challenger),
+              "eligible_evidence": [], "semantic_validity": "not_assessed"}
+    if target["kind"] == "constraint":
+        return {**result, "status": "constraint_requires_separate_revision"}
+    refs = sorted({ref for ref in challenger["evidence"]
+                   if _span_reference(ref)[0] is not None})
+    details = _resolve_evidence(conn, project_id, refs)
+    # Only SHA-256 identities accepted by the existing writer qualify.
+    candidates = {}
+    for detail in details:
+        if (detail["status"] == "registered_local_span"
+                and all(isinstance(detail[k], str)
+                        and re.fullmatch(r"[0-9a-f]{64}", detail[k])
+                        for k in ("span_digest", "source_digest"))):
+            candidates.setdefault(detail["span_id"], detail)
+    pairs = {key: (d["span_digest"], d["source_digest"])
+             for key, d in candidates.items()}
+    conflicts = _historical_pin_conflicts(revisions, pairs)
+    result["eligible_evidence"] = [
+        {k: d[k] for k in ("reference", "span_digest", "source_digest")}
+        for key, d in sorted(candidates.items()) if key not in conflicts
+    ]
+    result["status"] = ("review_available" if result["eligible_evidence"]
+                        else "no_eligible_evidence")
+    return result
+
+
 class CognitiveStore:
     def __init__(self, db):
         self.db = db
@@ -448,41 +487,75 @@ class CognitiveStore:
             conn.execute("BEGIN")
             revisions = {}
             current = _verified_history(conn, project_id, revision_index=revisions)
-            target = _resolve_cognitive_reference(target_ref, revisions)
-            challenger = _resolve_cognitive_reference(challenger_ref, revisions)
-            if (target is None or challenger is None
-                    or target["asset_id"] == challenger["asset_id"]
-                    or target != current[target["asset_id"]]
-                    or challenger != current[challenger["asset_id"]]
-                    or challenger["kind"] != "counterexample"
-                    or target_ref not in challenger["evidence"]):
-                return None
-            result = {"target": _revision_identity(target),
-                      "challenger": _revision_identity(challenger),
-                      "eligible_evidence": [], "semantic_validity": "not_assessed"}
-            if target["kind"] == "constraint":
-                return {**result, "status": "constraint_requires_separate_revision"}
-            refs = sorted({ref for ref in challenger["evidence"]
-                           if _span_reference(ref)[0] is not None})
-            details = _resolve_evidence(conn, project_id, refs)
-            # Only SHA-256 identities accepted by the existing writer qualify.
-            candidates = {}
-            for detail in details:
-                if (detail["status"] == "registered_local_span"
-                        and all(isinstance(detail[k], str)
-                                and re.fullmatch(r"[0-9a-f]{64}", detail[k])
-                                for k in ("span_digest", "source_digest"))):
-                    candidates.setdefault(detail["span_id"], detail)
-            pairs = {key: (d["span_digest"], d["source_digest"])
-                     for key, d in candidates.items()}
-            conflicts = _historical_pin_conflicts(revisions, pairs)
-            result["eligible_evidence"] = [
-                {k: d[k] for k in ("reference", "span_digest", "source_digest")}
-                for key, d in sorted(candidates.items()) if key not in conflicts
-            ]
-            result["status"] = ("review_available" if result["eligible_evidence"]
-                                else "no_eligible_evidence")
-            return result
+            return _prepare_counterexample_review(
+                conn, project_id, target_ref, challenger_ref, revisions, current)
+
+    def prepare_joint_review(self, project_id, pairs, *, max_depth=4,
+                             max_nodes=100, max_edges=300):
+        """Compare explicitly selected challenge pairs in one local snapshot.
+
+        Return structural preflights, shared span identities and bounded
+        forward/reverse impact graphs. No semantic adjudication, automatic
+        revision, remote exposure or additional permission is implied.
+        """
+        if not isinstance(pairs, (list, tuple)):
+            raise ValueError("Explicit review pairs required")
+        pairs = tuple(tuple(pair) if isinstance(pair, (list, tuple)) else ()
+                      for pair in pairs)
+        if (not 1 <= len(pairs) <= 16
+                or any(len(pair) != 2 or not all(isinstance(ref, str)
+                       and _COGNITIVE_REF.fullmatch(ref) for ref in pair)
+                       for pair in pairs)
+                or len(set(pairs)) != len(pairs)):
+            raise ValueError("Invalid or duplicate review pairs")
+        for value, lower, upper in ((max_depth, 0, 16), (max_nodes, 1, 256),
+                                    (max_edges, 1, 1024)):
+            if type(value) is not int or not lower <= value <= upper:
+                raise ValueError("Invalid dependency network bound")
+        self._init()
+        conn = self.db.conn
+        with conn:
+            conn.execute("BEGIN")
+            revisions = {}
+            current = _verified_history(conn, project_id, revision_index=revisions)
+            reviews = []
+            impacts = {}
+            span_uses = {}
+            for target_ref, challenger_ref in sorted(pairs):
+                report = _prepare_counterexample_review(
+                    conn, project_id, target_ref, challenger_ref, revisions, current)
+                # Do not return a partial plan if any selected pair is invalid.
+                if report is None:
+                    return None
+                reviews.append(report)
+                for evidence in report["eligible_evidence"]:
+                    span_id = _span_reference(evidence["reference"])[0]
+                    span_uses.setdefault(span_id, []).append({
+                        "target": report["target"], "challenger": report["challenger"]})
+                if target_ref not in impacts:
+                    root = _resolve_cognitive_reference(target_ref, revisions)
+                    forward = _dependency_network(root, revisions, current,
+                                                  "dependencies", max_depth,
+                                                  max_nodes, max_edges)
+                    forward["review"] = _dependency_review(
+                        conn, project_id, forward, revisions, current)
+                    reverse = _dependency_network(root, revisions, current,
+                                                  "dependents", max_depth,
+                                                  max_nodes, max_edges)
+                    impacts[target_ref] = {"target": report["target"],
+                                           "dependencies": forward,
+                                           "dependents": reverse}
+            return {
+                "reviews": reviews,
+                "impacts": list(impacts.values()),
+                "shared_spans": [{"span_id": key, "uses": uses}
+                                 for key, uses in sorted(span_uses.items())
+                                 if len(uses) > 1],
+                "graph_truncated": any(
+                    item[direction]["truncated"] for item in impacts.values()
+                    for direction in ("dependencies", "dependents")),
+                "semantic_validity": "not_assessed",
+            }
 
     def revise_from_counterexample(self, project_id, target, challenger, *,
                                    statement, rationale, reviewed_evidence):
