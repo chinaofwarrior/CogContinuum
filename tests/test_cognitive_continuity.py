@@ -281,7 +281,7 @@ def test_recall_keeps_revision_and_evidence_reads_in_one_transaction(projects, m
 
 
 def _legacy_pin_revision(store, project, key, statement, evidence, revision=1):
-    """Model pre-guard, internally hash-consistent history for import tests."""
+    """Model pre-guard, internally hash-consistent history for regression tests."""
     fields = dict(kind="method", statement=statement, rationale="Synthetic", evidence=evidence)
     sha = hashlib.sha256(canonical([key, revision, fields]).encode("utf-8")).hexdigest()
     with store.db.conn:
@@ -361,9 +361,9 @@ def test_reviewed_revision_respects_all_historical_pins(projects, changed_digest
     # An unrelated inconsistent pin is not part of the selected review.
     store.put(project, "unrelated", "method", "Unrelated", "Synthetic",
               ["steelprint:unrelated@" + "a" * 64 + ":" + "b" * 64])
-    store.put(project, "unrelated", "method", "Other", "Synthetic",
-              ["steelprint:unrelated@" + "c" * 64 + ":" + "b" * 64],
-              expected_revision=1)
+    # Seed a pre-guard revision; the current writer correctly rejects this pair.
+    _legacy_pin_revision(store, project, "unrelated", "Other",
+                         ["steelprint:unrelated@" + "c" * 64 + ":" + "b" * 64], revision=2)
     before = passport(store, project, asset_ids=["target"])
     kwargs = dict(
         statement="Revised synthetic target", rationale="Reviewed synthetic evidence",
