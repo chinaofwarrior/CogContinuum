@@ -712,78 +712,92 @@ class CognitiveStore:
             conn.execute("BEGIN")
             revisions = {}
             current = _verified_history(conn, project_id, revision_index=revisions)
-            selected = {}
-            unavailable = False
-            for target_ref, challenger_ref in sorted(pairs):
-                report = _prepare_counterexample_review(
-                    conn, project_id, target_ref, challenger_ref, revisions, current)
-                if report is None:
-                    return None
-                if report["status"] != "review_available":
-                    unavailable = True
-                for ref in (target_ref, challenger_ref):
-                    asset = _resolve_cognitive_reference(ref, revisions)
-                    identity = _revision_identity(asset)
-                    key = (identity["asset_id"], identity["revision"], identity["digest"])
-                    selected[key] = asset
-            result = {"status": "not_assessed", "reason": None, "conflicts": [],
-                      "semantic_validity": "not_assessed",
-                      "selected": [_revision_identity(a) for _, a in sorted(selected.items())]}
-            if proposals is not None:
-                result["proposal"] = {"status": "not_assessed",
-                                      "reason": "baseline_not_assessed"}
-            if unavailable:
-                result["reason"] = "review_unavailable"
-                return result
-            rules = []
-            for key, asset in sorted(selected.items()):
-                rule = _formal_rule(asset["statement"])
-                if rule is None or asset["kind"] == "constraint":
-                    result["reason"] = "unsupported_statement"
-                    return result
-                rules.append((key, *rule))
-            result["conflicts"] = _formal_closure(rules)
-            result["status"] = ("formal_conflict" if result["conflicts"]
-                                else "no_derived_conflict")
-            if proposals is not None:
-                replacements = {}
-                for ref, statement in sorted(proposals.items()):
-                    identity = _revision_identity(_resolve_cognitive_reference(ref, revisions))
-                    key = (identity["asset_id"], identity["revision"], identity["digest"])
-                    rule = _formal_rule(statement)
-                    if rule is None:
-                        result["proposal"]["reason"] = "unsupported_statement"
-                        return result
-                    replacements[key] = (rule, hashlib.sha256(statement.encode("utf-8")).hexdigest())
-                candidate_rules = [
-                    (key, *replacements[key][0]) if key in replacements else (key, premises, conclusion)
-                    for key, premises, conclusion in rules
-                ]
-                conflicts = _formal_closure(candidate_rules)
-                # An identity in a hypothetical witness anchors the original
-                # target, not a persisted revision of the proposed statement.
-                for conflict in conflicts:
-                    for side in ("positive_witness", "negative_witness"):
-                        for identity in conflict[side]:
-                            key = (identity["asset_id"], identity["revision"], identity["digest"])
-                            identity["hypothetical"] = key in replacements
-                before = {c["symbol"] for c in result["conflicts"]}
-                after = {c["symbol"] for c in conflicts}
-                result["proposal"] = {
-                    "status": "formal_conflict" if after else "no_derived_conflict",
-                    "reason": None,
-                    "semantic_validity": "not_assessed",
-                    "replacement_targets": [
-                        {"target": dict(zip(("asset_id", "revision", "digest"), key)),
-                         "statement_digest": digest}
-                        for key, (_, digest) in sorted(replacements.items())
-                    ],
-                    "conflicts": conflicts,
-                    "removed_conflicts": sorted(before - after),
-                    "introduced_conflicts": sorted(after - before),
-                    "remaining_conflicts": sorted(before & after),
-                }
+            return self._assess_joint_logic_snapshot(
+                conn, project_id, pairs, proposals, revisions, current)
+
+    @staticmethod
+    def _assess_joint_logic_snapshot(conn, project_id, pairs, proposals, revisions, current):
+        """Evaluate in the caller's already verified read or write snapshot."""
+        selected = {}
+        pair_reports = []
+        unavailable = False
+        for target_ref, challenger_ref in sorted(pairs):
+            report = _prepare_counterexample_review(
+                conn, project_id, target_ref, challenger_ref, revisions, current)
+            if report is None:
+                return None
+            pair_reports.append(report)
+            if report["status"] != "review_available":
+                unavailable = True
+            for ref in (target_ref, challenger_ref):
+                asset = _resolve_cognitive_reference(ref, revisions)
+                identity = _revision_identity(asset)
+                key = (identity["asset_id"], identity["revision"], identity["digest"])
+                selected[key] = asset
+        result = {"status": "not_assessed", "reason": None, "conflicts": [],
+                  "semantic_validity": "not_assessed",
+                  "selected": [_revision_identity(a) for _, a in sorted(selected.items())]}
+        if proposals is not None:
+            result["proposal"] = {"status": "not_assessed",
+                                  "reason": "baseline_not_assessed"}
+        if unavailable:
+            result["reason"] = "review_unavailable"
             return result
+        rules = []
+        for key, asset in sorted(selected.items()):
+            rule = _formal_rule(asset["statement"])
+            if rule is None or asset["kind"] == "constraint":
+                result["reason"] = "unsupported_statement"
+                return result
+            rules.append((key, *rule))
+        result["conflicts"] = _formal_closure(rules)
+        result["status"] = ("formal_conflict" if result["conflicts"]
+                            else "no_derived_conflict")
+        if proposals is not None:
+            replacements = {}
+            for ref, statement in sorted(proposals.items()):
+                identity = _revision_identity(_resolve_cognitive_reference(ref, revisions))
+                key = (identity["asset_id"], identity["revision"], identity["digest"])
+                rule = _formal_rule(statement)
+                if rule is None:
+                    result["proposal"]["reason"] = "unsupported_statement"
+                    return result
+                replacements[key] = (rule, hashlib.sha256(statement.encode("utf-8")).hexdigest())
+            candidate_rules = [
+                (key, *replacements[key][0]) if key in replacements else (key, premises, conclusion)
+                for key, premises, conclusion in rules
+            ]
+            conflicts = _formal_closure(candidate_rules)
+            # An identity in a hypothetical witness anchors the original
+            # target, not a persisted revision of the proposed statement.
+            for conflict in conflicts:
+                for side in ("positive_witness", "negative_witness"):
+                    for identity in conflict[side]:
+                        key = (identity["asset_id"], identity["revision"], identity["digest"])
+                        identity["hypothetical"] = key in replacements
+            before = {c["symbol"] for c in result["conflicts"]}
+            after = {c["symbol"] for c in conflicts}
+            result["proposal"] = {
+                "status": "formal_conflict" if after else "no_derived_conflict",
+                "reason": None,
+                "semantic_validity": "not_assessed",
+                "replacement_targets": [
+                    {"target": dict(zip(("asset_id", "revision", "digest"), key)),
+                     "statement_digest": digest}
+                    for key, (_, digest) in sorted(replacements.items())
+                ],
+                "conflicts": conflicts,
+                "removed_conflicts": sorted(before - after),
+                "introduced_conflicts": sorted(after - before),
+                "remaining_conflicts": sorted(before & after),
+            }
+        if proposals is not None:
+            # Bind exact pair relations, eligible evidence and both closures
+            # to this project. A digest is a consistency check, not approval.
+            result["proposal"]["preview_digest"] = hashlib.sha256(canonical([
+                "cognitive-formal-preview/1", project_id, pair_reports, result
+            ]).encode("utf-8")).hexdigest()
+        return result
 
     def revise_from_counterexample(self, project_id, target, challenger, *,
                                    statement, rationale, reviewed_evidence):
@@ -887,13 +901,15 @@ class CognitiveStore:
         digest = hashlib.sha256(canonical([key, revision, fields]).encode("utf-8")).hexdigest()
         return dict(asset_id=key, revision=revision, digest=digest), canonical(fields)
 
-    def revise_joint_counterexamples(self, project_id, reviews):
+    def revise_joint_counterexamples(self, project_id, reviews, *, logic_preview=None):
         """Atomically apply explicitly approved revisions to distinct targets.
 
         A review may use the original single challenger/evidence fields or
         a list of independently reviewed challenges. All pairs are checked
         against one pre-write snapshot (at most 16 pairs per batch). This
         local host operation neither adjudicates truth nor grants authority.
+        An optional logic_preview binds the selected formal assessment to the
+        same write transaction; it never substitutes for explicit approval.
         """
         if not isinstance(reviews, (list, tuple)) or not 1 <= len(reviews) <= 16:
             raise ValueError("Explicit joint reviews required (1–16)")
@@ -936,12 +952,34 @@ class CognitiveStore:
             raise ValueError("Duplicate joint revision target")
         if targets & challengers:
             raise ValueError("Joint revision target cannot also be a challenger")
+        preview_pairs = None
+        if logic_preview is not None:
+            if not isinstance(logic_preview, dict):
+                raise ValueError("Invalid formal logic preview")
+            preview = dict(logic_preview)
+            if (set(preview) != {"pairs", "digest"}
+                    or not isinstance(preview["digest"], str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", preview["digest"])):
+                raise ValueError("Invalid formal logic preview")
+            preview_pairs = _joint_review_pairs(preview["pairs"])
+            expected_digest = preview["digest"]
+            approved_pairs = {(f[6], f[7]) for group in groups for f in group}
+            proposals = {group[0][6]: group[0][2] for group in groups}
+            if (not approved_pairs.issubset(set(preview_pairs))
+                    or set(proposals) & {challenger for _, challenger in preview_pairs}):
+                raise ValueError("Formal logic preview omits approved pairs or replaces a challenger")
         self._init()
         conn = self.db.conn
         with conn:
             conn.execute("BEGIN IMMEDIATE")
             revisions = {}
             current = _verified_history(conn, project_id, revision_index=revisions)
+            if preview_pairs is not None:
+                assessment = self._assess_joint_logic_snapshot(
+                    conn, project_id, preview_pairs, proposals, revisions, current)
+                if (assessment is None or
+                        assessment.get("proposal", {}).get("preview_digest") != expected_digest):
+                    raise ValueError("Formal logic preview changed or unavailable")
             staged = []
             for group in groups:
                 checked = [self._stage_reviewed_revision(
