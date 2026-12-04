@@ -104,7 +104,8 @@ explicit current counterexamples targeting that exact revision, and distinct
 non-cognitive references by registered, unresolved or integrity-mismatch
 status (pinned and other references counted separately). Superseded nodes,
 unresolved references, explicit challenges and evidence mismatches receive
-specific review reasons. No quotation, source URI, raw reference or
+specific review reasons. Historical pin conflicts are counted by distinct span
+identity and reported as `historical_evidence_pin_conflict`. No quotation, source URI, raw reference or
 unselected counterexample identity is added to the graph.
 
 The overall status is `review_required` when a reason is present or traversal
@@ -173,7 +174,9 @@ context/3 consumers must not silently receive extra fields. Context/1–3
 defaults and the MCP interface remain unchanged. Each included forward
 graph carries its structural review from the same verified recall
 transaction. Only exact visible identities, integer counts, fixed reasons,
-truncation and structural status are projected; no extra reference strings,
+truncation and structural status are projected, including the additive
+`historical_pin_conflicts` count and its corresponding fixed reason in the
+opt-in context/4 contract; no extra reference strings,
 evidence quotation, source location or premise body are added.
 
 A review, graph, root asset and relevant conflict notices share the existing
@@ -393,10 +396,16 @@ revision evidence groups. Only source digests, span IDs and exact revision
 identities are returned. Target declarations are not necessarily supporting
 evidence; source digests do not authenticate origin, and distinct digests
 do not establish independence. No numeric confidence or semantic verdict
-is inferred. The forward graph carries
-the existing structural review; reverse edges identify declared
-dependents, including historical revisions, rather than prove semantic
-impact. Bounds apply separately to each graph, and `graph_truncated`
+is inferred. Both graphs carry the same structural review. Reverse edges
+identify declared dependents, including historical revisions, rather than
+prove semantic impact. Reverse reviews also count distinct outgoing
+unresolved references for visible nodes, just as post-revision impact
+reviews do. All graph reviews report a per-node `historical_pin_conflicts`
+count of distinct referenced span IDs with inconsistent immutable pins in
+the project's verified history, or a locally resolved digest pair that
+disagrees with those pins. This is a structural alert even when evidence
+is absent; it does not disclose conflicting historical identities or
+repair or delete the history. Bounds apply separately to each graph, and `graph_truncated`
 signals incomplete coverage. The report contains identities and evidence
 references/digests, not claim or quote bodies, and does not select a
 winner, adjudicate entailment, authorize a revision or modify cognition.

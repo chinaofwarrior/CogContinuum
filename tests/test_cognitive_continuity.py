@@ -1113,3 +1113,64 @@ def test_joint_review_groups_distinct_spans_by_source_content(projects):
         {"challenger": second, "span_ids": [span["id"]]}]
     assert report["reviews"][0]["status"] == "no_eligible_evidence"
     assert passport(store, project, asset_ids=ids) == before
+
+
+def test_joint_and_post_revision_reverse_review_share_evidence_alerts(projects):
+    store, project, foreign = projects
+    _, _, span = _evidence_fixture(store, project)
+    root = _put(store, project, "root")
+    challenge = store.put(project, "challenge", "counterexample", "Synthetic challenge",
+                          "Synthetic rationale", [_exact_ref(root), span["id"]])
+    missing = "cognitive:missing@1:" + "0" * 64
+    pin_a = "steelprint:synthetic-span@" + "a" * 64 + ":" + "b" * 64
+    pin_b = "steelprint:synthetic-span@" + "c" * 64 + ":" + "b" * 64
+    dependent = store.put(project, "dependent", "method", "Synthetic dependent",
+                          "Synthetic rationale", [_exact_ref(root), missing, missing,
+                                                  pin_a, "synthetic-span"])
+    # A foreign pin with the same ID must not influence local review.
+    store.put(foreign, "foreign-pin", "method", "Synthetic foreign",
+              "Synthetic rationale", [pin_b])
+    pair = (_exact_ref(root), _exact_ref(challenge))
+    def dependent_review(graph):
+        return next(n for n in graph["review"]["nodes"] if n["identity"] == dependent)
+    report = store.prepare_joint_review(project, [pair])
+    node = dependent_review(report["impacts"][0]["dependents"])
+    assert node["unresolved_dependencies"] == 1
+    assert node["historical_pin_conflicts"] == 0
+    # Legacy inconsistent pin survives only in a superseded revision.
+    _legacy_pin_revision(store, project, "legacy", "Synthetic legacy", [pin_b])
+    _put(store, project, "legacy", "Synthetic replacement", 1)
+    ids = ["root", "challenge", "dependent", "legacy"]
+    before = passport(store, project, asset_ids=ids)
+    report = store.prepare_joint_review(project, [pair])
+    reverse = report["impacts"][0]["dependents"]
+    node = dependent_review(reverse)
+    assert reverse["review"]["status"] == "review_required"
+    assert node["historical_pin_conflicts"] == 1
+    assert "historical_evidence_pin_conflict" in node["reasons"]
+    assert node["unresolved_dependencies"] == 1
+    assert "synthetic-span" not in str(reverse)
+    assert "foreign-pin" not in str(reverse)
+    forward = store.dependency_network(project, _exact_ref(dependent), include_review=True)
+    assert dependent_review(forward) == node
+    assert passport(store, project, asset_ids=ids) == before
+    successor = _put(store, project, "root", "Synthetic revised root", 1)
+    after = store.review_revision_impact(project, [_exact_ref(successor)])
+    assert dependent_review(after["impacts"][0]["dependents"]) == node
+    assert not store.db.conn.in_transaction
+
+
+def test_graph_review_detects_local_quote_disagreeing_with_historical_pin(projects):
+    store, project, _ = projects
+    _, _, span = _evidence_fixture(store, project)
+    wrong = "steelprint:" + span["id"] + "@" + "0" * 64 + ":" + "1" * 64
+    _legacy_pin_revision(store, project, "legacy", "Synthetic legacy", [wrong])
+    root = store.put(project, "root", "method", "Synthetic root",
+                     "Synthetic rationale", [span["id"]])
+    graph = store.dependency_network(project, _exact_ref(root), include_review=True)
+    node = graph["review"]["nodes"][0]
+    assert node["other_evidence"]["registered_local_span"] == 1
+    assert node["historical_pin_conflicts"] == 1
+    assert node["reasons"] == ["historical_evidence_pin_conflict"]
+    assert graph["review"]["status"] == "review_required"
+    assert graph["review"]["semantic_validity"] == "not_assessed"

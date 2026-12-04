@@ -66,7 +66,8 @@ def _project_network(graph):
 
 
 _REVIEW_REASONS = ("superseded", "unresolved_dependency", "declared_challenge",
-                   "evidence_integrity_mismatch", "unresolved_pinned_evidence",
+                   "evidence_integrity_mismatch", "historical_evidence_pin_conflict",
+                   "unresolved_pinned_evidence",
                    "unresolved_other_evidence")
 _REVIEW_COUNTS = ("registered_local_span", "unresolved", "integrity_mismatch")
 
@@ -92,18 +93,20 @@ def _project_review(review, graph):
             raise ValueError("Invalid review identity")
         unresolved = count(item["unresolved_dependencies"])
         challenges = count(item["challenge_count"])
+        historical = count(item["historical_pin_conflicts"])
         pinned = {k: count(item["pinned_evidence"][k]) for k in _REVIEW_COUNTS}
         other = {k: count(item["other_evidence"][k]) for k in _REVIEW_COUNTS}
         reasons = [reason for reason, condition in zip(_REVIEW_REASONS, (
             identity != node["current"], unresolved, challenges,
             pinned["integrity_mismatch"] or other["integrity_mismatch"],
-            pinned["unresolved"], other["unresolved"])) if condition]
+            historical, pinned["unresolved"], other["unresolved"])) if condition]
         if (item["reasons"] != reasons
                 or unresolved != missing.get(tuple(identity.values()), 0)):
             raise ValueError("Invalid dependency review reasons")
         nodes.append({"identity": identity, "challenge_count": challenges,
                       "unresolved_dependencies": unresolved, "pinned_evidence": pinned,
-                      "other_evidence": other, "reasons": reasons})
+                      "other_evidence": other, "historical_pin_conflicts": historical,
+                      "reasons": reasons})
     status = ("review_required" if graph["truncated"] or any(n["reasons"] for n in nodes)
               else "no_structural_alert")
     if review["status"] != status:
