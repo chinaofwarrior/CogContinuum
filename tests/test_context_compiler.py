@@ -8,7 +8,7 @@ import sys
 import pytest
 
 from memory_server.context_compiler import ContextBudgetError, compile_context
-from memory_server.cognitive_store import CognitiveIntegrityError, CognitiveStore
+from memory_server.cognitive_store import CognitiveIntegrityError, CognitiveStore, canonical
 from memory_server.db import MemoryDB
 from memory_server.steelprint import MemorySteelprint
 
@@ -329,6 +329,7 @@ def test_review_context_transitive_missing_pin_and_budget(projects, fmt):
     assert review["nodes"][2]["identity"] == base
     assert review["nodes"][2]["challenge_count"] == 1
     assert review["nodes"][2]["pinned_evidence"]["unresolved"] == 1
+    assert review["nodes"][2]["historical_pin_conflicts"] == 0
     assert review["nodes"][2]["reasons"] == ["declared_challenge", "unresolved_pinned_evidence"]
     for private in (pin, "Synthetic private", "foreign-challenge"):
         assert private not in result["serialized_context"]
@@ -344,6 +345,38 @@ def test_review_context_transitive_missing_pin_and_budget(projects, fmt):
     required = compile_context(store, p, "unused", candidate_limit=0, **kwargs)
     with pytest.raises(ContextBudgetError):
         compile_context(store, p, "unused", candidate_limit=0, max_bytes=required["bytes"] - 1, **kwargs)
+
+
+@pytest.mark.parametrize("fmt", ["json", "chat_messages"])
+def test_context_review_preserves_historical_conflict_without_disclosure(projects, fmt):
+    store, p, q = projects
+    pin = "steelprint:synthetic-legacy@" + "a" * 64 + ":" + "b" * 64
+    wrong = "steelprint:synthetic-legacy@" + "c" * 64 + ":" + "b" * 64
+    base = put(store, p, "base", "Synthetic private premise", refs=[pin])
+    ref = "cognitive:{asset_id}@{revision}:{digest}".format(**base)
+    root = put(store, p, "consumer", "Synthetic consumer", refs=[ref])
+    put(store, q, "foreign-pin", "Synthetic private foreign", refs=[wrong])
+    kwargs = dict(include_dependencies=True, network_depth=1, include_review=True,
+                  output_format=fmt)
+    before = decode(compile_context(store, p, "consumer", **kwargs))
+    assert before["context"][0]["dependency_network"]["review"]["nodes"][1]["historical_pin_conflicts"] == 0
+    # Reconstruct a digest-valid pre-guard legacy record, not a production bypass.
+    fields = dict(kind="method", statement="Synthetic private legacy",
+                  rationale="Synthetic rationale", evidence=[wrong])
+    digest = hashlib.sha256(canonical(["legacy", 1, fields]).encode("utf-8")).hexdigest()
+    with store.db.conn:
+        store.db.conn.execute("INSERT INTO cognitive_revisions VALUES (?,?,?,?,?)",
+                              (p, "legacy", 1, canonical(fields), digest))
+    result = compile_context(store, p, "consumer", **kwargs)
+    graph = decode(result)["context"][0]["dependency_network"]
+    assert graph == store.dependency_network(p, "cognitive:{asset_id}@{revision}:{digest}".format(**root),
+                                             max_depth=1, include_review=True)
+    node = graph["review"]["nodes"][1]
+    assert node["historical_pin_conflicts"] == 1
+    assert node["reasons"] == ["historical_evidence_pin_conflict", "unresolved_pinned_evidence"]
+    for private in (pin, wrong, digest, "Synthetic private", "foreign-pin"):
+        assert private not in result["serialized_context"]
+    assert compile_context(store, p, "consumer", max_bytes=result["bytes"], **kwargs) == result
 
 
 def test_review_projection_only_accepts_structural_signals(projects, monkeypatch):
