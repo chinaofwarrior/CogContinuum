@@ -450,6 +450,23 @@ natural-language interpretation, evidence entailment or source
 authentication. It does not select a winner, produce approval, write
 cognition or change the existing authorized revision mechanism.
 
+An optional local `proposed_statements` dictionary maps selected exact target
+references to explicitly supplied formal replacement statements. The baseline
+and hypothetical closure use the same verified read snapshot. Only selected
+targets that are not also challengers can be replaced; missing evidence or
+unsupported baseline statements prevent assessment of the proposal. A proposed
+statement that is not in the formal fragment is not assessed.
+
+The additional `proposal` result reports removed, introduced and remaining
+conflict symbols, replacement target identities with SHA-256 statement digests,
+and hypothetical conflict witnesses. A witness marked `hypothetical: true`
+identifies the original target as an anchor, not a newly persisted revision;
+the replacement statement digest identifies the candidate text. Other witness
+identities refer to the unchanged selected revisions. A preview is conditional
+on the selected rules, cannot validate natural-language evidence or authorize
+revision, and does not write cognition. The existing explicitly reviewed
+writer remains responsible for all authorization and transaction rechecks.
+
 ### Atomic authorized joint revision
 
 A trusted local host that has independently reviewed and explicitly approved
