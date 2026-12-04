@@ -1535,3 +1535,59 @@ def test_independent_premise_scope_and_abstention(projects):
         store.assess_joint_logic(project, [pair], context_refs=[ref],
                                  proposed_statements={ref: _logic_statement([], "r")})
     assert not store.db.conn.in_transaction
+
+
+def test_standalone_formal_scope_derives_conflict_without_challenge_pairs(projects):
+    store, project, foreign = projects
+    _, _, evidence = _evidence_fixture(store, project)
+    def premise(key, conditions, conclusion):
+        return store.put(project, key, "method", _logic_statement(conditions, conclusion),
+                         "Synthetic premise", [evidence["id"]])
+    a = premise("a", [], "p")
+    b = premise("b", ["p"], "q")
+    c = premise("c", ["q"], "!p")
+    premise("unselected", [], "private")
+    _put(store, foreign, "foreign", _logic_statement([], "secret"))
+    refs = [_exact_ref(x) for x in (a, b, c)]
+    before = passport(store, project, asset_ids=["a", "b", "c"])
+    report = store.assess_joint_logic(project, context_refs=refs)
+    assert report["status"] == "formal_conflict"
+    assert report["derived_literals"] == ["!p", "p", "q"]
+    assert report["conflicts"] == [{"symbol": "p", "positive_witness": [a],
+                                    "negative_witness": [a, b, c]}]
+    assert report["selected"] == [a, b, c]
+    assert report["semantic_validity"] == "not_assessed"
+    assert "proposal" not in report and "private" not in str(report) and "secret" not in str(report)
+    assert store.assess_joint_logic(project, [], context_refs=refs[::-1]) == report
+    assert passport(store, project, asset_ids=["a", "b", "c"]) == before
+    assert not store.db.conn.in_transaction
+
+
+def test_standalone_formal_scope_preserves_authorization_and_evidence_gates(projects):
+    store, project, foreign = projects
+    _, _, evidence = _evidence_fixture(store, project)
+    premise = store.put(project, "premise", "method", _logic_statement([], "p"),
+                        "Synthetic premise", [evidence["id"]])
+    ref = _exact_ref(premise)
+    unverified = _put(store, project, "unverified", _logic_statement([], "q"))
+    other = _put(store, foreign, "other", _logic_statement([], "q"))
+    constraint = store.put(project, "constraint", "constraint", _logic_statement([], "p"),
+                           "Synthetic constraint", [evidence["id"]])
+    before = store.db.conn.execute("SELECT * FROM cognitive_revisions ORDER BY project_id,asset_id,revision").fetchall()
+    assert store.assess_joint_logic(project, context_refs=[ref])["derived_literals"] == ["p"]
+    assert store.assess_joint_logic(project, context_refs=[ref, _exact_ref(other)]) is None
+    assert store.assess_joint_logic(project, context_refs=[ref, _exact_ref(unverified)])["reason"] == "context_evidence_unavailable"
+    assert store.assess_joint_logic(project, context_refs=[ref, _exact_ref(constraint)])["reason"] == "unsupported_statement"
+    with pytest.raises(ValueError, match="scope required"):
+        store.assess_joint_logic(project)
+    with pytest.raises(ValueError, match="requires review pairs"):
+        store.assess_joint_logic(project, context_refs=[ref],
+                                 proposed_statements={ref: _logic_statement([], "q")})
+    with pytest.raises(ValueError, match="review pairs"):
+        store.prepare_joint_review(project, [])
+    with pytest.raises(ValueError, match="formal context"):
+        store.assess_joint_logic(project, context_refs=[ref, ref])
+    assert store.db.conn.execute("SELECT * FROM cognitive_revisions ORDER BY project_id,asset_id,revision").fetchall() == before
+    _put(store, project, "premise", _logic_statement([], "q"), premise["revision"])
+    assert store.assess_joint_logic(project, context_refs=[ref]) is None
+    assert not store.db.conn.in_transaction
