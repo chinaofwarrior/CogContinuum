@@ -441,6 +441,17 @@ visible nodes and their unresolved outgoing references. Bounds apply per
 root; a truncated graph always requires further review. Missing, stale or
 first-version successors return no partial report.
 
+For delayed or cumulative review, pass `baseline_refs=[...]` containing one
+exact older revision per successor (matched by asset identity, not list
+position). The review traces every revision from each baseline inclusive
+up to but excluding its current successor. A current dependent of several
+historical revisions is reported once, retaining each exact changed premise.
+Invalid, missing, foreign, or non-older baselines never yield a partial
+report. Across the entire request, at most sixteen historical roots may
+be traced; a larger interval is rejected rather than silently shortened.
+Graph bounds and truncation reporting continue to apply per historical
+root. Omitting baselines preserves immediate-predecessor behavior.
+
 These are review candidates, not automatic invalidations: a declared link
 may be a premise, counterexample or historical provenance. Only identities,
 counts and structural statuses are returned. This operation cannot modify
