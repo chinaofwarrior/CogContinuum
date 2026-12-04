@@ -325,3 +325,48 @@ def test_pending_pins_conflict_in_one_history_and_are_project_local(projects):
     bundle = passport(store, source, asset_ids=["independent"])
     assert _import(store, target, bundle)["inserted"] == 1
     assert not store.db.conn.in_transaction
+
+
+@pytest.mark.parametrize("changed_digest", ["span", "source", None])
+def test_reviewed_revision_respects_all_historical_pins(projects, changed_digest):
+    store, project, foreign = projects
+    _, source, span = _evidence_fixture(store, project)
+    target = _put(store, project, "target")
+    ref = "steelprint:" + span["id"]
+    challenge = store.put(
+        project, "challenge", "counterexample", "Synthetic counterexample",
+        "Synthetic rationale", ["cognitive:{asset_id}@{revision}:{digest}".format(**target), ref],
+    )
+    pair = (span["content_hash"], source["content_hash"])
+    altered = (
+        "0" * 64 if changed_digest == "span" else pair[0],
+        "0" * 64 if changed_digest == "source" else pair[1],
+    )
+    pin = ref + "@" + ":".join(altered)
+    store.put(project, "historical", "method", "Historical", "Synthetic", [pin])
+    _put(store, project, "historical", "Superseded", 1)
+    # A contradictory pin in another project must not influence this decision.
+    store.put(foreign, "foreign", "method", "Foreign", "Synthetic",
+              [ref + "@" + "f" * 64 + ":" + "e" * 64])
+    # An unrelated inconsistent pin is not part of the selected review.
+    store.put(project, "unrelated", "method", "Unrelated", "Synthetic",
+              ["steelprint:unrelated@" + "a" * 64 + ":" + "b" * 64])
+    store.put(project, "unrelated", "method", "Other", "Synthetic",
+              ["steelprint:unrelated@" + "c" * 64 + ":" + "b" * 64],
+              expected_revision=1)
+    before = passport(store, project, asset_ids=["target"])
+    kwargs = dict(
+        statement="Revised synthetic target", rationale="Reviewed synthetic evidence",
+        reviewed_evidence=[dict(reference=ref, span_digest=pair[0], source_digest=pair[1])],
+    )
+    if changed_digest:
+        with pytest.raises(ValueError, match="Conflicting historical reviewed evidence pins"):
+            store.revise_from_counterexample(project, target, challenge, **kwargs)
+        assert passport(store, project, asset_ids=["target"]) == before
+    else:
+        new = store.revise_from_counterexample(project, target, challenge, **kwargs)
+        assert new["revision"] == 2
+        bundle = passport(store, project, asset_ids=["target"])
+        assert bundle["payload"]["assets"][0] == before["payload"]["assets"][0]
+        assert ref + "@" + ":".join(pair) in bundle["payload"]["assets"][1]["payload"]["evidence"]
+    assert not store.db.conn.in_transaction
