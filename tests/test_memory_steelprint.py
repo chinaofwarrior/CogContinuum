@@ -1088,3 +1088,50 @@ def test_decimal_sentence_coverage_does_not_weaken_numeric_support(tmp_path):
         assert result["claims"][0]["support_score"] == 0.0
     finally:
         db.close()
+
+@pytest.mark.parametrize("claim, quote", [
+    ("The synthetic input is 5 and output is 9.",
+     "The synthetic input is 9 and output is 5."),
+    ("The synthetic input is 5 and output is 5.",
+     "The synthetic input is 5 and output is 9."),
+    ("The synthetic input is -1.25 and output is 2.5.",
+     "The synthetic input is 2.5 and output is -1.25."),
+    ("合成输入为3.14，输出为2.71。",
+     "合成输入为2.71，输出为3.14。"),
+])
+def test_quantitative_evidence_cannot_reorder_or_reuse_literals(tmp_path, claim, quote):
+    db, project, service, source, _ = _setup(tmp_path)
+    try:
+        wrong = service.add_evidence(source["id"], quote)
+        good = service.add_evidence(source["id"], claim)
+        def verify(ids):
+            return service.verify_answer(
+                project["id"], "Synthetic quantitative claim?", claim,
+                claims=[{"text": claim, "evidence_ids": ids}], policy="strict",
+            )
+        rejected = verify([wrong["id"]])
+        assert rejected["status"] == "refused"
+        assert rejected["claims"][0]["support_score"] == 0.0
+        assert rejected["claims"][0]["status"] == "weak"
+        assert rejected["citation_coverage"] == 1.0
+        accepted = verify([wrong["id"], good["id"]])
+        assert accepted["status"] == "grounded"
+        assert accepted["claims"][0]["support_score"] == 0.8
+    finally:
+        db.close()
+
+
+def test_quantitative_evidence_allows_additional_ordered_context(tmp_path):
+    db, project, service, source, _ = _setup(tmp_path)
+    try:
+        claim = "The synthetic input is 5 and output is 9."
+        quote = "Trial 17: The synthetic input is 5 and output is 9 after 2 seconds."
+        evidence = service.add_evidence(source["id"], quote)
+        result = service.verify_answer(
+            project["id"], "Synthetic quantitative claim?", claim,
+            claims=[{"text": claim, "evidence_ids": [evidence["id"]]}], policy="strict",
+        )
+        assert result["status"] == "grounded"
+        assert result["claims"][0]["support_score"] == 0.8
+    finally:
+        db.close()
