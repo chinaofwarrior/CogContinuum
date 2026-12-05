@@ -403,6 +403,17 @@ Local recall, revision review, active stamps and answer verification also reject
 malformed stored coordinates without deleting historical evidence or stamps.
 Coordinates are checked internally, not added to default recall or stamp output.
 This is structural validation, not authentication of a valid-looking location.
+New memory stamps additionally bind the source ID, URI, version, source digest,
+locator and all structured coordinates to the existing memory-revision and
+quotation digest. A structurally valid change to any bound field invalidates
+the current stamp until the original identity is restored. Existing
+revision-bound and baseline legacy stamps remain readable under their original
+contracts; no historical stamp is silently reissued or upgraded. An attempted
+duplicate write to an inactive stamp or incompatible support type fails the
+entire stamp batch rather than reporting success. The public response fields
+and trust-score policy remain unchanged. These unkeyed hashes detect
+inconsistency, not deliberate rewriting of both records and hashes, and do not
+authenticate external source contents.
 Passport versions that omit coordinates still do not export them.
 New evidence cannot attach to a structurally invalid legacy source;
 existing records are preserved. An explicitly supplied digest is a declaration,
