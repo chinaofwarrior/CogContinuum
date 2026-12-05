@@ -2581,3 +2581,60 @@ def test_location_receipt_envelope_version_boundaries(projects):
         with pytest.raises(ValueError):
             passport(store, source, **args, include_locations=True, **{field: []})
     assert not store.db.conn.in_transaction
+
+
+@pytest.mark.parametrize("field, invalid", [
+    ("page_number", 1.5),
+    ("section_title", b"synthetic binary title"),
+    ("line_start", 15),
+])
+def test_passport_location_integrity_even_without_disclosure(projects, tmp_path, field, invalid):
+    store, source, _ = projects
+    args, location, bundle = _located_bundle(store, source)
+    legacy = passport(store, source, **args)
+    span_id = args["evidence_ids"][0]
+    assert "location" not in legacy["payload"]["evidence"][0]
+    history_only = passport(store, source, asset_ids=["located"])
+    with store.db.conn:
+        store.db.conn.execute(f"UPDATE evidence_spans SET {field}=? WHERE id=?",
+                              (invalid, span_id))
+    for include in (False, True):
+        with pytest.raises(ValueError, match="location|section title"):
+            passport(store, source, **args, include_locations=include)
+        assert not store.db.conn.in_transaction
+    assert passport(store, source, asset_ids=["located"]) == history_only
+    with store.db.conn:
+        store.db.conn.execute(f"UPDATE evidence_spans SET {field}=? WHERE id=?",
+                              (location[field], span_id))
+    assert passport(store, source, **args) == legacy
+    assert passport(store, source, **args, include_locations=True) == bundle
+
+    # An older, valid envelope must not silently accept a damaged local
+    # span on idempotent import, nor erase an undisclosed valid location.
+    dest = MemoryDB(str(tmp_path / "location-integrity.db"))
+    try:
+        pid = dest.create_project("destination")["id"]
+        target = CognitiveStore(dest)
+        _import(target, pid, bundle)
+        assert _import(target, pid, legacy)["evidence_inserted"] == 0
+        assert passport(target, pid, **args, include_locations=True) == bundle
+        _put(store, source, "additional-location-test")
+        expanded = passport(store, source, asset_ids=["located", "additional-location-test"],
+                            evidence_ids=[span_id])
+        with dest.conn:
+            dest.conn.execute(f"UPDATE evidence_spans SET {field}=? WHERE id=?",
+                              (invalid, span_id))
+        with pytest.raises(ValueError, match="location|section title"):
+            _import(target, pid, expanded)
+        assert not dest.conn.in_transaction
+        with pytest.raises(ValueError, match="not found"):
+            passport(target, pid, asset_ids=["additional-location-test"])
+        assert dest.conn.execute(f"SELECT {field} FROM evidence_spans WHERE id=?",
+                                 (span_id,)).fetchone()[0] == invalid
+        with dest.conn:
+            dest.conn.execute(f"UPDATE evidence_spans SET {field}=? WHERE id=?",
+                              (location[field], span_id))
+        assert _import(target, pid, expanded)["evidence_inserted"] == 0
+        assert passport(target, pid, **args, include_locations=True) == bundle
+    finally:
+        dest.close()
