@@ -73,6 +73,8 @@ def main(argv=None):
     export.add_argument("--receipt-successor", action="append", help="Explicit exact successor reference for a complete local reviewed receipt (repeatable)")
     export.add_argument("--imported-receipt-digest", action="append",
                         help="Explicit archived receipt digest for re-export (repeatable)")
+    export.add_argument("--include-locations", action="store_true",
+                        help="Explicitly include structured positions for selected evidence (Passport v4)")
     export.add_argument("--file", required=True, type=Path)
     imp = subs.add_parser("import")
     imp.add_argument("--project-id", required=True)
@@ -100,7 +102,8 @@ def main(argv=None):
         if args.action == "export":
             bundle = passport(store, args.project_id, asset_ids=args.asset_id,
                               evidence_ids=args.evidence_id, receipt_successors=args.receipt_successor,
-                              imported_receipt_digests=args.imported_receipt_digest)
+                              imported_receipt_digests=args.imported_receipt_digest,
+                              include_locations=args.include_locations)
             raw = (json.dumps(bundle, ensure_ascii=True, indent=2, allow_nan=False)
                    + "\n").encode("utf-8")
             if len(raw) > MAX_BYTES:
