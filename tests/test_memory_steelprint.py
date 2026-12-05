@@ -957,3 +957,71 @@ def test_evaluation_rolls_back_all_cases_on_final_insert_failure(tmp_path):
     assert counts() == tuple(a + b for a, b in zip(before, (2, 2, 2, 1)))
     assert not db.conn.execute("PRAGMA foreign_key_check").fetchall()
     db.close()
+
+
+@pytest.mark.parametrize("fields", [
+    {"content_hash": "not-a-digest"},
+    {"content_hash": "A" * 64},
+    {"content_hash": b"a" * 64},
+    {"content": b"synthetic bytes"},
+    {"uri": b"synthetic://binary"},
+    {"version": b"binary version"},
+])
+def test_source_ingestion_rejects_invalid_integrity_metadata(tmp_path, fields):
+    db, project, service, source, evidence = _setup(tmp_path)
+    try:
+        args = {"uri": "synthetic://new", "content": "Synthetic content"}
+        args.update(fields)
+        with pytest.raises(ValueError, match="Source content|Invalid source metadata"):
+            service.register_source(project["id"], **args)
+        assert not db.conn.in_transaction
+        assert db.conn.execute("SELECT COUNT(*) FROM provenance_sources").fetchone()[0] == 1
+        # A valid explicit digest and duplicate identity still work.
+        same = service.register_source(project["id"], source["uri"],
+                                       version=source["version"],
+                                       content_hash=source["content_hash"])
+        assert same["id"] == source["id"]
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("fields", [
+    {"quoted_text": b"synthetic bytes"},
+    {"locator": b"binary locator"},
+    {"quoted_text": "   "},
+])
+def test_evidence_ingestion_rejects_invalid_integrity_metadata(tmp_path, fields):
+    db, project, service, source, evidence = _setup(tmp_path)
+    try:
+        args = {"quoted_text": "Synthetic quote", "locator": "p. 2"}
+        args.update(fields)
+        with pytest.raises(ValueError, match="must be text|cannot be empty"):
+            service.add_evidence(source["id"], **args)
+        assert not db.conn.in_transaction
+        assert db.conn.execute("SELECT COUNT(*) FROM evidence_spans").fetchone()[0] == 1
+        valid = service.add_evidence(source["id"], "  Synthetic quote  ", locator="p. 2")
+        assert valid["quoted_text"] == "Synthetic quote"
+        assert service._project_evidence(project["id"], valid["id"])
+    finally:
+        db.close()
+
+
+def test_evidence_ingestion_rejects_damaged_legacy_source_without_deletion(tmp_path):
+    db, project, service, source, evidence = _setup(tmp_path)
+    try:
+        with db.conn:
+            db.conn.execute("UPDATE provenance_sources SET content_hash=? WHERE id=?",
+                            ("not-a-digest", source["id"]))
+        with pytest.raises(ValueError, match="Invalid source metadata"):
+            service.add_evidence(source["id"], "Synthetic new evidence")
+        assert not db.conn.in_transaction
+        assert db.conn.execute("SELECT COUNT(*) FROM evidence_spans").fetchone()[0] == 1
+        assert service.get_source(source["id"])["content_hash"] == "not-a-digest"
+        assert not service._project_evidence(project["id"], evidence["id"])
+        with db.conn:
+            db.conn.execute("UPDATE provenance_sources SET content_hash=? WHERE id=?",
+                            (source["content_hash"], source["id"]))
+        assert service.add_evidence(source["id"], "Synthetic new evidence")["id"]
+        assert service._project_evidence(project["id"], evidence["id"])
+    finally:
+        db.close()
