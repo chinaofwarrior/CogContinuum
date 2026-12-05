@@ -27,15 +27,20 @@ def _hash(*parts: Any) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _valid_source_metadata(source_id, uri, version, digest) -> bool:
+    return (
+        all(isinstance(value, str) for value in (source_id, uri, version, digest))
+        and re.fullmatch(r"[0-9a-f]{64}", digest) is not None
+    )
+
+
 def _valid_local_span(row, span_hash: str) -> bool:
     """Match the cognitive recall/Passport structural integrity boundary."""
     quote, source_digest = row["quoted_text"], row["source_content_hash"]
     return (
         isinstance(quote, str) and bool(quote.strip())
-        and isinstance(source_digest, str)
-        and re.fullmatch(r"[0-9a-f]{64}", source_digest) is not None
-        and all(isinstance(row[key], str)
-                for key in ("source_id", "uri", "version", "locator"))
+        and _valid_source_metadata(row["source_id"], row["uri"], row["version"], source_digest)
+        and isinstance(row["locator"], str)
         and _hash(quote) == span_hash
     )
 
@@ -137,7 +142,11 @@ class MemorySteelprint:
         metadata: dict | None = None,
     ) -> dict:
         with self._conflict_write_transaction():
+            if not isinstance(content_hash, str) or not isinstance(content, str):
+                raise ValueError("Source content and content_hash must be text.")
             digest = content_hash or _hash(content)
+            if not _valid_source_metadata(project_id, uri, version, digest):
+                raise ValueError("Invalid source metadata or SHA-256 digest.")
             existing = self.db.conn.execute(
                 """SELECT * FROM provenance_sources
                    WHERE project_id=? AND uri=? AND version=? AND content_hash=?""",
@@ -180,9 +189,17 @@ class MemorySteelprint:
         metadata: dict | None = None,
     ) -> dict:
         with self._conflict_write_transaction():
-            if not self.get_source(source_id):
+            if not isinstance(source_id, str):
+                raise ValueError("Source ID must be text.")
+            source = self.get_source(source_id)
+            if not source:
                 raise ValueError(f"Unknown provenance source '{source_id}'.")
-            text = (quoted_text or "").strip()
+            if not _valid_source_metadata(source_id, source["uri"], source["version"],
+                                          source["content_hash"]):
+                raise ValueError("Invalid source metadata or SHA-256 digest.")
+            if not isinstance(quoted_text, str) or not isinstance(locator, str):
+                raise ValueError("Evidence quotation and locator must be text.")
+            text = quoted_text.strip()
             if not text:
                 raise ValueError("quoted_text cannot be empty.")
             for field_name, value in (
