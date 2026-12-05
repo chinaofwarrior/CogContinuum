@@ -144,6 +144,37 @@ def _ordered_quantities_match(required: list[str], quote: str) -> bool:
     return index == len(required)
 
 
+def _claim_evidence_ids(claim: dict) -> list[str]:
+    raw = claim.get("evidence_ids", [])
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple, set)):
+        return []
+    return [str(item) for item in raw if str(item).strip()]
+
+
+def _strict_sentence_claims(sentences: list[str], claims) -> list[dict]:
+    """Project caller citations onto actual answer sentences, not extra claims."""
+    # Keep case-sensitive text (e.g. unit symbols and identifiers); ignore
+    # only incidental whitespace. Caller sentence indices confer no authority.
+    def key(text):
+        return " ".join(text.split())
+
+    by_text = {key(sentence): {} for sentence in sentences}
+    for claim in claims or []:
+        if not isinstance(claim, dict) or not isinstance(claim.get("text"), str):
+            continue
+        target = by_text.get(key(claim["text"]))
+        if target is not None:
+            for evidence_id in _claim_evidence_ids(claim):
+                target[evidence_id] = None
+    return [
+        {"text": sentence, "sentence_index": index, "factual": True,
+         "evidence_ids": list(by_text[key(sentence)])}
+        for index, sentence in enumerate(sentences)
+    ]
+
+
 def _finite_float(value: Any, default: float) -> float:
     try:
         number = float(value)
@@ -666,7 +697,12 @@ class MemorySteelprint:
             for match in _SENTENCE_RE.finditer(answer or "")
             if match.group(0).strip()
         ]
-        if claims is None:
+        if policy == "strict":
+            # The answer, not the caller's claim map, defines the denominator.
+            # Repeated or off-answer metadata cannot boost confidence; retain
+            # all citations for an exact sentence, including opposing ones.
+            claims = _strict_sentence_claims(answer_sentences, claims)
+        elif claims is None:
             claims = [
                 {"text": sentence, "evidence_ids": [], "factual": True}
                 for sentence in answer_sentences
@@ -712,12 +748,7 @@ class MemorySteelprint:
             # Strict verification cannot trust an answer author's own exemption.
             # Non-strict policies retain explicit opt-out for editorial content.
             factual = policy == "strict" or claim.get("factual", True) is not False
-            raw_evidence_ids = claim.get("evidence_ids", [])
-            if isinstance(raw_evidence_ids, str):
-                raw_evidence_ids = [raw_evidence_ids]
-            if not isinstance(raw_evidence_ids, (list, tuple, set)):
-                raw_evidence_ids = []
-            evidence_ids = [str(item) for item in raw_evidence_ids if str(item).strip()]
+            evidence_ids = _claim_evidence_ids(claim)
             evidence = [self._project_evidence(project_id, eid) for eid in evidence_ids]
             valid_evidence = [item for item in evidence if item]
             valid_ids = [item["id"] for item in valid_evidence]
@@ -786,7 +817,13 @@ class MemorySteelprint:
                 "unsupported", "weak", "contradicted", "conflicted",
             }
         )
-        strict_failure = coverage < min_coverage or unsupported > 0 or confidence < min_confidence
+        # Empty answers cannot earn perfect scores from an empty denominator
+        # or from citations to text the answer never actually contained.
+        empty_strict = policy == "strict" and factual_count == 0
+        if empty_strict:
+            coverage = mean_support = confidence = 0.0
+        strict_failure = (empty_strict or coverage < min_coverage
+                          or unsupported > 0 or confidence < min_confidence)
         status = "refused" if policy == "strict" and strict_failure else (
             "low_confidence" if strict_failure else "grounded"
         )

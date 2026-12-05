@@ -424,7 +424,14 @@ existing records are preserved. An explicitly supplied digest is a declaration,
 not proof that the external source was fetched or authenticated.
 Answer sentence coverage preserves dots between digits (decimal quantities,
 scientific notation and dotted versions), while still checking subsequent
-sentences for missing citations. Numeric support requires distinct literal
+sentences for missing citations. Strict verification derives its denominator
+from the actual answer sentences, in their original order, rather than the
+caller's claim list. Only case-sensitive text matches (ignoring incidental
+whitespace) attach citations; repeated metadata merges all cited evidence,
+including opposing evidence, without increasing claim weight. Off-answer
+claims are not scored or stored in strict mode. Empty answers are refused
+with zero confidence and coverage even when thresholds are zero. Balanced
+and permissive claim handling is unchanged. Numeric support requires distinct literal
 quantity occurrences in the same order within one evidence sentence; additional
 quantities in that sentence are permitted. Support and opposing polarity are
 scored per sentence, not across unrelated statements in a span. The full
