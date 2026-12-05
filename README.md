@@ -196,6 +196,14 @@ remains responsible for project authorization and separate external
 disclosure consent. Existing MCP interfaces are unchanged; no model
 invocation or hidden state migration is involved.
 
+The cross-database regression covers both context/5 wire formats: history-only
+migration must abstain when evidence is absent, and explicitly authorized
+evidence migration must restore the independently expected inference and
+byte-identical context for an equivalent selected scope and budget. Structural
+replay snapshots the first serialized response before invoking the compiler
+again, so reuse of a mutable response object cannot conceal non-determinism.
+This is local deterministic context recovery, not an external-model experiment.
+
 ### Opt-in structural review context
 
 Trusted local callers can explicitly request `include_review=True` together
