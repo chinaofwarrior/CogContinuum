@@ -3,7 +3,7 @@ import hashlib
 import hmac
 import json
 import re
-from .cognitive_store import canonical, _validate_asset_payload, _verified_history, _span_reference, _resolve_evidence
+from .cognitive_store import CognitiveStore, CognitiveIntegrityError, canonical, _validate_asset_payload, _verified_history, _span_reference, _resolve_evidence
 
 CHARTER = (
     ("love", "Respect life and human dignity; avoid harm."),
@@ -142,8 +142,108 @@ def _import_evidence(conn, project_id, items):
     return inserted
 
 
+def _receipt_index(assets):
+    return {(a["asset_id"], a["revision"]): dict(
+        asset_id=a["asset_id"], revision=a["revision"], digest=a["digest"], **a["payload"])
+        for a in assets}
+
+
+def _validate_archived_receipt(item, index):
+    if not isinstance(item, dict) or set(item) != {"source_project", "receipt", "digest"}:
+        raise ValueError("Invalid archived receipt envelope")
+    origin = item["source_project"]
+    if not isinstance(origin, str) or not origin.strip() or len(origin) > 128:
+        raise ValueError("Invalid archived receipt origin")
+    if not _matches_digest(digest([origin, item["receipt"]]), item["digest"]):
+        raise ValueError("Archived receipt digest mismatch")
+    try:
+        return CognitiveStore._validate_revision_receipt_history(item["receipt"], index)
+    except (ValueError, TypeError, KeyError, AttributeError, UnicodeError, RecursionError):
+        raise ValueError("Archived receipt history mismatch") from None
+
+
+def _validate_archived_receipts(items, assets):
+    if not isinstance(items, list) or not 1 <= len(items) <= 128:
+        raise ValueError("Invalid Passport receipt selection")
+    index = _receipt_index(assets)
+    seen = set()
+    for item in items:
+        _validate_archived_receipt(item, index)
+        if item["digest"] in seen:
+            raise ValueError("Duplicate Passport receipt")
+        seen.add(item["digest"])
+
+
+def _export_receipts(conn, project_id, assets, receipt_successors):
+    if (not isinstance(receipt_successors, (list, tuple))
+            or not 1 <= len(receipt_successors) <= 128
+            or not all(isinstance(ref, str) for ref in receipt_successors)
+            or len(set(receipt_successors)) != len(receipt_successors)):
+        raise ValueError("Explicit unique receipt selection required")
+    index = _receipt_index(assets)
+    exact = {"cognitive:{asset_id}@{revision}:{digest}".format(**a): key
+             for key, a in index.items()}
+    items = {}
+    for ref in receipt_successors:
+        if ref not in exact:
+            raise ValueError("Receipt successor not in selected histories")
+        row = conn.execute(
+            "SELECT payload,digest FROM cognitive_revision_receipts "
+            "WHERE project_id=? AND asset_id=? AND revision=?",
+            (project_id, *exact[ref])).fetchone()
+        if row is None:
+            raise ValueError("Selected local receipt unavailable")
+        receipt = json.loads(row["payload"])
+        item = {"source_project": project_id, "receipt": receipt, "digest": row["digest"]}
+        keys = _validate_archived_receipt(item, index)
+        if exact[ref] not in keys or canonical(receipt) != row["payload"]:
+            raise ValueError("Invalid selected receipt binding")
+        for key in keys:
+            sibling = conn.execute(
+                "SELECT payload,digest FROM cognitive_revision_receipts "
+                "WHERE project_id=? AND asset_id=? AND revision=?",
+                (project_id, *key)).fetchone()
+            if sibling is None or tuple(sibling) != tuple(row):
+                raise ValueError("Incomplete selected joint receipt")
+        items[item["digest"]] = item
+    return [items[key] for key in sorted(items)]
+
+
+def _init_receipt_archive(conn):
+    conn.execute("""CREATE TABLE IF NOT EXISTS cognitive_imported_receipts (
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        digest TEXT NOT NULL, payload TEXT NOT NULL,
+        PRIMARY KEY(project_id, digest))""")
+
+
+def recall_imported_receipt(store, project_id, receipt_digest):
+    """Local host-only recall of an imported record, never a local review."""
+    if not isinstance(receipt_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", receipt_digest):
+        return None
+    conn = _local_connection(store)
+    with conn:
+        conn.execute("BEGIN")
+        _require_project(conn, project_id)
+        _init_receipt_archive(conn)
+        row = conn.execute(
+            "SELECT payload FROM cognitive_imported_receipts WHERE project_id=? AND digest=?",
+            (project_id, receipt_digest)).fetchone()
+        if row is None:
+            return None
+        index = {}
+        _verified_history(conn, project_id, revision_index=index)
+        try:
+            item = json.loads(row["payload"])
+            if canonical(item) != row["payload"] or item["digest"] != receipt_digest:
+                raise ValueError("Invalid archive row")
+            _validate_archived_receipt(item, index)
+        except (ValueError, TypeError, KeyError, AttributeError, UnicodeError, RecursionError):
+            raise CognitiveIntegrityError("Imported receipt integrity check failed") from None
+        return {"scope": "imported_history_not_local_review", **item}
+
+
 def validate_passport(bundle):
-    """Validate v1 or explicit-evidence v2; integrity is not authenticity."""
+    """Validate v1, explicit-evidence v2 or explicit-receipt v3; not authenticity."""
     if not isinstance(bundle, dict) or set(bundle) != {"payload", "digest"}:
         raise ValueError("Invalid passport")
     p = bundle["payload"]
@@ -154,6 +254,8 @@ def validate_passport(bundle):
         fields = {"schema", "assets"}
     elif schema == "cogcontinuum/passport/2":
         fields = {"schema", "assets", "evidence"}
+    elif schema == "cogcontinuum/passport/3":
+        fields = {"schema", "assets", "evidence", "receipts"}
     else:
         raise ValueError("Unsupported passport schema")
     if set(p) != fields or not isinstance(p["assets"], list):
@@ -179,9 +281,12 @@ def validate_passport(bundle):
         revisions[key] = rev
     summary = {"valid": True, "assets": len(revisions), "revisions": len(p["assets"]),
                "authenticity": "not verified; hashes are not signatures"}
-    if schema == "cogcontinuum/passport/2":
+    if schema in ("cogcontinuum/passport/2", "cogcontinuum/passport/3"):
         _validate_evidence(p["evidence"], p["assets"])
         summary["evidence"] = len(p["evidence"])
+    if schema == "cogcontinuum/passport/3":
+        _validate_archived_receipts(p["receipts"], p["assets"])
+        summary["receipts"] = len(p["receipts"])
     return summary
 
 
@@ -200,7 +305,7 @@ def _require_project(conn, project_id):
         raise ValueError("Unknown destination or source project")
 
 
-def passport(store, project_id, *, asset_ids, evidence_ids=None):
+def passport(store, project_id, *, asset_ids, evidence_ids=None, receipt_successors=None):
     """Local host-only export of explicitly selected complete histories.
 
     The calling host must establish user authorization for these IDs and all
@@ -233,6 +338,10 @@ def passport(store, project_id, *, asset_ids, evidence_ids=None):
         if evidence_ids is not None:
             payload["schema"] = "cogcontinuum/passport/2"
             payload["evidence"] = _export_evidence(conn, project_id, assets, evidence_ids)
+        if receipt_successors is not None:
+            payload["schema"] = "cogcontinuum/passport/3"
+            payload.setdefault("evidence", [])
+            payload["receipts"] = _export_receipts(conn, project_id, assets, receipt_successors)
         bundle = {"payload": payload, "digest": digest(payload)}
         validate_passport(bundle)
     return bundle
@@ -318,4 +427,20 @@ def import_passport(store, project_id, bundle, *, expected_digest):
         if "evidence" in snapshot["payload"]:
             summary["evidence_inserted"] = _import_evidence(
                 conn, project_id, items)
+        if "receipts" in snapshot["payload"]:
+            _init_receipt_archive(conn)
+            count = 0
+            for item in snapshot["payload"]["receipts"]:
+                raw = canonical(item)
+                old = conn.execute(
+                    "SELECT payload FROM cognitive_imported_receipts WHERE project_id=? AND digest=?",
+                    (project_id, item["digest"])).fetchone()
+                if old is None:
+                    conn.execute(
+                        "INSERT INTO cognitive_imported_receipts (project_id,digest,payload) VALUES (?,?,?)",
+                        (project_id, item["digest"], raw))
+                    count += 1
+                elif old["payload"] != raw:
+                    raise ValueError("Passport archived receipt conflict")
+            summary["receipts_inserted"] = count
     return {**summary, "inserted": inserted, "unchanged": unchanged}

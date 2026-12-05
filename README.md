@@ -766,6 +766,26 @@ transport these receipts. A history-only import does not attest that a
 reviewed transaction happened at its destination. No remote endpoint,
 network transfer or new permissions are added.
 
+Passport V3 is opt-in: pass `receipt_successors=[exact_successor_ref]`
+to the local `passport()` helper, or repeat `--receipt-successor` on
+the existing interactive export command. All targets, challengers and
+formal preview premises must be in the explicitly selected asset histories;
+the exporter never expands the selection. Selecting a successor includes
+the entire joint receipt, including the original project ID and assessment.
+Review all these fields before authorizing disclosure. Evidence quotations
+remain separately opt-in via `evidence_ids` / `--evidence-id`.
+
+Import validates the original project-bound digest and the receipt against
+the selected exact histories. It atomically saves the imported receipt in
+a separate project-scoped archive; repeated imports are idempotent.
+`recall_imported_receipt(store, project_id, receipt_digest)` returns the
+archived record with scope `imported_history_not_local_review`.
+It never grants review authority or creates a local reviewed-write receipt.
+Imported receipts are not re-exported as local receipts. The original
+project ID is metadata, not authenticated provenance. These checks do not
+replay historical semantic judgments or protect against coordinated
+rewrites of all data and hashes. No new remote endpoint is exposed.
+
 ### Post-revision impact review
 
 After an approved single or joint revision, a trusted local host can call

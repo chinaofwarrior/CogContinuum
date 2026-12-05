@@ -1524,6 +1524,49 @@ def test_reviewed_receipt_atomicity_history_and_isolation(projects):
     # History-only migration must not imply that a reviewed transaction ran locally.
     _import(store, foreign, passport(store, project, asset_ids=ids))
     assert store.recall_revision_receipt(foreign, _exact_ref(by_id["a"])) is None
+    # Explicit receipt scope includes every member and formal premise;
+    # an omitted sibling must not expand the export automatically.
+    from memory_server.cognitive_continuity import recall_imported_receipt
+    with pytest.raises(ValueError):
+        passport(store, project, asset_ids=["a", "a-challenge"],
+                 receipt_successors=[_exact_ref(by_id["a"])])
+    portable = passport(store, project, asset_ids=ids,
+                        receipt_successors=[_exact_ref(i) for i in successors])
+    assert portable["payload"]["schema"] == "cogcontinuum/passport/3"
+    assert len(portable["payload"]["receipts"]) == 1
+    assert "private-unselected" not in canonical(portable)
+    item = portable["payload"]["receipts"][0]
+    assert item["receipt"] == receipt["receipt"]
+    assert item["digest"] == receipt["digest"]
+    assert recall_imported_receipt(store, foreign, item["digest"]) is None
+    # A failed archive insertion rolls back the same batch's new revisions.
+    extra = _put(store, project, "archive-atomic", "Synthetic atomic history")
+    with_extra = passport(store, project, asset_ids=ids + ["archive-atomic"],
+                          receipt_successors=[_exact_ref(by_id["a"])])
+    conn.execute("""CREATE TEMP TRIGGER archive_failure
+        BEFORE INSERT ON cognitive_imported_receipts
+        BEGIN SELECT RAISE(ABORT, 'synthetic archive failure'); END""")
+    try:
+        with pytest.raises(sqlite3.IntegrityError, match="synthetic archive failure"):
+            _import(store, foreign, with_extra)
+    finally:
+        conn.execute("DROP TRIGGER archive_failure")
+    assert store.recall_revision(foreign, _exact_ref(extra)) is None
+    result = _import(store, foreign, portable)
+    assert result["receipts_inserted"] == 1
+    assert _import(store, foreign, portable)["receipts_inserted"] == 0
+    assert recall_imported_receipt(store, foreign, item["digest"]) == {
+        "scope": "imported_history_not_local_review", **item}
+    assert recall_imported_receipt(store, project, item["digest"]) is None
+    assert store.recall_revision_receipt(foreign, _exact_ref(by_id["a"])) is None
+    import copy
+    forged = copy.deepcopy(portable)
+    altered = forged["payload"]["receipts"][0]
+    altered["receipt"]["reviews"].pop()
+    altered["digest"] = digest([altered["source_project"], altered["receipt"]])
+    forged["digest"] = digest(forged["payload"])
+    with pytest.raises(ValueError):
+        _import(store, foreign, forged)
     newer = _put(store, project, "a", "Synthetic later revision", 2)
     assert store.recall_revision_receipt(project, _exact_ref(newer)) is None
     assert store.recall_revision_receipt(project, _exact_ref(by_id["a"])) == receipt
