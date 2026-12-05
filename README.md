@@ -414,7 +414,11 @@ entire stamp batch rather than reporting success. The public response fields
 and trust-score policy remain unchanged. These unkeyed hashes detect
 inconsistency, not deliberate rewriting of both records and hashes, and do not
 authenticate external source contents.
-Passport versions that omit coordinates still do not export them.
+Passport versions that omit coordinates still do not export them. Local coordinates are
+validated for every explicitly selected evidence export and on reuse of an
+existing span during import, even for older envelopes. A damaged local
+location fails the transaction; valid undisclosed coordinates are preserved.
+History-only export remains independent of evidence availability.
 New evidence cannot attach to a structurally invalid legacy source;
 existing records are preserved. An explicitly supplied digest is a declaration,
 not proof that the external source was fetched or authenticated.
