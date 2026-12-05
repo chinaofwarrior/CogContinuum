@@ -775,16 +775,79 @@ class CognitiveStore:
                 conn, project_id, pairs, None, revisions, current, context_refs)
             if baseline is None:
                 return None
-            alternatives = []
-            for proposal in proposals:
-                report = self._assess_joint_logic_snapshot(
-                    conn, project_id, pairs, proposal, revisions, current, context_refs)
-                if report is None or {k: v for k, v in report.items()
-                                      if k != "proposal"} != baseline:
-                    raise CognitiveIntegrityError("Inconsistent revision candidate baseline")
-                alternatives.append(report["proposal"])
+            alternatives = self._compare_formal_candidates_snapshot(
+                conn, project_id, pairs, proposals, revisions, current, context_refs, baseline)
             return {"scope": "local_formal_revision_candidates_only",
                     "baseline": baseline, "alternatives": alternatives}
+
+    def _compare_formal_candidates_snapshot(self, conn, project_id, pairs, proposals,
+                                            revisions, current, context_refs, baseline):
+        alternatives = []
+        for proposal in proposals:
+            report = self._assess_joint_logic_snapshot(
+                conn, project_id, pairs, proposal, revisions, current, context_refs)
+            if report is None or {k: v for k, v in report.items()
+                                  if k != "proposal"} != baseline:
+                raise CognitiveIntegrityError("Inconsistent revision candidate baseline")
+            alternatives.append(report["proposal"])
+        return alternatives
+
+    def generate_formal_revision_candidates(self, project_id, pairs, *, context_refs=()):
+        """Generate bounded counterexample-adoption hypotheses, not truth claims.
+
+        Only explicit, current, evidence-eligible review pairs are considered.
+        Copy the challenger's entire formal rule, including every condition;
+        never invent facts or infer a rule from prose. Each alternative changes
+        one target. No selection, mutation or authorization is performed.
+        """
+        pairs = _joint_review_pairs(pairs)
+        context_refs = _formal_context_refs(context_refs, pairs)
+        self._init()
+        conn = self.db.conn
+        with conn:
+            conn.execute("BEGIN")
+            revisions = {}
+            current = _verified_history(conn, project_id, revision_index=revisions)
+            baseline = self._assess_joint_logic_snapshot(
+                conn, project_id, pairs, None, revisions, current, context_refs)
+            if baseline is None:
+                return None
+            result = {"scope": "local_formal_candidate_generation_only",
+                      "baseline": baseline, "candidates": []}
+            if baseline["status"] != "formal_conflict":
+                return result
+            conflicts = {item["symbol"] for item in baseline["conflicts"]}
+            derived = set(baseline["derived_literals"])
+            challengers = {challenger for _, challenger in pairs}
+            hypotheses = {}
+            for target_ref, challenger_ref in sorted(pairs):
+                if target_ref in challengers:
+                    continue
+                target = _resolve_cognitive_reference(target_ref, revisions)
+                challenger = _resolve_cognitive_reference(challenger_ref, revisions)
+                target_premises, target_literal = _formal_rule(target["statement"])
+                challenge_premises, challenge_literal = _formal_rule(challenger["statement"])
+                opposite = (target_literal[1:] if target_literal.startswith("!")
+                            else "!" + target_literal)
+                if (challenge_literal != opposite
+                        or target_literal.lstrip("!") not in conflicts
+                        or not set(target_premises).issubset(derived)
+                        or not set(challenge_premises).issubset(derived)):
+                    continue
+                key = (target_ref, challenger["statement"])
+                hypotheses.setdefault(key, []).append(challenger_ref)
+            if len(hypotheses) > 8:
+                raise ValueError("More than eight generated candidates; narrow explicit review scope")
+            keys = sorted(hypotheses)
+            proposals = [{target: statement} for target, statement in keys]
+            alternatives = self._compare_formal_candidates_snapshot(
+                conn, project_id, pairs, proposals, revisions, current, context_refs, baseline)
+            result["candidates"] = [
+                {"proposed_statements": proposal, "challenger_refs": hypotheses[key],
+                 "proposal": report}
+                for key, proposal, report in zip(keys, proposals, alternatives)
+            ]
+            return result
 
     @staticmethod
     def _assess_joint_logic_snapshot(conn, project_id, pairs, proposals, revisions, current,

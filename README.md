@@ -658,6 +658,32 @@ No candidate is automatically generated, ranked, selected or applied;
 formal consistency is not evidence truth or semantic quality. No new MCP
 endpoint, permissions, storage, or network operation is introduced.
 
+### Generate bounded formal revision hypotheses
+
+An authorized local host may call
+`store.generate_formal_revision_candidates(project_id, pairs, context_refs=())`.
+The generator considers only the explicit, current, evidence-eligible review
+pairs in the same verified snapshot used for formal evaluation. If both
+rules fire in the baseline and their conclusions are exact signed opposites
+in a derived conflict, it proposes replacing the target's statement with
+the challenger's complete rule (including every condition). Each candidate
+changes only one target; targets also selected as challengers are excluded.
+Identical replacements are deduplicated while retaining all selected
+challenger references. The result contains the unchanged baseline and
+candidates with their proposed mappings, source references and existing
+counterfactual preview reports. The order is deterministic, not a ranking.
+A missing or stale identity returns null; an unassessed or conflict-free
+baseline yields no candidates; more than eight distinct hypotheses is
+rejected rather than silently truncated.
+
+This is a narrow counterexample-adoption hypothesis generator, not natural
+language interpretation, evidence entailment, semantic adjudication or
+proof that a replacement is correct. It may lose useful conclusions or
+leave contradictions; the preview explicitly reports these effects.
+Nothing is written or automatically selected. Any subsequent revision
+requires the existing independent review, explicit authorization and
+write-time revalidation. No new remote endpoint or privileges are granted.
+
 ### Atomic authorized joint revision
 
 A trusted local host that has independently reviewed and explicitly approved

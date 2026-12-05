@@ -1357,6 +1357,67 @@ def test_formal_candidate_comparison_preserves_baseline_and_writer_binding(proje
     assert store.compare_formal_revision_candidates(project, pairs, alternatives) is None
 
 
+def test_generated_formal_candidates_preserve_conditions_and_review_scope(projects):
+    store, project, foreign = projects
+    _, _, evidence = _evidence_fixture(store, project)
+    a, ca, pair_a = _logic_pair(store, project, "a", _logic_statement([], "p"),
+                                _logic_statement(["q"], "!p"), evidence["id"])
+    b, cb, pair_b = _logic_pair(store, project, "b", _logic_statement([], "q"),
+                                _logic_statement([], "!q"), evidence["id"])
+    c, cc, pair_c = _logic_pair(store, project, "c", _logic_statement([], "r"),
+                                _logic_statement([], "s"), evidence["id"])
+    duplicate = store.put(project, "a-second-challenge", "counterexample",
+                          _logic_statement(["q"], "!p"), "Synthetic rationale",
+                          [_exact_ref(a), evidence["id"]])
+    pair_duplicate = (_exact_ref(a), _exact_ref(duplicate))
+    _put(store, project, "private-unselected", _logic_statement([], "!r"))
+    pairs = [pair_a, pair_b, pair_c, pair_duplicate]
+    ids = ["a", "a-challenge", "a-second-challenge", "b", "b-challenge",
+           "c", "c-challenge", "private-unselected"]
+    before = passport(store, project, asset_ids=ids)
+    report = store.generate_formal_revision_candidates(project, pairs)
+    assert report["baseline"] == store.assess_joint_logic(project, pairs)
+    assert len(report["candidates"]) == 2
+    proposals = [{pair_a[0]: _logic_statement(["q"], "!p")},
+                 {pair_b[0]: _logic_statement([], "!q")}]
+    assert [item["proposed_statements"] for item in report["candidates"]] == proposals
+    assert report["candidates"][0]["challenger_refs"] == sorted([pair_a[1], pair_duplicate[1]])
+    assert report["candidates"][1]["challenger_refs"] == [pair_b[1]]
+    expected = store.compare_formal_revision_candidates(project, pairs, proposals)
+    assert [item["proposal"] for item in report["candidates"]] == expected["alternatives"]
+    assert report["candidates"][0]["proposal"]["removed_conflicts"] == ["p"]
+    assert report["candidates"][1]["proposal"]["removed_conflicts"] == ["p", "q"]
+    assert report == store.generate_formal_revision_candidates(project, pairs[::-1])
+    assert "private-unselected" not in str(report)
+    assert store.generate_formal_revision_candidates(project, [pair_a])["candidates"] == []
+    assert store.generate_formal_revision_candidates(foreign, pairs) is None
+    assert passport(store, project, asset_ids=ids) == before
+    _put(store, project, "a", _logic_statement([], "t"), a["revision"])
+    assert store.generate_formal_revision_candidates(project, pairs) is None
+    assert not store.db.conn.in_transaction
+
+
+def test_generated_formal_candidates_fail_closed_on_unsupported_or_excess_scope(projects):
+    store, project, _ = projects
+    _, _, evidence = _evidence_fixture(store, project)
+    _, _, unsupported = _logic_pair(store, project, "unsupported",
+                                     _logic_statement([], "p"), "Synthetic prose",
+                                     evidence["id"])
+    report = store.generate_formal_revision_candidates(project, [unsupported])
+    assert report["baseline"]["status"] == "not_assessed"
+    assert report["candidates"] == []
+    pairs = []
+    for i in range(9):
+        symbol = f"p{i}"
+        _, _, pair = _logic_pair(store, project, f"target-{i}",
+                                  _logic_statement([], symbol),
+                                  _logic_statement([], "!" + symbol), evidence["id"])
+        pairs.append(pair)
+    with pytest.raises(ValueError, match="eight"):
+        store.generate_formal_revision_candidates(project, pairs)
+    assert not store.db.conn.in_transaction
+
+
 def test_formal_revision_preview_requires_baseline_evidence(projects):
     store, project, foreign = projects
     _, _, evidence = _evidence_fixture(store, project)
