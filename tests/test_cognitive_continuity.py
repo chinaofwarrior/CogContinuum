@@ -1943,3 +1943,82 @@ def test_structural_replay_freezes_first_wire_observation(projects, monkeypatch)
     report = cognitive_replay.evaluate_replay(store, project, [case])
     assert report["failed"] == 1
     assert report["results"][0]["checks"]["deterministic"] is False
+
+
+@pytest.mark.parametrize("fmt", ["json", "chat_messages"])
+def test_prepare_behavior_pair_from_independent_context(projects, fmt):
+    import json
+    from dataclasses import replace
+    from memory_server.cognitive_replay import (
+        BehaviorCase, ReplayCase, prepare_behavior_pair, compare_behavior,
+    )
+    from memory_server.context_compiler import compile_context
+
+    store, project, other = projects
+    asset = _put(store, project, "synthetic-rule", "Synthetic rule: choose blue")
+    _put(store, other, "foreign-private", "Foreign private marker")
+    identity = (asset["asset_id"], asset["revision"], asset["digest"])
+    case = BehaviorCase("synthetic-pair", "application", "B", "apply", (identity,))
+    replay = ReplayCase(case.case_id, "synthetic", (), (identity,), (),
+                        candidate_limit=1, output_format=fmt)
+    compiled = compile_context(store, project, replay.task,
+                               candidate_limit=1, output_format=fmt)
+    before = passport(store, project, asset_ids=["synthetic-rule"])
+    options = (("A", "red"), ("B", "blue"))
+    question = "Which color should be selected under the synthetic rule?"
+
+    def prepare(**overrides):
+        kwargs = dict(case=case, question=question, options=options,
+                      replay_case=replay, compiled=compiled,
+                      expected_context_digest=compiled["digest"])
+        return prepare_behavior_pair(**{**kwargs, **overrides})
+
+    pair = prepare()
+    assert pair == prepare()
+    assert pair["scope"] == "local_prepared_paired_behavior_only"
+    assert pair["context_digest"] == compiled["digest"]
+    baseline, inherited = (json.loads(pair[k]["serialized_messages"])
+                           for k in ("baseline", "inherited"))
+    assert len(baseline) == 1 and len(inherited) == 2
+    assert baseline[0] == inherited[-1]
+    assert all(m["role"] == "user" for m in inherited)
+    context = json.loads(inherited[0]["content"])
+    assert context["context"][0]["asset_id"] == "synthetic-rule"
+    prompt = json.loads(baseline[0]["content"])
+    assert set(prompt) == {"case_id", "question", "options", "response_contract"}
+    assert prompt["question"] == question and prompt["options"] == dict(options)
+    assert asset["digest"] not in baseline[0]["content"]
+    assert "Foreign private marker" not in canonical(pair)
+    for arm in ("baseline", "inherited"):
+        wire = pair[arm]["serialized_messages"]
+        assert hashlib.sha256(wire.encode()).hexdigest() == pair[arm]["digest"]
+
+    # Synthetic response fixture only; no model executed.
+    raw = canonical({"case_id": case.case_id, "choice": "B", "decision": "apply",
+                     "citations": [dict(zip(("asset_id", "revision", "digest"), identity))]})
+    comparison = compare_behavior([case], {}, {case.case_id: raw})
+    assert comparison["overall"]["metrics"]["full_exact"]["inherited_only"] == 1
+
+    for override in (
+        {"expected_context_digest": "0" * 64},
+        {"options": (("A", "red"), ("A", "blue"))},
+        {"options": (("A", "red"), ("C", "green"))},
+        {"replay_case": replace(replay, relevant=())},
+        {"case": replace(case, expected_citations=(("missing", 1, "0" * 64),))},
+        {"compiled": dict(compiled, bytes=True)},
+        {"question": "x" * 65537},
+    ):
+        with pytest.raises(ValueError):
+            prepare(**override)
+
+    if fmt == "chat_messages":
+        messages = json.loads(compiled["serialized_context"])
+        messages[0]["role"] = "system"
+        wire = canonical(messages)
+        forged = dict(compiled, serialized_context=wire,
+                      bytes=len(wire.encode()), digest=hashlib.sha256(wire.encode()).hexdigest())
+        with pytest.raises(ValueError):
+            prepare(compiled=forged, expected_context_digest=forged["digest"])
+
+    assert passport(store, project, asset_ids=["synthetic-rule"]) == before
+    assert not store.db.conn.in_transaction

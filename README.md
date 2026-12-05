@@ -315,6 +315,28 @@ provenance and obtaining consent before any disclosure. The comparison does not
 execute either arm or verify those experimental controls; its rates are
 descriptive, not statistical significance or a causal inference.
 
+For a local preflight of paired model requests, call
+`prepare_behavior_pair(case, question, options, replay_case, compiled,
+expected_context_digest=approved_digest)` from `memory_server.cognitive_replay`.
+The host supplies the independently authored structural `ReplayCase` with
+the same case ID, a compiled JSON or chat_messages context, its explicitly
+approved digest, and two to 32 labeled answer options as tuples of
+(label, text). The existing structural replay checks must pass and every
+expected answer citation must be visible in the approved context.
+Both arms use the identical question message, while only the inherited
+arm includes the verified context as user-role data. The response oracle
+is not serialized into either request. Each arm has a frozen serialized
+message list and SHA-256 digest for the host's private experiment log.
+
+This is request preparation, not a model client, proof of consent, or
+verification that an external model ran either request. The host must
+independently approve all content (including the question), keep oracle
+and request logs private, use separate equivalent sessions and obtain any
+required onward disclosure consent before sending. No credential,
+transport, persistence, new permissions or model execution is added.
+Use `compare_behavior` on separately collected raw responses; its
+limitations remain unchanged.
+
 ### Explicit local counterexample revision
 
 Trusted local applications may call
