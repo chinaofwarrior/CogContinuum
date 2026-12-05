@@ -5,6 +5,8 @@ import json
 import re
 from .cognitive_store import CognitiveStore, CognitiveIntegrityError, canonical, _validate_asset_payload, _verified_history, _span_reference, _resolve_evidence
 
+from .steelprint import _LOCATION_FIELDS, _validate_location
+
 CHARTER = (
     ("love", "Respect life and human dignity; avoid harm."),
     ("faith", "Respect the creator's faith in God and love of neighbor; do not impose belief."),
@@ -47,27 +49,6 @@ def _pinned_digests(assets):
             if span is not None:
                 pins.setdefault(key, set()).add((span, source))
     return pins
-
-
-_LOCATION_FIELDS = ("page_number", "paragraph_number", "section_title",
-                    "line_start", "line_end", "char_start", "char_end")
-
-
-def _validate_location(location):
-    if not isinstance(location, dict) or set(location) != set(_LOCATION_FIELDS):
-        raise ValueError("Invalid Passport evidence location fields")
-    if not isinstance(location["section_title"], str):
-        raise ValueError("Invalid Passport evidence section title")
-    for key in _LOCATION_FIELDS:
-        if key == "section_title":
-            continue
-        value = location[key]
-        if value is not None and (type(value) is not int or not 0 <= value <= 2**63 - 1):
-            raise ValueError("Invalid Passport evidence location coordinate")
-    for start, end in (("line_start", "line_end"), ("char_start", "char_end")):
-        if (location[start] is not None and location[end] is not None
-                and location[start] > location[end]):
-            raise ValueError("Invalid Passport evidence location range")
 
 
 def _validate_evidence(items, assets, *, locations=False):
