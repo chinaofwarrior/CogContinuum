@@ -15,7 +15,9 @@ from .db import MemoryDB, _now, _uid
 _WORD_RE = re.compile(r"[A-Za-z0-9_]+", re.UNICODE)
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]+")
 _NUMBER_RE = re.compile(r"[+-]?\d+(?:[.,]\d+)*(?:[eE][+-]?\d+)?%?")
-_SENTENCE_RE = re.compile(r"[^。！？.!?\n]+[。！？.!?]?")
+# A dot between digits belongs to a numeric/version literal, not a sentence.
+# Keep terminal punctuation and real sentence boundaries for claim coverage.
+_SENTENCE_RE = re.compile(r"(?:[^。！？.!?\n]|(?<=\d)\.(?=\d))+[。！？.!?]?")
 _NEGATIONS = {
     "不", "不是", "不能", "没有", "并非", "禁止", "never", "not", "no",
     "cannot", "can't", "mustn't", "without", "disabled", "false",
