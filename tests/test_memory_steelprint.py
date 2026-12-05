@@ -238,6 +238,57 @@ def test_steelprint_rejects_unavailable_evidence(tmp_path, invalid_kind):
     db.close()
 
 
+@pytest.mark.parametrize("defect", ["bad_source_digest", "blank_quote", "binary_locator"])
+def test_steelprint_consumers_reject_nonportable_evidence(tmp_path, defect):
+    db, project, service, source, evidence = _setup(tmp_path)
+    try:
+        pid = project["id"]
+        text = evidence["quoted_text"]
+        a = db.write_memory(project_id=pid, memory_type="fact",
+                            title="Synthetic A", content=text)
+        b = db.write_memory(project_id=pid, memory_type="fact",
+                            title="Synthetic B", content="Synthetic opposite")
+        for memory, value in ((a, "enabled"), (b, "disabled")):
+            service.stamp_memory(memory["id"], [evidence["id"]],
+                                 claim_subject="synthetic feature",
+                                 claim_predicate="state", claim_object=value)
+        assert service.list_conflicts(pid)
+        assert service.get_memory_steelprint(a["id"])["evidence"]
+        assert service.verify_answer(pid, "Authentication?", text,
+            claims=[{"text": text, "evidence_ids": [evidence["id"]]}],
+            )["claims"][0]["support_score"] > 0
+        with db.conn:
+            if defect == "bad_source_digest":
+                db.conn.execute("UPDATE provenance_sources SET content_hash=? WHERE id=?",
+                                ("not-a-digest", source["id"]))
+            elif defect == "blank_quote":
+                import hashlib
+                blank = "   "
+                db.conn.execute("UPDATE evidence_spans SET quoted_text=?,content_hash=? WHERE id=?",
+                                (blank, hashlib.sha256(blank.encode("utf-8")).hexdigest(), evidence["id"]))
+            else:
+                db.conn.execute("UPDATE evidence_spans SET locator=? WHERE id=?",
+                                (b"synthetic binary locator", evidence["id"]))
+        assert service.get_memory_steelprint(a["id"])["evidence"] == []
+        assert service.get_memory_steelprint(b["id"])["evidence"] == []
+        assert service.list_conflicts(pid) == []
+        with pytest.raises(ValueError, match="Evidence unavailable"):
+            service.stamp_memory(a["id"], [evidence["id"]])
+        result = service.verify_answer(pid, "Authentication?", text,
+            claims=[{"text": text, "evidence_ids": [evidence["id"]]}])
+        assert result["status"] == "refused"
+        assert result["claims"][0]["status"] == "unsupported"
+        assert result["claims"][0]["support_score"] == 0.0
+        assert result["citation_coverage"] == 0.0
+        # Invalidating a live view must not erase historical stamps.
+        assert db.conn.execute(
+            "SELECT COUNT(*) FROM memory_steelprints WHERE memory_id IN (?,?)",
+            (a["id"], b["id"])).fetchone()[0] == 2
+        assert not db.conn.in_transaction
+    finally:
+        db.close()
+
+
 def test_legacy_cross_project_stamp_does_not_expose_foreign_quote(tmp_path):
     db, project, service, source, local = _setup(tmp_path)
     foreign_project = db.create_project("synthetic-foreign")["id"]
