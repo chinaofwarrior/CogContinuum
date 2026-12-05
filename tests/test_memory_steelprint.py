@@ -1025,3 +1025,66 @@ def test_evidence_ingestion_rejects_damaged_legacy_source_without_deletion(tmp_p
         assert service._project_evidence(project["id"], evidence["id"])
     finally:
         db.close()
+
+
+@pytest.mark.parametrize("claim", [
+    "The synthetic rate is 0.5%.",
+    "The synthetic sensor reports -1.25 degrees.",
+    "The synthetic threshold is 1.2e-3 units.",
+    "The synthetic protocol uses version 1.2.3.",
+    "合成传感器的读数为3.14。",
+])
+def test_numeric_sentence_boundaries_preserve_supported_claim(tmp_path, claim):
+    db, project, service, source, _ = _setup(tmp_path)
+    try:
+        evidence = service.add_evidence(source["id"], claim)
+        result = service.verify_answer(
+            project["id"], "Synthetic question?", claim,
+            claims=[{"text": claim, "evidence_ids": [evidence["id"]]}],
+            policy="strict",
+        )
+        assert result["status"] == "grounded"
+        assert result["citation_coverage"] == 1.0
+        assert len(result["claims"]) == 1
+        assert result["claims"][0]["support_score"] == 0.8
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("first, second", [
+    ("The synthetic rate is 0.5%.", "A second synthetic assertion is unverified."),
+    ("合成传感器的读数为3.14。", "第二条陈述没有证据。"),
+    ("The synthetic protocol uses version 1.2.3.", "Another assertion is unverified."),
+])
+def test_numeric_sentence_boundaries_do_not_hide_uncited_claim(tmp_path, first, second):
+    db, project, service, source, _ = _setup(tmp_path)
+    try:
+        evidence = service.add_evidence(source["id"], first)
+        result = service.verify_answer(
+            project["id"], "Synthetic question?", first + " " + second,
+            claims=[{"text": first, "evidence_ids": [evidence["id"]]}],
+            policy="strict",
+        )
+        assert result["status"] == "refused"
+        assert result["citation_coverage"] == 0.5
+        assert [claim["text"] for claim in result["claims"]] == [first, second]
+        assert result["claims"][1]["status"] == "unsupported"
+    finally:
+        db.close()
+
+
+def test_decimal_sentence_coverage_does_not_weaken_numeric_support(tmp_path):
+    db, project, service, source, _ = _setup(tmp_path)
+    try:
+        claim = "The synthetic rate is 0.5%."
+        wrong = service.add_evidence(source["id"], "The synthetic rate is 0.6%.")
+        result = service.verify_answer(
+            project["id"], "Synthetic question?", claim,
+            claims=[{"text": claim, "evidence_ids": [wrong["id"]]}],
+            policy="strict",
+        )
+        assert len(result["claims"]) == 1
+        assert result["status"] == "refused"
+        assert result["claims"][0]["support_score"] == 0.0
+    finally:
+        db.close()
