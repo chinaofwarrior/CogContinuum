@@ -251,3 +251,30 @@ def test_archived_receipt_reexport_requires_fresh_consent(local, monkeypatch, ca
     approve(monkeypatch, "export", bundle)
     assert cli.main(args) == 0
     assert json.loads(output.read_text()) == bundle
+
+
+def test_structured_location_cli_requires_fresh_exact_consent(local, monkeypatch, capsys):
+    from memory_server.steelprint import MemorySteelprint
+    path, source, _, _, output = local
+    db = MemoryDB(str(path))
+    try:
+        store = CognitiveStore(db)
+        steel = MemorySteelprint(db)
+        provenance = steel.register_source(source, "synthetic://location-cli", content="Synthetic source")
+        span = steel.add_evidence(provenance["id"], "Synthetic selected quote",
+                                  page_number=3, section_title="Synthetic selected section")
+        store.put(source, "chosen", "method", "Synthetic third", "Example",
+                  ["steelprint:" + span["id"]], 2)
+        selection = dict(asset_ids=["chosen"], evidence_ids=[span["id"]])
+        legacy = passport(store, source, **selection)
+        bundle = passport(store, source, **selection, include_locations=True)
+    finally:
+        db.close()
+    args = export_args(local) + ["--evidence-id", span["id"], "--include-locations"]
+    approve(monkeypatch, "export", legacy)
+    assert cli.main(args) == 1
+    assert not output.exists()
+    assert "Synthetic selected section" in capsys.readouterr().out
+    approve(monkeypatch, "export", bundle)
+    assert cli.main(args) == 0
+    assert json.loads(output.read_text()) == bundle
