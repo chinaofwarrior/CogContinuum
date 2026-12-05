@@ -643,7 +643,8 @@ def test_grounding_failure_rolls_back_answer_claims_and_citations(tmp_path, monk
     with monkeypatch.context() as patch:
         patch.setattr(service, "_verify_claim", fail_on_second)
         with pytest.raises(RuntimeError, match="Synthetic verification failure"):
-            service.verify_answer(pid, "Authentication?", sentence, claims=[claim, claim])
+            service.verify_answer(pid, "Authentication?", sentence + " " + sentence,
+                                  claims=[claim, claim])
     assert calls == 2
     assert not db.conn.in_transaction
     assert counts() == before
@@ -1329,5 +1330,109 @@ def test_revision_bound_legacy_stamp_remains_readable_without_rebinding(tmp_path
         restored = service.stamp_memory(mid, [eid])["evidence"][0]
         assert restored["id"] == stamp["id"]
         assert restored["steelprint_hash"] == legacy
+    finally:
+        db.close()
+
+
+def test_strict_confidence_cannot_be_inflated_by_unrelated_claim_metadata(tmp_path):
+    db, project, service, source, evidence = _setup(tmp_path)
+    try:
+        pid = project["id"]
+        text = "The synthetic sensor reads 5."
+        weak_source = service.register_source(
+            pid, "synthetic://low-trust", content=text, trust_score=0.35)
+        weak = service.add_evidence(weak_source["id"], text)
+        claim = {"text": text, "evidence_ids": [weak["id"]]}
+        unrelated = {"text": evidence["quoted_text"], "evidence_ids": [evidence["id"]]}
+        baseline = service.verify_answer(pid, "Sensor?", text, claims=[claim])
+        padded = service.verify_answer(
+            pid, "Sensor?", text, claims=[unrelated, claim, unrelated, unrelated])
+        assert baseline["claims"][0]["status"] == "supported"
+        assert baseline["confidence"] == 0.6425
+        assert baseline["status"] == padded["status"] == "refused"
+        assert baseline["confidence"] == padded["confidence"]
+        assert padded["verification"]["factual_claims"] == 1
+        assert [c["text"] for c in padded["claims"]] == [text]
+        assert padded["claims"][0]["evidence_ids"] == [weak["id"]]
+    finally:
+        db.close()
+
+
+def test_strict_duplicate_metadata_does_not_reweight_answer_sentences(tmp_path):
+    db, project, service, source, evidence = _setup(tmp_path)
+    try:
+        pid = project["id"]
+        text = "The synthetic sensor reads 5."
+        weak_source = service.register_source(
+            pid, "synthetic://low-trust", content=text, trust_score=0.35)
+        weak = service.add_evidence(weak_source["id"], text)
+        low = {"text": text, "evidence_ids": [weak["id"]]}
+        high = {"text": evidence["quoted_text"], "evidence_ids": [evidence["id"]]}
+        answer = text + " " + high["text"]
+        baseline = service.verify_answer(
+            pid, "Synthetic?", answer, claims=[low, high], min_confidence=0.8)
+        padded = service.verify_answer(
+            pid, "Synthetic?", answer, claims=[high, high, high, low],
+            min_confidence=0.8)
+        assert baseline["status"] == padded["status"] == "refused"
+        assert baseline["confidence"] == padded["confidence"] == round(0.45 + 0.55 * ((0.35 + 0.8) / 2), 4)
+        assert padded["verification"]["factual_claims"] == 2
+        assert [c["text"] for c in padded["claims"]] == [text, high["text"]]
+        assert [c["sentence_index"] for c in padded["claims"]] == [0, 1]
+    finally:
+        db.close()
+
+
+def test_strict_duplicate_metadata_keeps_opposing_citations(tmp_path):
+    db, project, service, source, evidence = _setup(tmp_path)
+    try:
+        pid = project["id"]
+        text = evidence["quoted_text"]
+        opposing = service.add_evidence(
+            source["id"], "The API does not require authentication for every request.")
+        claims = [{"text": text, "evidence_ids": [evidence["id"]]},
+                  {"text": text, "evidence_ids": [opposing["id"]]}]
+        result = service.verify_answer(pid, "Authentication?", text, claims=claims)
+        assert result["status"] == "refused"
+        assert len(result["claims"]) == 1
+        assert result["claims"][0]["status"] == "contradicted"
+        assert result["claims"][0]["evidence_ids"] == [evidence["id"], opposing["id"]]
+        assert result["verification"]["factual_claims"] == 1
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("answer", ["", "   ", "..."])
+def test_strict_empty_answer_never_counts_as_grounded(tmp_path, answer):
+    db, project, service, source, evidence = _setup(tmp_path)
+    try:
+        pid = project["id"]
+        for claims in (None, [{"text": evidence["quoted_text"],
+                               "evidence_ids": [evidence["id"]]}]):
+            result = service.verify_answer(
+                pid, "Synthetic?", answer, claims=claims,
+                min_coverage=0.0, min_confidence=0.0)
+            assert result["status"] == "refused"
+            assert not result["allowed"]
+            assert result["confidence"] == result["citation_coverage"] == 0.0
+            assert result["claims"] == []
+            assert result["verification"]["mean_support"] == 0.0
+    finally:
+        db.close()
+
+
+def test_strict_claim_mapping_does_not_casefold_unit_symbols(tmp_path):
+    db, project, service, source, evidence = _setup(tmp_path)
+    try:
+        pid = project["id"]
+        quote = "The synthetic output is 5 mW."
+        span = service.add_evidence(source["id"], quote)
+        result = service.verify_answer(
+            pid, "Output?", "The synthetic output is 5 MW.",
+            claims=[{"text": quote, "evidence_ids": [span["id"]]}])
+        assert result["status"] == "refused"
+        assert result["claims"][0]["text"] == "The synthetic output is 5 MW."
+        assert result["claims"][0]["evidence_ids"] == []
+        assert result["citation_coverage"] == 0.0
     finally:
         db.close()
