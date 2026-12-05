@@ -166,6 +166,39 @@ def test_explicit_evidence_roundtrip_into_separate_database(projects, tmp_path):
         dest.close()
 
 
+
+@pytest.mark.parametrize("defect", ["bad_source_digest", "blank_quote", "binary_locator"])
+def test_recall_rejects_nonportable_registered_evidence(projects, defect):
+    store, source, target = projects
+    _, provenance, evidence = _evidence_fixture(store, source)
+    ref = "steelprint:" + evidence["id"]
+    bundle = passport(store, source, asset_ids=["with-evidence"])
+    asset = bundle["payload"]["assets"][0]
+    exact = _exact_ref(asset)
+    assert store.recall_revision(source, exact)["asset"]["evidence_details"][0]["status"] == "registered_local_span"
+    with store.db.conn:
+        if defect == "bad_source_digest":
+            store.db.conn.execute("UPDATE provenance_sources SET content_hash=? WHERE id=?",
+                                  ("not-a-digest", provenance["id"]))
+        elif defect == "blank_quote":
+            blank = "   "
+            store.db.conn.execute("UPDATE evidence_spans SET quoted_text=?,content_hash=? WHERE id=?",
+                                  (blank, hashlib.sha256(blank.encode("utf-8")).hexdigest(), evidence["id"]))
+        else:
+            store.db.conn.execute("UPDATE evidence_spans SET locator=? WHERE id=?",
+                                  (b"synthetic binary locator", evidence["id"]))
+    expected = {"reference": ref, "status": "integrity_mismatch"}
+    assert store.recall_revision(source, exact)["asset"]["evidence_details"] == [expected]
+    assert store.recall(source, "with-evidence")["context"][0]["evidence_details"] == [expected]
+    with pytest.raises(ValueError):
+        passport(store, source, asset_ids=["with-evidence"], evidence_ids=[evidence["id"]])
+    assert passport(store, source, asset_ids=["with-evidence"]) == bundle
+    _import(store, target, bundle)
+    assert store.recall_revision(target, exact)["asset"]["evidence_details"] == [
+        {"reference": ref, "status": "unresolved"}]
+    assert not store.db.conn.in_transaction
+
+
 def test_evidence_scope_and_atomic_collision(projects):
     store, source, target = projects
     steel, provenance, evidence = _evidence_fixture(store, source)

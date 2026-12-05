@@ -388,6 +388,9 @@ references, now pinned as
 The existing revision digest covers both pins. Recall reports
 `integrity_mismatch` if a registered span or source no longer matches
 the reviewed digests, even if the replacement quote's own hash is valid.
+Plain and pinned references also fail closed for blank quotations, malformed
+SHA-256 source digests, or non-text source/locator metadata. Invalid local
+rows are not returned as registered evidence; their contents are withheld.
 A missing or foreign span remains unresolved. Passport v1 retains the
 pins without transferring the evidence. For v2, selected evidence must
 match every pin for that ID in the exported histories; conflicting
