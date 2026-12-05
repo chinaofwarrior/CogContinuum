@@ -747,8 +747,13 @@ An authorized local host can call
 historical successor reference. It returns the receipt and its
 project-bound SHA-256 digest, checking canonical serialization, exact
 historical identities and the matching receipt rows for all successors in
-the batch. Every successor in a joint batch resolves to the same receipt,
-including after a later ordinary revision. The host must be authorized
+the batch. Recall also checks the historical challenger-to-predecessor
+links, exact reviewed evidence pins against the successor, and the formal
+preview's selected identities and replacement statement digests. These
+checks do not require evidence to remain registered locally, do not
+replay the historical formal closure, and cannot authenticate a coordinated
+rewrite of the entire history. Every successor in a joint batch resolves
+to the same receipt, including after a later ordinary revision. The host must be authorized
 to disclose the entire joint scope; this is not an asset-level permission
 filter, proof of actual consent, or semantic adjudication. Hashes are
 integrity checks, not signatures or authentication of the original reviewer.
