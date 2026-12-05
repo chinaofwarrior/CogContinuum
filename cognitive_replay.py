@@ -296,6 +296,7 @@ def _projection_checks(data, result, case, assets, notices):
         and data["candidate_limit"] == case.candidate_limit
         and type(data["omitted_due_to_budget"]) is int
         and 0 <= data["omitted_due_to_budget"] <= case.candidate_limit - len(data["context"])
+        and type(result["omitted_due_to_budget"]) is int
         and data["omitted_due_to_budget"] == result["omitted_due_to_budget"]
     )
     lineage_shape = True
@@ -406,13 +407,22 @@ def _evaluate_case(store, project_id, case):
     # Compilation failures are operational failures, not malformed wire
     # outputs. Keep both compiler calls outside the decoding exception guard.
     try:
+        # Freeze the first wire observation before a second compiler call
+        # can mutate a reused response object. JSON also distinguishes bools
+        # from integers, unlike Python dictionary equality.
+        observed = json.dumps(result, sort_keys=True, allow_nan=False)
         report = _evaluate_compiled(result, case)
     except (KeyError, IndexError, TypeError, ValueError, AttributeError, RecursionError, OverflowError):
         # Never echo malformed content or exception text into a replay report.
         return {"case_id": case.case_id, "passed": False, "refusal": None,
                 "checks": {"compiled_output_valid": False}}
     if "deterministic" not in report["checks"] and "context" in report:
-        report["checks"]["deterministic"] = result == compile_context(store, project_id, case.task, **kwargs)
+        repeated = compile_context(store, project_id, case.task, **kwargs)
+        try:
+            report["checks"]["deterministic"] = (
+                observed == json.dumps(repeated, sort_keys=True, allow_nan=False))
+        except (TypeError, ValueError, RecursionError, OverflowError):
+            report["checks"]["deterministic"] = False
         report["passed"] = all(report["checks"].values())
     return report
 
@@ -477,7 +487,8 @@ def _evaluate_compiled(result, case):
         "asset_digests": all(_asset_digest_matches(a) for a in all_assets),
         "charter_exact": data["charter"] == charter(),
         "format_and_schema": format_valid and schema_valid,
-        "byte_budget_and_digest": len(raw) == result["bytes"] <= case.max_bytes
+        "byte_budget_and_digest": type(result["bytes"]) is int
+                                  and len(raw) == result["bytes"] <= case.max_bytes
                                   and hashlib.sha256(raw).hexdigest() == result["digest"],
         **_evidence_checks(all_assets, case.evidence),
         **_projection_checks(data, result, case, all_assets, notices),
