@@ -781,8 +781,19 @@ a separate project-scoped archive; repeated imports are idempotent.
 `recall_imported_receipt(store, project_id, receipt_digest)` returns the
 archived record with scope `imported_history_not_local_review`.
 It never grants review authority or creates a local reviewed-write receipt.
-Imported receipts are not re-exported as local receipts. The original
-project ID is metadata, not authenticated provenance. These checks do not
+Imported receipts are not re-exported as local receipts. A subsequent
+transfer requires an explicit, fresh selection of the archived digest:
+`passport(..., imported_receipt_digests=[receipt_digest])` or repeat
+`--imported-receipt-digest` on the existing interactive export command.
+The exporter re-verifies the archived envelope against the newly selected
+complete histories in the same transaction. It preserves the original
+project ID, payload and digest, never changes a remote historical review
+into a local one, and does not implicitly select associated evidence.
+Local and archived selections may be combined; identical receipts are
+deduplicated, and the final 128-receipt bound still applies. Missing,
+foreign, incomplete or damaged selections fail closed. Every hop requires
+fresh authorization. The original project ID is metadata, not authenticated
+provenance. These checks do not
 replay historical semantic judgments or protect against coordinated
 rewrites of all data and hashes. No new remote endpoint is exposed.
 

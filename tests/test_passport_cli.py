@@ -211,3 +211,43 @@ def test_explicit_evidence_is_previewed_and_requires_exact_consent(local, monkey
     approve(monkeypatch, "export", bundle)
     assert cli.main(args) == 0
     assert json.loads(output.read_text()) == bundle
+
+
+def test_archived_receipt_reexport_requires_fresh_consent(local, monkeypatch, capsys):
+    from memory_server.cognitive_continuity import import_passport
+    from memory_server.steelprint import MemorySteelprint
+
+    path, source, target, _, output = local
+    db = MemoryDB(str(path))
+    try:
+        store = CognitiveStore(db)
+        steel = MemorySteelprint(db)
+        provenance = steel.register_source(source, "synthetic://receipt", content="Synthetic source")
+        span = steel.add_evidence(provenance["id"], "Synthetic review evidence")
+        original = store.put(source, "reviewed", "method", "Synthetic original",
+                             "Example", ["reference"])
+        exact = lambda i: "cognitive:{asset_id}@{revision}:{digest}".format(**i)
+        challenge = store.put(source, "challenge", "counterexample", "Synthetic counterexample",
+                              "Example", [exact(original), span["id"]])
+        review, = store.prepare_joint_review(source, [(exact(original), exact(challenge))])["reviews"]
+        successor, = store.revise_joint_counterexamples(source, [
+            dict(target=original, challenger=challenge, statement="Synthetic revised",
+                 rationale="Explicit synthetic review", reviewed_evidence=review["eligible_evidence"])])
+        bundle = passport(store, source, asset_ids=["reviewed", "challenge"],
+                          receipt_successors=[exact(successor)])
+        import_passport(store, target, bundle, expected_digest=bundle["digest"])
+        receipt_digest = bundle["payload"]["receipts"][0]["digest"]
+    finally:
+        db.close()
+    args = ["--db", str(path), "export", "--project-id", target,
+            "--asset-id", "reviewed", "--asset-id", "challenge", "--file", str(output),
+            "--imported-receipt-digest", receipt_digest]
+    monkeypatch.setattr("builtins.input", lambda _: "yes")
+    assert cli.main(args) == 1
+    assert not output.exists()
+    preview = capsys.readouterr().out
+    assert receipt_digest in preview and source in preview
+    assert "Synthetic review evidence" not in preview
+    approve(monkeypatch, "export", bundle)
+    assert cli.main(args) == 0
+    assert json.loads(output.read_text()) == bundle

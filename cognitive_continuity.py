@@ -216,6 +216,42 @@ def _init_receipt_archive(conn):
         PRIMARY KEY(project_id, digest))""")
 
 
+def _load_archived_receipt(conn, project_id, receipt_digest, index):
+    row = conn.execute(
+        "SELECT payload FROM cognitive_imported_receipts WHERE project_id=? AND digest=?",
+        (project_id, receipt_digest)).fetchone()
+    if row is None:
+        return None
+    try:
+        item = json.loads(row["payload"])
+        if canonical(item) != row["payload"] or item["digest"] != receipt_digest:
+            raise ValueError("Invalid archive row")
+        _validate_archived_receipt(item, index)
+    except (ValueError, TypeError, KeyError, AttributeError, UnicodeError, RecursionError):
+        raise CognitiveIntegrityError("Imported receipt integrity check failed") from None
+    return item
+
+
+def _export_archived_receipts(conn, project_id, assets, receipt_digests):
+    if (not isinstance(receipt_digests, (list, tuple))
+            or not 1 <= len(receipt_digests) <= 128
+            or not all(isinstance(key, str) and re.fullmatch(r"[0-9a-f]{64}", key)
+                       for key in receipt_digests)
+            or len(set(receipt_digests)) != len(receipt_digests)):
+        raise ValueError("Explicit unique imported receipt digest selection required")
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                        "AND name='cognitive_imported_receipts'").fetchone():
+        raise ValueError("Selected imported receipt unavailable")
+    index = _receipt_index(assets)
+    items = []
+    for key in sorted(receipt_digests):
+        item = _load_archived_receipt(conn, project_id, key, index)
+        if item is None:
+            raise ValueError("Selected imported receipt unavailable")
+        items.append(item)
+    return items
+
+
 def recall_imported_receipt(store, project_id, receipt_digest):
     """Local host-only recall of an imported record, never a local review."""
     if not isinstance(receipt_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", receipt_digest):
@@ -232,13 +268,7 @@ def recall_imported_receipt(store, project_id, receipt_digest):
             return None
         index = {}
         _verified_history(conn, project_id, revision_index=index)
-        try:
-            item = json.loads(row["payload"])
-            if canonical(item) != row["payload"] or item["digest"] != receipt_digest:
-                raise ValueError("Invalid archive row")
-            _validate_archived_receipt(item, index)
-        except (ValueError, TypeError, KeyError, AttributeError, UnicodeError, RecursionError):
-            raise CognitiveIntegrityError("Imported receipt integrity check failed") from None
+        item = _load_archived_receipt(conn, project_id, receipt_digest, index)
         return {"scope": "imported_history_not_local_review", **item}
 
 
@@ -305,7 +335,8 @@ def _require_project(conn, project_id):
         raise ValueError("Unknown destination or source project")
 
 
-def passport(store, project_id, *, asset_ids, evidence_ids=None, receipt_successors=None):
+def passport(store, project_id, *, asset_ids, evidence_ids=None, receipt_successors=None,
+             imported_receipt_digests=None):
     """Local host-only export of explicitly selected complete histories.
 
     The calling host must establish user authorization for these IDs and all
@@ -338,10 +369,18 @@ def passport(store, project_id, *, asset_ids, evidence_ids=None, receipt_success
         if evidence_ids is not None:
             payload["schema"] = "cogcontinuum/passport/2"
             payload["evidence"] = _export_evidence(conn, project_id, assets, evidence_ids)
-        if receipt_successors is not None:
+        if receipt_successors is not None or imported_receipt_digests is not None:
             payload["schema"] = "cogcontinuum/passport/3"
             payload.setdefault("evidence", [])
-            payload["receipts"] = _export_receipts(conn, project_id, assets, receipt_successors)
+            receipts = {}
+            if receipt_successors is not None:
+                for item in _export_receipts(conn, project_id, assets, receipt_successors):
+                    receipts[item["digest"]] = item
+            if imported_receipt_digests is not None:
+                for item in _export_archived_receipts(conn, project_id, assets, imported_receipt_digests):
+                    if receipts.setdefault(item["digest"], item) != item:
+                        raise ValueError("Conflicting receipt selection")
+            payload["receipts"] = [receipts[key] for key in sorted(receipts)]
         bundle = {"payload": payload, "digest": digest(payload)}
         validate_passport(bundle)
     return bundle

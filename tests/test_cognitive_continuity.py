@@ -1559,6 +1559,55 @@ def test_reviewed_receipt_atomicity_history_and_isolation(projects):
         "scope": "imported_history_not_local_review", **item}
     assert recall_imported_receipt(store, project, item["digest"]) is None
     assert store.recall_revision_receipt(foreign, _exact_ref(by_id["a"])) is None
+    # Archive export is a fresh, explicit selection, not an implicit grant.
+    assert "receipts" not in passport(store, foreign, asset_ids=ids)["payload"]
+    for invalid in ([], [item["digest"]] * 2, ["0" * 64], [None], item["digest"]):
+        with pytest.raises(ValueError):
+            passport(store, foreign, asset_ids=ids, imported_receipt_digests=invalid)
+    with pytest.raises(ValueError):
+        passport(store, project, asset_ids=ids, imported_receipt_digests=[item["digest"]])
+    with pytest.raises(ValueError):
+        passport(store, foreign, asset_ids=ids, receipt_successors=[_exact_ref(by_id["a"])])
+    with pytest.raises((ValueError, CognitiveIntegrityError)):
+        passport(store, foreign, asset_ids=["a", "a-challenge"],
+                 imported_receipt_digests=[item["digest"]])
+    _put(store, foreign, "private-archive-unselected")
+    forwarded = passport(store, foreign, asset_ids=ids,
+                         imported_receipt_digests=[item["digest"]])
+    assert forwarded == portable
+    assert "private-archive-unselected" not in canonical(forwarded)
+    # Third independent database: preserve original origin/digest and avoid
+    # creating local review authority after any number of transfers.
+    destination = MemoryDB(":memory:")
+    try:
+        third = destination.create_project("synthetic-third")["id"]
+        third_store = CognitiveStore(destination)
+        assert _import(third_store, third, forwarded)["receipts_inserted"] == 1
+        assert _import(third_store, third, forwarded)["receipts_inserted"] == 0
+        assert recall_imported_receipt(third_store, third, item["digest"]) == {
+            "scope": "imported_history_not_local_review", **item}
+        assert third_store.recall_revision_receipt(third, _exact_ref(by_id["a"])) is None
+        assert passport(third_store, third, asset_ids=ids,
+                        imported_receipt_digests=[item["digest"]]) == portable
+    finally:
+        destination.close()
+    # Combining local and archived selections of the identical original
+    # receipt yields a single envelope and does not rewrite provenance.
+    assert _import(store, project, forwarded)["receipts_inserted"] == 1
+    assert passport(store, project, asset_ids=ids,
+                    receipt_successors=[_exact_ref(by_id["a"])],
+                    imported_receipt_digests=[item["digest"]]) == portable
+    with conn:
+        conn.execute("UPDATE cognitive_imported_receipts SET payload=? WHERE project_id=? AND digest=?",
+                     ("{}", foreign, item["digest"]))
+    with pytest.raises(CognitiveIntegrityError, match="Imported receipt integrity"):
+        passport(store, foreign, asset_ids=ids, imported_receipt_digests=[item["digest"]])
+    assert not conn.in_transaction
+    with conn:
+        conn.execute("UPDATE cognitive_imported_receipts SET payload=? WHERE project_id=? AND digest=?",
+                     (canonical(item), foreign, item["digest"]))
+    assert passport(store, foreign, asset_ids=ids,
+                    imported_receipt_digests=[item["digest"]]) == portable
     import copy
     forged = copy.deepcopy(portable)
     altered = forged["payload"]["receipts"][0]
