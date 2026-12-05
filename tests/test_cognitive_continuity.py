@@ -1470,6 +1470,72 @@ def test_generated_joint_candidates_are_opt_in_and_bind_atomic_write(projects):
     assert store.generate_formal_revision_candidates(project, pairs, include_joint=True) is None
 
 
+def test_reviewed_receipt_atomicity_history_and_isolation(projects):
+    import sqlite3
+    from memory_server.cognitive_store import CognitiveIntegrityError
+
+    store, project, foreign = projects
+    _, _, evidence = _evidence_fixture(store, project)
+    a, ca, pair_a = _logic_pair(store, project, "a", _logic_statement([], "p"),
+                                _logic_statement([], "!p"), evidence["id"])
+    b, cb, pair_b = _logic_pair(store, project, "b", _logic_statement([], "q"),
+                                _logic_statement([], "!q"), evidence["id"])
+    _put(store, project, "private-unselected", "Synthetic unselected")
+    pairs = [pair_a, pair_b]
+    proposed = {pair_a[0]: _logic_statement([], "!p"),
+                pair_b[0]: _logic_statement([], "!q")}
+    assessment = store.assess_joint_logic(project, pairs, proposed_statements=proposed)
+    binding = {"pairs": pairs, "digest": assessment["proposal"]["preview_digest"]}
+    approved = [
+        dict(target=item["target"], challenger=item["challenger"],
+             statement=proposed[_exact_ref(item["target"])],
+             rationale="Synthetic explicit review",
+             reviewed_evidence=item["eligible_evidence"])
+        for item in store.prepare_joint_review(project, pairs)["reviews"]
+    ]
+    conn = store.db.conn
+    ids = ["a", "a-challenge", "b", "b-challenge"]
+    before = passport(store, project, asset_ids=ids)
+    assert store.recall_revision_receipt(project, _exact_ref(a)) is None
+    conn.execute("""CREATE TEMP TRIGGER receipt_failure
+        BEFORE INSERT ON cognitive_revision_receipts WHEN NEW.asset_id = 'b'
+        BEGIN SELECT RAISE(ABORT, 'synthetic receipt failure'); END""")
+    try:
+        with pytest.raises(sqlite3.IntegrityError, match="synthetic receipt failure"):
+            store.revise_joint_counterexamples(project, approved, logic_preview=binding)
+    finally:
+        conn.execute("DROP TRIGGER receipt_failure")
+    assert passport(store, project, asset_ids=ids) == before
+    assert conn.execute("SELECT COUNT(*) FROM cognitive_revision_receipts").fetchone()[0] == 0
+    successors = store.revise_joint_counterexamples(project, approved, logic_preview=binding)
+    by_id = {i["asset_id"]: i for i in successors}
+    receipt = store.recall_revision_receipt(project, _exact_ref(by_id["a"]))
+    assert receipt == store.recall_revision_receipt(project, _exact_ref(by_id["b"]))
+    assert receipt["receipt"]["formal_preview"]["assessment"] == assessment
+    assert receipt["receipt"]["reviews"] == [
+        {"target": item["target"], "successor": by_id[item["target"]["asset_id"]],
+         "challenges": [{"challenger": item["challenger"],
+                         "reviewed_evidence": item["reviewed_evidence"]}]}
+        for item in approved
+    ]
+    assert "private-unselected" not in str(receipt)
+    assert store.recall_revision_receipt(foreign, _exact_ref(by_id["a"])) is None
+    assert store.recall_revision_receipt(project, _exact_ref(by_id["a"])[:-64] + "0" * 64) is None
+    # History-only migration must not imply that a reviewed transaction ran locally.
+    _import(store, foreign, passport(store, project, asset_ids=ids))
+    assert store.recall_revision_receipt(foreign, _exact_ref(by_id["a"])) is None
+    newer = _put(store, project, "a", "Synthetic later revision", 2)
+    assert store.recall_revision_receipt(project, _exact_ref(newer)) is None
+    assert store.recall_revision_receipt(project, _exact_ref(by_id["a"])) == receipt
+    with conn:
+        conn.execute("UPDATE cognitive_revision_receipts SET digest=? WHERE project_id=? AND asset_id='b'",
+                     ("0" * 64, project))
+    for identity in successors:
+        with pytest.raises(CognitiveIntegrityError, match="receipt integrity"):
+            store.recall_revision_receipt(project, _exact_ref(identity))
+    assert not conn.in_transaction
+
+
 def test_generated_joint_candidate_bound_rejects_before_preview(projects, monkeypatch):
     store, project, _ = projects
     _, _, evidence = _evidence_fixture(store, project)
