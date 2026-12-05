@@ -1175,3 +1175,30 @@ def test_lexical_grounding_is_sentence_scoped(
         assert service.get_evidence(evidence["id"])["quoted_text"] == quote
     finally:
         db.close()
+
+
+@pytest.mark.parametrize("location", [
+    {"page_number": True}, {"paragraph_number": 1.5},
+    {"line_start": "3"}, {"line_end": -1},
+    {"char_end": 2**63}, {"section_title": b"invalid"},
+    {"section_title": None}, {"line_start": 4, "line_end": 3},
+    {"char_start": 4, "char_end": 3},
+])
+def test_location_ingestion_rejects_invalid_values_before_sqlite(tmp_path, location):
+    db, project, service, source, _ = _setup(tmp_path)
+    try:
+        before = db.conn.execute("SELECT COUNT(*) FROM evidence_spans").fetchone()[0]
+        with pytest.raises(ValueError, match="location|section title"):
+            service.add_evidence(source["id"], "Synthetic invalid location", **location)
+        assert db.conn.execute("SELECT COUNT(*) FROM evidence_spans").fetchone()[0] == before
+        assert not db.conn.in_transaction
+        valid = service.add_evidence(source["id"], "Synthetic valid location",
+                                     page_number=0, paragraph_number=None,
+                                     section_title="Synthetic section",
+                                     line_start=0, line_end=0,
+                                     char_start=0, char_end=2**63 - 1)
+        assert valid["page_number"] == 0
+        assert valid["paragraph_number"] is None
+        assert valid["char_end"] == 2**63 - 1
+    finally:
+        db.close()
