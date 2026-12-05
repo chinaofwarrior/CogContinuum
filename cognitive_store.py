@@ -141,10 +141,18 @@ def _resolve_evidence(conn, project_id, refs):
         if row is None:
             results.append({"reference": ref, "status": "unresolved"})
             continue
-        if not isinstance(row["quoted_text"], str):
+        # Keep recall, context compilation and review on the same evidence
+        # integrity boundary as Passport. A hash-consistent blank quote or a
+        # malformed source digest is not a usable registered span.
+        quote, source_digest = row["quoted_text"], row["source_content_hash"]
+        if (not isinstance(quote, str) or not quote.strip()
+                or not isinstance(source_digest, str)
+                or re.fullmatch(r"[0-9a-f]{64}", source_digest) is None
+                or not all(isinstance(row[key], str)
+                           for key in ("source_id", "uri", "version", "locator"))):
             results.append({"reference": ref, "status": "integrity_mismatch"})
             continue
-        actual = hashlib.sha256(row["quoted_text"].encode("utf-8")).hexdigest()
+        actual = hashlib.sha256(quote.encode("utf-8")).hexdigest()
         if (actual != row["content_hash"]
                 or (expected_span is not None
                     and (actual != expected_span
