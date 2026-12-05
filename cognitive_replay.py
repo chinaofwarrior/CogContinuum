@@ -793,6 +793,71 @@ def compare_behavior(cases, baseline_responses, inherited_responses):
             "overall": overall, "dimensions": dimensions}
 
 
+def compare_bound_behavior(cases, approved_request_digests,
+                           baseline_observations, inherited_observations):
+    """Score host-supplied observations bound to independently pinned requests.
+
+    Pin each arm's digest from prepare_behavior_pair before execution in
+    trusted local storage. Observations contain request_digest and response.
+    A missing or mismatched binding fails that arm, without removing a case
+    from the denominator. Digests are not evidence of provider execution,
+    consent, session isolation or truthful observation metadata.
+    """
+    cases = tuple(cases)
+    ids = set()
+    for case in cases:
+        _behavior_oracle(case)
+        if case.case_id in ids:
+            raise ValueError("Duplicate behavior case identity")
+        ids.add(case.case_id)
+    if (not ids or not isinstance(approved_request_digests, dict)
+            or set(approved_request_digests) != ids):
+        raise ValueError("Invalid approved request scope")
+    pins = {}
+    seen = set()
+    for case_id in ids:
+        pair = approved_request_digests[case_id]
+        if not isinstance(pair, dict) or set(pair) != {"baseline", "inherited"}:
+            raise ValueError("Invalid approved request pair")
+        for arm in ("baseline", "inherited"):
+            digest = pair[arm]
+            if (not isinstance(digest, str)
+                    or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+                    or digest in seen):
+                raise ValueError("Invalid or reused approved request digest")
+            seen.add(digest)
+            pins[case_id, arm] = digest
+
+    def collect(arm, observations):
+        if not isinstance(observations, dict) or set(observations) - ids:
+            raise ValueError("Unexpected behavior observation scope")
+        responses = {}
+        counts = {"bound": 0, "missing": 0, "invalid_binding": 0}
+        for case in cases:
+            key = case.case_id
+            if key not in observations:
+                counts["missing"] += 1
+                continue
+            observation = observations[key]
+            if (not isinstance(observation, dict)
+                    or set(observation) != {"request_digest", "response"}
+                    or not isinstance(observation["request_digest"], str)
+                    or observation["request_digest"] != pins[key, arm]):
+                counts["invalid_binding"] += 1
+                continue
+            counts["bound"] += 1
+            responses[key] = observation["response"]
+        return responses, counts
+
+    baseline, baseline_counts = collect("baseline", baseline_observations)
+    inherited, inherited_counts = collect("inherited", inherited_observations)
+    report = compare_behavior(cases, baseline, inherited)
+    report["scope"] = "local_request_bound_paired_behavior_only"
+    report["request_bindings"] = {"baseline": baseline_counts,
+                                  "inherited": inherited_counts}
+    return report
+
+
 @dataclass(frozen=True)
 class FormalReplayCase:
     """Independent full-report oracle for explicitly scoped local inference."""

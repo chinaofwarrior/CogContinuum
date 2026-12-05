@@ -335,7 +335,19 @@ and request logs private, use separate equivalent sessions and obtain any
 required onward disclosure consent before sending. No credential,
 transport, persistence, new permissions or model execution is added.
 Use `compare_behavior` on separately collected raw responses; its
-limitations remain unchanged.
+limitations remain unchanged. For request-bound scoring, independently pin
+each prepared arm's digest in trusted private storage before execution and
+call `compare_bound_behavior(cases, approved_request_digests,
+baseline_observations, inherited_observations)`. Pins are indexed by case ID
+then arm (baseline/inherited); each observation is indexed by case ID and
+contains exactly `request_digest` and `response` (raw JSON). Missing or
+mismatched bindings fail that arm while retaining every scheduled case in
+the denominator. Binding counts distinguish missing, mismatched and bound
+observations; a bound response can still be invalid or incorrect. The
+report contains no request digests or raw answers. This verifies supplied
+metadata against trusted pins, not provider authenticity, actual execution,
+session isolation, or consent. The host remains responsible for those
+controls and private storage; no transport or persistence is added.
 
 ### Explicit local counterexample revision
 

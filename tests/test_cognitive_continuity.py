@@ -1999,6 +1999,34 @@ def test_prepare_behavior_pair_from_independent_context(projects, fmt):
     comparison = compare_behavior([case], {}, {case.case_id: raw})
     assert comparison["overall"]["metrics"]["full_exact"]["inherited_only"] == 1
 
+    from memory_server.cognitive_replay import compare_bound_behavior
+    pins = {case.case_id: {arm: pair[arm]["digest"]
+                           for arm in ("baseline", "inherited")}}
+    observation = {"request_digest": pair["inherited"]["digest"], "response": raw}
+    result = compare_bound_behavior([case], pins, {}, {case.case_id: observation})
+    assert result["overall"] == comparison["overall"]
+    assert result["request_bindings"] == {
+        "baseline": {"bound": 0, "missing": 1, "invalid_binding": 0},
+        "inherited": {"bound": 1, "missing": 0, "invalid_binding": 0}}
+    swapped = compare_bound_behavior([case], pins, {case.case_id: observation}, {
+        case.case_id: dict(observation, request_digest=pair["baseline"]["digest"])})
+    assert swapped["overall"]["metrics"]["full_exact"]["neither_pass"] == 1
+    assert swapped["request_bindings"]["baseline"]["invalid_binding"] == 1
+    assert swapped["request_bindings"]["inherited"]["invalid_binding"] == 1
+    assert asset["digest"] not in canonical(swapped)
+    malformed = compare_bound_behavior([case], pins, {}, {
+        case.case_id: dict(observation, response="not JSON")})
+    assert malformed["overall"]["metrics"]["response_valid"]["neither_pass"] == 1
+    assert malformed["request_bindings"]["inherited"]["bound"] == 1
+    with pytest.raises(ValueError):
+        compare_bound_behavior([case], {}, {}, {})
+    with pytest.raises(ValueError):
+        compare_bound_behavior([case], {case.case_id: {
+            "baseline": observation["request_digest"],
+            "inherited": observation["request_digest"]}}, {}, {})
+    with pytest.raises(ValueError):
+        compare_bound_behavior([case], pins, {"foreign-case": observation}, {})
+
     for override in (
         {"expected_context_digest": "0" * 64},
         {"options": (("A", "red"), ("A", "blue"))},
