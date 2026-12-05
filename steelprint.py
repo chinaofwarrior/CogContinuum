@@ -536,16 +536,22 @@ class MemorySteelprint:
         for item in evidence:
             quote = item["quoted_text"]
             trust = max(0.0, min(1.0, _finite_float(item.get("trust_score"), 0.0)))
-            score = _overlap(text, quote) * trust
-            if polarity != _polarity(quote):
-                if score >= 0.25:
-                    contradiction = max(contradiction, score)
-                continue
-            # A quantitative claim cannot borrow a high overlap score from
-            # a span missing, reordering or reusing literal quantities.
-            # This is a conservative lexical check, not semantic entailment.
-            if _ordered_quantities_match(numbers, quote):
-                support = max(support, score)
+            # Evaluate each sentence independently. A distant negation or
+            # quantity must not change the direction of another sentence or
+            # supply lexical support for a claim across unrelated statements.
+            for match in _SENTENCE_RE.finditer(quote):
+                sentence = match.group(0).strip()
+                if not sentence:
+                    continue
+                score = _overlap(text, sentence) * trust
+                if polarity != _polarity(sentence):
+                    if score >= 0.25:
+                        contradiction = max(contradiction, score)
+                    continue
+                # All literal quantities must occur in the same sentence.
+                # This is conservative lexical grounding, not entailment.
+                if _ordered_quantities_match(numbers, sentence):
+                    support = max(support, score)
         if contradiction >= 0.25:
             status = "contradicted"
             reason = "Cited evidence has opposing polarity."
