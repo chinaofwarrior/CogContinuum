@@ -1264,3 +1264,70 @@ def test_invalid_stored_location_is_unusable_without_erasing_history(tmp_path, f
         assert not db.conn.in_transaction
     finally:
         db.close()
+
+
+@pytest.mark.parametrize("table, field, changed", [
+    ("provenance_sources", "content_hash", "a" * 64),
+    ("provenance_sources", "uri", "file:///synthetic/replacement.pdf"),
+    ("provenance_sources", "version", "2.0"),
+    ("evidence_spans", "locator", "synthetic replacement"),
+    ("evidence_spans", "page_number", 8),
+    ("evidence_spans", "section_title", "Synthetic replacement"),
+    ("evidence_spans", "char_start", 1),
+])
+def test_new_stamp_binds_valid_provenance_and_location(tmp_path, table, field, changed):
+    db, project, service, source, evidence = _setup(tmp_path)
+    try:
+        pid, eid = project["id"], evidence["id"]
+        memory = db.write_memory(project_id=pid, memory_type="fact",
+                                 title="Synthetic memory", content=evidence["quoted_text"])
+        mid = memory["id"]
+        stamp = service.stamp_memory(mid, [eid])["evidence"][0]
+        other = service.add_evidence(source["id"], "Synthetic additional evidence.")
+        original = source if table == "provenance_sources" else evidence
+        original_value = db.conn.execute(
+            f"SELECT {field} FROM {table} WHERE id=?", (original["id"],)
+        ).fetchone()[0]
+        assert original_value != changed
+        with db.conn:
+            db.conn.execute(f"UPDATE {table} SET {field}=? WHERE id=?",
+                            (changed, original["id"]))
+        # The span remains structurally valid; its historical stamp does not.
+        assert service._project_evidence(pid, eid)
+        assert service.get_memory_steelprint(mid)["evidence"] == []
+        with pytest.raises(ValueError, match="Existing stamp"):
+            service.stamp_memory(mid, [other["id"], eid])
+        assert not db.conn.in_transaction
+        assert db.conn.execute("SELECT COUNT(*) FROM memory_steelprints WHERE memory_id=?",
+                               (mid,)).fetchone()[0] == 1
+        with db.conn:
+            db.conn.execute(f"UPDATE {table} SET {field}=? WHERE id=?",
+                            (original_value, original["id"]))
+        restored = service.stamp_memory(mid, [eid])["evidence"][0]
+        assert restored["id"] == stamp["id"]
+        assert restored["steelprint_hash"] == stamp["steelprint_hash"]
+        assert "char_start" not in restored and "source_content_hash" not in restored
+    finally:
+        db.close()
+
+
+def test_revision_bound_legacy_stamp_remains_readable_without_rebinding(tmp_path):
+    from memory_server.steelprint import _stamp_digest
+
+    db, project, service, source, evidence = _setup(tmp_path)
+    try:
+        memory = db.write_memory(project_id=project["id"], memory_type="fact",
+                                 title="Synthetic memory", content=evidence["quoted_text"])
+        mid, eid = memory["id"], evidence["id"]
+        stamp = service.stamp_memory(mid, [eid])["evidence"][0]
+        legacy = _stamp_digest(mid, memory["steelprint_revision"], memory["content"],
+                               eid, evidence["content_hash"], "", "", "", "supports")
+        assert stamp["steelprint_hash"] != legacy
+        with db.conn:
+            db.conn.execute("UPDATE memory_steelprints SET steelprint_hash=? WHERE id=?",
+                            (legacy, stamp["id"]))
+        restored = service.stamp_memory(mid, [eid])["evidence"][0]
+        assert restored["id"] == stamp["id"]
+        assert restored["steelprint_hash"] == legacy
+    finally:
+        db.close()
