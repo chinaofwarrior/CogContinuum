@@ -1673,6 +1673,20 @@ def test_formal_replay_across_authorized_passport_evidence_migration(projects, t
                     for identity in (a, b)]}
     case = FormalReplayCase("completed", refs, expected)
     assert evaluate_formal_replay(store, source, [case])["passed"] == 1
+    from memory_server.cognitive_replay import ReplayCase, evaluate_replay
+    from memory_server.context_compiler import compile_context
+    identities = tuple((i["asset_id"], i["revision"], i["digest"]) for i in (a, b))
+
+    def wire_cases(oracle):
+        return [ReplayCase("migration-" + fmt, "logic", (), identities, (),
+                           candidate_limit=2, output_format=fmt,
+                           formal_refs=refs, formal_report=oracle)
+                for fmt in ("json", "chat_messages")]
+
+    assert evaluate_replay(store, source, wire_cases(expected))["passed"] == 2
+    original = {c.output_format: compile_context(
+        store, source, c.task, candidate_limit=2, output_format=c.output_format,
+        formal_refs=refs) for c in wire_cases(expected)}
     history = passport(store, source, asset_ids=["a", "b"])
     bundle = passport(store, source, asset_ids=["a", "b"],
                       evidence_ids=[evidence["id"]])
@@ -1688,12 +1702,24 @@ def test_formal_replay_across_authorized_passport_evidence_migration(projects, t
         cases = [FormalReplayCase("abstained", refs, abstained), missing, foreign_case]
         assert evaluate_formal_replay(dest, project, cases)["passed"] == 3
         assert evaluate_formal_replay(dest, project, [case])["failed"] == 1
+        assert evaluate_replay(dest, project, wire_cases(abstained))["passed"] == 2
+        assert evaluate_replay(dest, project, wire_cases(expected))["failed"] == 2
         _import(dest, project, bundle)
         before = passport(dest, project, asset_ids=["a", "b"],
                           evidence_ids=[evidence["id"]])
         replay = evaluate_formal_replay(dest, project, [case, missing, foreign_case])
         assert replay["passed"] == 3 and replay["failed"] == 0
         assert replay["scope"] == "local_standalone_formal_replay_only"
+        wire_replay = evaluate_replay(dest, project, wire_cases(expected))
+        assert wire_replay["passed"] == 2 and wire_replay["failed"] == 0
+        for c in wire_cases(expected):
+            migrated = compile_context(dest, project, c.task, candidate_limit=2,
+                                       output_format=c.output_format, formal_refs=refs)
+            assert migrated == original[c.output_format]
+            for marker in ("unselected", "private", "foreign_marker", "synthetic://manual",
+                           "Synthetic manual", "Synthetic rule"):
+                assert marker not in migrated["serialized_context"]
+                assert marker not in canonical(wire_replay)
         assert all(all(item["checks"].values()) for item in replay["results"])
         for private in (a["digest"], b["digest"], evidence["id"], binding["source_digest"],
                         "Synthetic manual", "Synthetic rule", "unselected", "private"):
@@ -1877,3 +1903,43 @@ def test_formal_context_abstains_without_evidence_and_preserves_base_schema(proj
         dependencies=(), formal_refs=refs, formal_report=expected)
     assert evaluate_replay(store, project, [case])["passed"] == 1
     assert not store.db.conn.in_transaction
+
+
+def test_structural_replay_freezes_first_wire_observation(projects, monkeypatch):
+    from memory_server import cognitive_replay
+    from memory_server.context_compiler import compile_context
+
+    store, project, _ = projects
+    asset = _put(store, project, "synthetic", "Synthetic premise")
+    case = cognitive_replay.ReplayCase(
+        "wire-snapshot", "synthetic", (),
+        ((asset["asset_id"], asset["revision"], asset["digest"]),), ())
+    original = compile_context(store, project, case.task)
+    assert cognitive_replay.evaluate_replay(store, project, [case])["passed"] == 1
+    shared = dict(original)
+    calls = []
+
+    def reused_response(*args, **kwargs):
+        if calls:
+            shared["digest"] = "0" * 64
+        calls.append(True)
+        return shared
+
+    monkeypatch.setattr(cognitive_replay, "compile_context", reused_response)
+    report = cognitive_replay.evaluate_replay(store, project, [case])
+    assert report["failed"] == 1
+    assert report["results"][0]["checks"]["deterministic"] is False
+    assert report["results"][0]["checks"]["byte_budget_and_digest"] is True
+
+    # A boolean is not an integer on the wire, even when False == 0.
+    malformed = dict(original, omitted_due_to_budget=False)
+    monkeypatch.setattr(cognitive_replay, "compile_context", lambda *a, **kw: malformed)
+    report = cognitive_replay.evaluate_replay(store, project, [case])
+    assert report["failed"] == 1
+    assert report["results"][0]["checks"]["context_envelope"] is False
+
+    outputs = iter((original, {"malformed": object()}))
+    monkeypatch.setattr(cognitive_replay, "compile_context", lambda *a, **kw: next(outputs))
+    report = cognitive_replay.evaluate_replay(store, project, [case])
+    assert report["failed"] == 1
+    assert report["results"][0]["checks"]["deterministic"] is False
