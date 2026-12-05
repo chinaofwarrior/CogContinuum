@@ -585,6 +585,11 @@ class CognitiveStore:
             asset_id TEXT NOT NULL, revision INTEGER NOT NULL,
             payload TEXT NOT NULL, digest TEXT NOT NULL,
             PRIMARY KEY(project_id, asset_id, revision))""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS cognitive_revision_receipts (
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            asset_id TEXT NOT NULL, revision INTEGER NOT NULL,
+            payload TEXT NOT NULL, digest TEXT NOT NULL,
+            PRIMARY KEY(project_id, asset_id, revision))""")
         conn.commit()
 
     def put(self, project_id, asset_id, kind, statement, rationale, evidence, expected_revision=0):
@@ -1173,6 +1178,7 @@ class CognitiveStore:
             conn.execute("BEGIN IMMEDIATE")
             revisions = {}
             current = _verified_history(conn, project_id, revision_index=revisions)
+            assessment = None
             if preview_pairs is not None:
                 assessment = self._assess_joint_logic_snapshot(
                     conn, project_id, preview_pairs, proposals, revisions, current, context_refs)
@@ -1202,7 +1208,93 @@ class CognitiveStore:
                 conn.execute("INSERT INTO cognitive_revisions VALUES (?,?,?,?,?)",
                              (project_id, identity["asset_id"], identity["revision"],
                               payload, identity["digest"]))
+            # Persist the exact reviewed inputs and write-time formal result
+            # in the same transaction as every successor. The host's review
+            # is recorded as supplied; this is not authentication of consent.
+            receipt = {
+                "schema": "cogcontinuum/revision-receipt/1",
+                "scope": "local_reviewed_write_only",
+                "reviews": [
+                    {"target": group[0][0], "successor": identity,
+                     "challenges": [
+                         {"challenger": f[1], "reviewed_evidence": f[4]}
+                         for f in group]}
+                    for group, (identity, _) in zip(groups, staged)],
+                "formal_preview": (
+                    {"pairs": preview_pairs, "context_refs": context_refs,
+                     "assessment": assessment} if preview_pairs is not None else None),
+            }
+            receipt_payload = canonical(receipt)
+            receipt_digest = hashlib.sha256(
+                canonical([project_id, receipt]).encode("utf-8")).hexdigest()
+            for identity, _ in staged:
+                conn.execute("INSERT INTO cognitive_revision_receipts VALUES (?,?,?,?,?)",
+                             (project_id, identity["asset_id"], identity["revision"],
+                              receipt_payload, receipt_digest))
         return [identity for identity, _ in staged]
+
+    def recall_revision_receipt(self, project_id, successor_ref):
+        """Return a local reviewed-write receipt for an exact historical successor.
+
+        Legacy, ordinary and history-only imported revisions have no receipt.
+        The trusted host must authorize disclosure of the entire joint review.
+        No remote access or claim of semantic validity is implied.
+        """
+        if not isinstance(successor_ref, str) or not _COGNITIVE_REF.fullmatch(successor_ref):
+            return None
+        self._init()
+        conn = self.db.conn
+        with conn:
+            conn.execute("BEGIN")
+            index = {}
+            _verified_history(conn, project_id, revision_index=index)
+            successor = _resolve_cognitive_reference(successor_ref, index)
+            if successor is None:
+                return None
+            row = conn.execute(
+                "SELECT payload,digest FROM cognitive_revision_receipts "
+                "WHERE project_id=? AND asset_id=? AND revision=?",
+                (project_id, successor["asset_id"], successor["revision"])).fetchone()
+            if row is None:
+                return None
+            try:
+                receipt = json.loads(row["payload"])
+                expected = hashlib.sha256(
+                    canonical([project_id, receipt]).encode("utf-8")).hexdigest()
+                if (canonical(receipt) != row["payload"]
+                        or not hmac.compare_digest(expected, row["digest"])
+                        or receipt["schema"] != "cogcontinuum/revision-receipt/1"
+                        or receipt["scope"] != "local_reviewed_write_only"):
+                    raise ValueError("Invalid receipt")
+                found = False
+                seen = set()
+                for review in receipt["reviews"]:
+                    identity = review["successor"]
+                    key = (identity["asset_id"], identity["revision"])
+                    target = review["target"]
+                    if (key in seen or key[0] != target["asset_id"]
+                            or key[1] != target["revision"] + 1):
+                        raise ValueError("Invalid successor")
+                    seen.add(key)
+                    for item in (identity, target,
+                                 *(c["challenger"] for c in review["challenges"])):
+                        historical = index.get((item["asset_id"], item["revision"]))
+                        if historical is None or _revision_identity(historical) != item:
+                            raise ValueError("Missing exact history")
+                    sibling = conn.execute(
+                        "SELECT payload,digest FROM cognitive_revision_receipts "
+                        "WHERE project_id=? AND asset_id=? AND revision=?",
+                        (project_id, *key)).fetchone()
+                    if (sibling is None or sibling["payload"] != row["payload"]
+                            or sibling["digest"] != row["digest"]):
+                        raise ValueError("Incomplete joint receipt")
+                    found |= identity == _revision_identity(successor)
+                if not found:
+                    raise ValueError("Receipt does not bind successor")
+            except (ValueError, TypeError, KeyError, AttributeError, UnicodeError,
+                    RecursionError) as exc:
+                raise CognitiveIntegrityError("Cognitive revision receipt integrity check failed") from None
+            return {"receipt": receipt, "digest": expected}
 
     def review_revision_impact(self, project_id, successor_refs, *, max_depth=4,
                                max_nodes=100, max_edges=300, baseline_refs=None):
