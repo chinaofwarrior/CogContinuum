@@ -1233,6 +1233,111 @@ class CognitiveStore:
                               receipt_payload, receipt_digest))
         return [identity for identity, _ in staged]
 
+    @staticmethod
+    def _validate_revision_receipt_history(receipt, index):
+        """Verify an entire receipt using only the supplied exact histories."""
+        if (receipt["schema"] != "cogcontinuum/revision-receipt/1"
+                or receipt["scope"] != "local_reviewed_write_only"):
+            raise ValueError("Invalid receipt")
+        if (set(receipt) != {"schema", "scope", "reviews", "formal_preview"}
+                or not isinstance(receipt["reviews"], list)
+                or not 1 <= len(receipt["reviews"]) <= 16):
+            raise ValueError("Invalid receipt scope")
+        seen = set()
+        targets = set()
+        challengers = set()
+        approved_pairs = set()
+        pair_count = 0
+        for review in receipt["reviews"]:
+            if (set(review) != {"target", "successor", "challenges"}
+                    or not isinstance(review["challenges"], list)
+                    or not review["challenges"]):
+                raise ValueError("Invalid receipt review")
+            identity = review["successor"]
+            key = (identity["asset_id"], identity["revision"])
+            target = review["target"]
+            if (key in seen or key[0] in targets or key[0] != target["asset_id"]
+                    or key[1] != target["revision"] + 1):
+                raise ValueError("Invalid successor")
+            seen.add(key)
+            targets.add(key[0])
+            for item in (identity, target,
+                         *(c["challenger"] for c in review["challenges"])):
+                historical = index.get((item["asset_id"], item["revision"]))
+                if (historical is None or type(item["revision"]) is not int
+                        or _revision_identity(historical) != item):
+                    raise ValueError("Missing exact history")
+            prior = index[(target["asset_id"], target["revision"])]
+            after = index[key]
+            if (prior["kind"] == "constraint" or after["kind"] != prior["kind"]
+                    or (after["statement"], after["rationale"])
+                    == (prior["statement"], prior["rationale"])):
+                raise ValueError("Invalid reviewed transition")
+            # Verify the receipt against immutable historical pins,
+            # not the present-day availability of external evidence.
+            expected_refs = set()
+            local_challengers = set()
+            for challenge in review["challenges"]:
+                if set(challenge) != {"challenger", "reviewed_evidence"}:
+                    raise ValueError("Invalid receipt challenge")
+                challenger = challenge["challenger"]
+                pair_count += 1
+                if pair_count > 16 or challenger["asset_id"] in local_challengers:
+                    raise ValueError("Invalid receipt challenge count")
+                local_challengers.add(challenger["asset_id"])
+                challengers.add(challenger["asset_id"])
+                frozen = CognitiveStore._freeze_reviewed_revision(
+                    target, challenger, statement=after["statement"],
+                    rationale=after["rationale"],
+                    reviewed_evidence=challenge["reviewed_evidence"])
+                counter = index[(challenger["asset_id"], challenger["revision"])]
+                if (counter["kind"] != "counterexample"
+                        or frozen[6] not in counter["evidence"]
+                        or not set(frozen[5]).issubset(counter["evidence"])):
+                    raise ValueError("Receipt challenge does not bind history")
+                approved_pairs.add((frozen[6], frozen[7]))
+                expected_refs.add(frozen[7])
+                for evidence in frozen[4]:
+                    span_id, span_pin, source_pin = _span_reference(evidence["reference"])
+                    if span_pin is not None and (
+                            span_pin != evidence["span_digest"]
+                            or source_pin != evidence["source_digest"]):
+                        raise ValueError("Receipt evidence pin mismatch")
+                    expected_refs.add("steelprint:{0}@{1}:{2}".format(
+                        span_id, evidence["span_digest"], evidence["source_digest"]))
+            if set(after["evidence"]) != expected_refs or len(after["evidence"]) != len(expected_refs):
+                raise ValueError("Receipt evidence does not bind successor")
+        if targets & challengers:
+            raise ValueError("Receipt does not bind valid joint successors")
+        preview = receipt["formal_preview"]
+        if preview is not None:
+            if set(preview) != {"pairs", "context_refs", "assessment"}:
+                raise ValueError("Invalid receipt preview")
+            pairs = _joint_review_pairs(preview["pairs"])
+            refs = _formal_context_refs(preview["context_refs"], pairs)
+            if not approved_pairs.issubset(set(pairs)):
+                raise ValueError("Receipt preview omits approved pairs")
+            selected = []
+            for ref in sorted(set(refs) | {r for pair in pairs for r in pair}):
+                asset = _resolve_cognitive_reference(ref, index)
+                if asset is None:
+                    raise ValueError("Missing receipt preview history")
+                selected.append(_revision_identity(asset))
+            assessment = preview["assessment"]
+            if sorted(selected, key=canonical) != sorted(assessment["selected"], key=canonical):
+                raise ValueError("Receipt preview scope mismatch")
+            replacements = []
+            for review in receipt["reviews"]:
+                identity = review["successor"]
+                after = index[(identity["asset_id"], identity["revision"])]
+                replacements.append({"target": review["target"],
+                                     "statement_digest": hashlib.sha256(
+                                         after["statement"].encode("utf-8")).hexdigest()})
+            if sorted(replacements, key=canonical) != sorted(
+                    assessment["proposal"]["replacement_targets"], key=canonical):
+                raise ValueError("Receipt preview replacement mismatch")
+        return seen
+
     def recall_revision_receipt(self, project_id, successor_ref):
         """Return a local reviewed-write receipt for an exact historical successor.
 
@@ -1266,75 +1371,10 @@ class CognitiveStore:
                         or receipt["schema"] != "cogcontinuum/revision-receipt/1"
                         or receipt["scope"] != "local_reviewed_write_only"):
                     raise ValueError("Invalid receipt")
-                if (set(receipt) != {"schema", "scope", "reviews", "formal_preview"}
-                        or not isinstance(receipt["reviews"], list)
-                        or not 1 <= len(receipt["reviews"]) <= 16):
-                    raise ValueError("Invalid receipt scope")
-                found = False
-                seen = set()
-                targets = set()
-                challengers = set()
-                approved_pairs = set()
-                pair_count = 0
-                for review in receipt["reviews"]:
-                    if (set(review) != {"target", "successor", "challenges"}
-                            or not isinstance(review["challenges"], list)
-                            or not review["challenges"]):
-                        raise ValueError("Invalid receipt review")
-                    identity = review["successor"]
-                    key = (identity["asset_id"], identity["revision"])
-                    target = review["target"]
-                    if (key in seen or key[0] in targets or key[0] != target["asset_id"]
-                            or key[1] != target["revision"] + 1):
-                        raise ValueError("Invalid successor")
-                    seen.add(key)
-                    targets.add(key[0])
-                    for item in (identity, target,
-                                 *(c["challenger"] for c in review["challenges"])):
-                        historical = index.get((item["asset_id"], item["revision"]))
-                        if (historical is None or type(item["revision"]) is not int
-                                or _revision_identity(historical) != item):
-                            raise ValueError("Missing exact history")
-                    prior = index[(target["asset_id"], target["revision"])]
-                    after = index[key]
-                    if (prior["kind"] == "constraint" or after["kind"] != prior["kind"]
-                            or (after["statement"], after["rationale"])
-                            == (prior["statement"], prior["rationale"])):
-                        raise ValueError("Invalid reviewed transition")
-                    # Verify the receipt against immutable historical pins,
-                    # not the present-day availability of external evidence.
-                    expected_refs = set()
-                    local_challengers = set()
-                    for challenge in review["challenges"]:
-                        if set(challenge) != {"challenger", "reviewed_evidence"}:
-                            raise ValueError("Invalid receipt challenge")
-                        challenger = challenge["challenger"]
-                        pair_count += 1
-                        if pair_count > 16 or challenger["asset_id"] in local_challengers:
-                            raise ValueError("Invalid receipt challenge count")
-                        local_challengers.add(challenger["asset_id"])
-                        challengers.add(challenger["asset_id"])
-                        frozen = self._freeze_reviewed_revision(
-                            target, challenger, statement=after["statement"],
-                            rationale=after["rationale"],
-                            reviewed_evidence=challenge["reviewed_evidence"])
-                        counter = index[(challenger["asset_id"], challenger["revision"])]
-                        if (counter["kind"] != "counterexample"
-                                or frozen[6] not in counter["evidence"]
-                                or not set(frozen[5]).issubset(counter["evidence"])):
-                            raise ValueError("Receipt challenge does not bind history")
-                        approved_pairs.add((frozen[6], frozen[7]))
-                        expected_refs.add(frozen[7])
-                        for evidence in frozen[4]:
-                            span_id, span_pin, source_pin = _span_reference(evidence["reference"])
-                            if span_pin is not None and (
-                                    span_pin != evidence["span_digest"]
-                                    or source_pin != evidence["source_digest"]):
-                                raise ValueError("Receipt evidence pin mismatch")
-                            expected_refs.add("steelprint:{0}@{1}:{2}".format(
-                                span_id, evidence["span_digest"], evidence["source_digest"]))
-                    if set(after["evidence"]) != expected_refs or len(after["evidence"]) != len(expected_refs):
-                        raise ValueError("Receipt evidence does not bind successor")
+                seen = self._validate_revision_receipt_history(receipt, index)
+                if (successor["asset_id"], successor["revision"]) not in seen:
+                    raise ValueError("Receipt does not bind successor")
+                for key in seen:
                     sibling = conn.execute(
                         "SELECT payload,digest FROM cognitive_revision_receipts "
                         "WHERE project_id=? AND asset_id=? AND revision=?",
@@ -1342,36 +1382,6 @@ class CognitiveStore:
                     if (sibling is None or sibling["payload"] != row["payload"]
                             or sibling["digest"] != row["digest"]):
                         raise ValueError("Incomplete joint receipt")
-                    found |= identity == _revision_identity(successor)
-                if not found or targets & challengers:
-                    raise ValueError("Receipt does not bind valid joint successors")
-                preview = receipt["formal_preview"]
-                if preview is not None:
-                    if set(preview) != {"pairs", "context_refs", "assessment"}:
-                        raise ValueError("Invalid receipt preview")
-                    pairs = _joint_review_pairs(preview["pairs"])
-                    refs = _formal_context_refs(preview["context_refs"], pairs)
-                    if not approved_pairs.issubset(set(pairs)):
-                        raise ValueError("Receipt preview omits approved pairs")
-                    selected = []
-                    for ref in sorted(set(refs) | {r for pair in pairs for r in pair}):
-                        asset = _resolve_cognitive_reference(ref, index)
-                        if asset is None:
-                            raise ValueError("Missing receipt preview history")
-                        selected.append(_revision_identity(asset))
-                    assessment = preview["assessment"]
-                    if sorted(selected, key=canonical) != sorted(assessment["selected"], key=canonical):
-                        raise ValueError("Receipt preview scope mismatch")
-                    replacements = []
-                    for review in receipt["reviews"]:
-                        identity = review["successor"]
-                        after = index[(identity["asset_id"], identity["revision"])]
-                        replacements.append({"target": review["target"],
-                                             "statement_digest": hashlib.sha256(
-                                                 after["statement"].encode("utf-8")).hexdigest()})
-                    if sorted(replacements, key=canonical) != sorted(
-                            assessment["proposal"]["replacement_targets"], key=canonical):
-                        raise ValueError("Receipt preview replacement mismatch")
             except (ValueError, TypeError, KeyError, AttributeError, UnicodeError,
                     RecursionError) as exc:
                 raise CognitiveIntegrityError("Cognitive revision receipt integrity check failed") from None
