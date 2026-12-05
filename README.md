@@ -676,6 +676,20 @@ A missing or stale identity returns null; an unassessed or conflict-free
 baseline yields no candidates; more than eight distinct hypotheses is
 rejected rather than silently truncated.
 
+An explicit `include_joint=True` additionally enumerates all compatible
+combinations of the single-target hypotheses, with at most one replacement
+per target. The existing `candidates` list is unchanged; `joint_candidates`
+contains the multi-target mappings, `challenger_refs_by_target` provenance
+and the same counterfactual preview reports. The combined count of single
+and joint candidates must not exceed eight: overflow is rejected before
+evaluating hypothetical closures, not silently ranked or truncated.
+Omitting the flag preserves the original output shape. Joint proposals
+may remove their own conditions or other useful consequences, so each
+is independently evaluated against the original snapshot rather than
+adding single-candidate scores. The original atomic writer can use a
+joint preview digest only with explicit reviewed inputs for every changed
+target and the same selected review scope.
+
 This is a narrow counterexample-adoption hypothesis generator, not natural
 language interpretation, evidence entailment, semantic adjudication or
 proof that a replacement is correct. It may lose useful conclusions or
