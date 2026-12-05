@@ -1135,3 +1135,43 @@ def test_quantitative_evidence_allows_additional_ordered_context(tmp_path):
         assert result["claims"][0]["support_score"] == 0.8
     finally:
         db.close()
+
+
+@pytest.mark.parametrize("claim, quote, expected_status, expected_claim_status", [
+    ("The synthetic input is 5.",
+     "The synthetic input is 5. No moonlight.", "grounded", "supported"),
+    ("The synthetic input is 5.",
+     "No moonlight. The synthetic input is 5.", "grounded", "supported"),
+    ("The synthetic input is 5 and output is 9.",
+     "The synthetic input is 5. An unrelated sensor reads 9.", "refused", "weak"),
+    ("The synthetic input is 5.",
+     "The synthetic input is 5. The synthetic input is not 5.", "refused", "contradicted"),
+    ("合成输入为3.14。",
+     "合成输入为3.14。没有月光。", "grounded", "supported"),
+])
+def test_lexical_grounding_is_sentence_scoped(
+    tmp_path, claim, quote, expected_status, expected_claim_status,
+):
+    db, project, service, source, _ = _setup(tmp_path)
+    try:
+        evidence = service.add_evidence(source["id"], quote)
+        result = service.verify_answer(
+            project["id"], "Synthetic claim?", claim,
+            claims=[{"text": claim, "evidence_ids": [evidence["id"]]}],
+            policy="strict",
+        )
+        assert result["status"] == expected_status
+        verified = result["claims"][0]
+        assert verified["status"] == expected_claim_status
+        assert result["citation_coverage"] == 1.0
+        if expected_claim_status == "supported":
+            assert verified["support_score"] == 0.8
+            assert verified["contradiction_score"] == 0.0
+        elif expected_claim_status == "weak":
+            assert verified["support_score"] == 0.0
+        else:
+            assert verified["support_score"] == 0.8
+            assert verified["contradiction_score"] >= 0.25
+        assert service.get_evidence(evidence["id"])["quoted_text"] == quote
+    finally:
+        db.close()
