@@ -196,8 +196,8 @@ def _validate_archived_receipt(item, index):
         raise ValueError("Archived receipt history mismatch") from None
 
 
-def _validate_archived_receipts(items, assets):
-    if not isinstance(items, list) or not 1 <= len(items) <= 128:
+def _validate_archived_receipts(items, assets, *, allow_empty=False):
+    if not isinstance(items, list) or not (0 if allow_empty else 1) <= len(items) <= 128:
         raise ValueError("Invalid Passport receipt selection")
     index = _receipt_index(assets)
     seen = set()
@@ -351,7 +351,8 @@ def validate_passport(bundle):
             raise ValueError("Passport v4 requires explicit evidence")
         summary["evidence"] = len(p["evidence"])
     if schema in ("cogcontinuum/passport/3", "cogcontinuum/passport/4"):
-        _validate_archived_receipts(p["receipts"], p["assets"])
+        _validate_archived_receipts(p["receipts"], p["assets"],
+                                    allow_empty=schema == "cogcontinuum/passport/4")
         summary["receipts"] = len(p["receipts"])
     return summary
 
