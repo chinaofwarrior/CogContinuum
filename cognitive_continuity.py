@@ -100,12 +100,16 @@ def _export_evidence(conn, project_id, assets, evidence_ids, *, locations=False)
         if row is None:
             raise ValueError("Selected evidence unavailable in source project")
         item = dict(row)
+        # Validate local coordinates even when the selected protocol does not
+        # disclose them. Legacy envelopes must not launder damaged evidence.
+        position = conn.execute(
+            "SELECT " + ",".join(_LOCATION_FIELDS) + " FROM evidence_spans WHERE id=?",
+            (key,),
+        ).fetchone()
+        position = dict(position)
+        _validate_location(position)
         if locations:
-            position = conn.execute(
-                "SELECT " + ",".join(_LOCATION_FIELDS) + " FROM evidence_spans WHERE id=?",
-                (key,),
-            ).fetchone()
-            item["location"] = dict(position)
+            item["location"] = position
         items.append(item)
     _validate_evidence(items, assets, locations=locations)
     return items
@@ -141,8 +145,12 @@ def _import_evidence(conn, project_id, items):
         if "location" in item:
             fields += _LOCATION_FIELDS
             span += tuple(item["location"][key] for key in _LOCATION_FIELDS)
+        # Inspect the full local location even for older evidence envelopes.
+        # Compare only the fields authorized for transfer, never overwrite a
+        # valid local location that was not part of the imported envelope.
+        read_fields = ("source_id", "locator", "quoted_text", "content_hash") + _LOCATION_FIELDS
         old = conn.execute(
-            "SELECT " + ",".join(fields) + " FROM evidence_spans WHERE id=?",
+            "SELECT " + ",".join(read_fields) + " FROM evidence_spans WHERE id=?",
             (item["id"],),
         ).fetchone()
         if old is None:
@@ -152,8 +160,10 @@ def _import_evidence(conn, project_id, items):
                 (item["id"], *span),
             )
             inserted += 1
-        elif tuple(old) != span:
-            raise ValueError("Passport evidence identity conflict")
+        else:
+            if tuple(old[key] for key in fields) != span:
+                raise ValueError("Passport evidence identity conflict")
+            _validate_location({key: old[key] for key in _LOCATION_FIELDS})
     return inserted
 
 
