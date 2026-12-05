@@ -1571,6 +1571,23 @@ def test_reviewed_receipt_atomicity_history_and_isolation(projects):
     item = portable["payload"]["receipts"][0]
     assert item["receipt"] == receipt["receipt"]
     assert item["digest"] == receipt["digest"]
+    # V4 may also carry a nonempty explicitly selected receipt history.
+    combined = passport(store, project, asset_ids=ids + ["with-evidence"],
+                        evidence_ids=[evidence["id"]], include_locations=True,
+                        receipt_successors=[_exact_ref(by_id["a"])])
+    assert combined["payload"]["receipts"] == [item]
+    destination_v4 = MemoryDB(":memory:")
+    try:
+        target_v4 = CognitiveStore(destination_v4)
+        pid_v4 = destination_v4.create_project("synthetic-v4")["id"]
+        imported_v4 = _import(target_v4, pid_v4, combined)
+        assert imported_v4["receipts_inserted"] == 1
+        assert imported_v4["evidence_inserted"] == 1
+        assert passport(target_v4, pid_v4, asset_ids=ids + ["with-evidence"],
+                        evidence_ids=[evidence["id"]], include_locations=True,
+                        imported_receipt_digests=[item["digest"]]) == combined
+    finally:
+        destination_v4.close()
     assert recall_imported_receipt(store, foreign, item["digest"]) is None
     # A failed archive insertion rolls back the same batch's new revisions.
     extra = _put(store, project, "archive-atomic", "Synthetic atomic history")
@@ -2542,3 +2559,25 @@ def test_passport_location_collision_is_atomic_and_never_rewrites(projects, tmp_
         assert not dest.conn.in_transaction
     finally:
         dest.close()
+
+
+def test_location_receipt_envelope_version_boundaries(projects):
+    import copy
+    store, source, _ = projects
+    args, _, v4 = _located_bundle(store, source)
+    assert v4["payload"]["receipts"] == []
+    assert validate_passport(v4)["receipts"] == 0
+    v3_payload = dict(passport(store, source, **args)["payload"],
+                      schema="cogcontinuum/passport/3", receipts=[])
+    with pytest.raises(ValueError, match="receipt selection"):
+        validate_passport({"payload": v3_payload, "digest": digest(v3_payload)})
+    for invalid in (None, {}, "", [None], [{}] * 129):
+        candidate = copy.deepcopy(v4)
+        candidate["payload"]["receipts"] = invalid
+        candidate["digest"] = digest(candidate["payload"])
+        with pytest.raises(ValueError, match="receipt"):
+            validate_passport(candidate)
+    for field in ("receipt_successors", "imported_receipt_digests"):
+        with pytest.raises(ValueError):
+            passport(store, source, **args, include_locations=True, **{field: []})
+    assert not store.db.conn.in_transaction
