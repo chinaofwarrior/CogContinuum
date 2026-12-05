@@ -91,6 +91,17 @@ def _overlap(left: str, right: str) -> float:
     return len(a & b) / len(a)
 
 
+def _ordered_quantities_match(required: list[str], quote: str) -> bool:
+    """Require distinct literal occurrences in order; not semantic entailment."""
+    index = 0
+    for candidate in _NUMBER_RE.findall(quote):
+        if index == len(required):
+            break
+        if candidate == required[index]:
+            index += 1
+    return index == len(required)
+
+
 def _finite_float(value: Any, default: float) -> float:
     try:
         number = float(value)
@@ -519,7 +530,7 @@ class MemorySteelprint:
         # Lexical relevance is not directional support. Opposing spans
         # contribute only to contradiction, never to positive support.
         polarity = _polarity(text)
-        numbers = set(_NUMBER_RE.findall(text))
+        numbers = _NUMBER_RE.findall(text)
         support = 0.0
         contradiction = 0.0
         for item in evidence:
@@ -531,9 +542,9 @@ class MemorySteelprint:
                     contradiction = max(contradiction, score)
                 continue
             # A quantitative claim cannot borrow a high overlap score from
-            # a span missing any of its literal quantities. This is a
-            # necessary lexical check, not numerical or semantic entailment.
-            if numbers.issubset(set(_NUMBER_RE.findall(quote))):
+            # a span missing, reordering or reusing literal quantities.
+            # This is a conservative lexical check, not semantic entailment.
+            if _ordered_quantities_match(numbers, quote):
                 support = max(support, score)
         if contradiction >= 0.25:
             status = "contradicted"
