@@ -792,14 +792,19 @@ class CognitiveStore:
             alternatives.append(report["proposal"])
         return alternatives
 
-    def generate_formal_revision_candidates(self, project_id, pairs, *, context_refs=()):
+    def generate_formal_revision_candidates(self, project_id, pairs, *, context_refs=(),
+                                             include_joint=False):
         """Generate bounded counterexample-adoption hypotheses, not truth claims.
 
         Only explicit, current, evidence-eligible review pairs are considered.
         Copy the challenger's entire formal rule, including every condition;
         never invent facts or infer a rule from prose. Each alternative changes
-        one target. No selection, mutation or authorization is performed.
+        one target by default. Explicit opt-in also enumerates compatible
+        multi-target combinations within the same total candidate bound.
+        No selection, mutation or authorization is performed.
         """
+        if type(include_joint) is not bool:
+            raise ValueError("include_joint must be a boolean")
         pairs = _joint_review_pairs(pairs)
         context_refs = _formal_context_refs(context_refs, pairs)
         self._init()
@@ -814,6 +819,8 @@ class CognitiveStore:
                 return None
             result = {"scope": "local_formal_candidate_generation_only",
                       "baseline": baseline, "candidates": []}
+            if include_joint:
+                result["joint_candidates"] = []
             if baseline["status"] != "formal_conflict":
                 return result
             conflicts = {item["symbol"] for item in baseline["conflicts"]}
@@ -839,7 +846,22 @@ class CognitiveStore:
             if len(hypotheses) > 8:
                 raise ValueError("More than eight generated candidates; narrow explicit review scope")
             keys = sorted(hypotheses)
+            joint_keys = []
+            if include_joint:
+                # Extend only previously valid combinations, so a target can
+                # never receive two different replacements. Reject overflow
+                # before evaluating any hypothetical closure.
+                combinations = []
+                for key in keys:
+                    additions = [(key,)]
+                    additions.extend(group + (key,) for group in combinations
+                                     if all(prior[0] != key[0] for prior in group))
+                    combinations.extend(additions)
+                    if len(combinations) > 8:
+                        raise ValueError("More than eight generated candidates; narrow explicit review scope")
+                joint_keys = sorted(group for group in combinations if len(group) > 1)
             proposals = [{target: statement} for target, statement in keys]
+            proposals.extend(dict(group) for group in joint_keys)
             alternatives = self._compare_formal_candidates_snapshot(
                 conn, project_id, pairs, proposals, revisions, current, context_refs, baseline)
             result["candidates"] = [
@@ -847,6 +869,14 @@ class CognitiveStore:
                  "proposal": report}
                 for key, proposal, report in zip(keys, proposals, alternatives)
             ]
+            if include_joint:
+                result["joint_candidates"] = [
+                    {"proposed_statements": proposal,
+                     "challenger_refs_by_target": {
+                         target: hypotheses[(target, statement)] for target, statement in group},
+                     "proposal": report}
+                    for group, proposal, report in zip(
+                        joint_keys, proposals[len(keys):], alternatives[len(keys):])]
             return result
 
     @staticmethod
