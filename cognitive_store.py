@@ -5,6 +5,8 @@ import json
 import re
 import unicodedata
 
+from .steelprint import _valid_local_span
+
 KINDS = {"principle", "method", "mental_model", "decision", "failure", "counterexample", "constraint"}
 
 def canonical(value):
@@ -132,6 +134,8 @@ def _resolve_evidence(conn, project_id, refs):
         span_id, expected_span, expected_source = _span_reference(ref)
         row = conn.execute(
             """SELECT e.id, e.quoted_text, e.content_hash, e.locator,
+                      e.page_number, e.paragraph_number, e.section_title,
+                      e.line_start, e.line_end, e.char_start, e.char_end,
                       s.id AS source_id, s.uri, s.version,
                       s.content_hash AS source_content_hash
                FROM evidence_spans e
@@ -141,21 +145,11 @@ def _resolve_evidence(conn, project_id, refs):
         if row is None:
             results.append({"reference": ref, "status": "unresolved"})
             continue
-        # Keep recall, context compilation and review on the same evidence
-        # integrity boundary as Passport. A hash-consistent blank quote or a
-        # malformed source digest is not a usable registered span.
-        quote, source_digest = row["quoted_text"], row["source_content_hash"]
-        if (not isinstance(quote, str) or not quote.strip()
-                or not isinstance(source_digest, str)
-                or re.fullmatch(r"[0-9a-f]{64}", source_digest) is None
-                or not all(isinstance(row[key], str)
-                           for key in ("source_id", "uri", "version", "locator"))):
-            results.append({"reference": ref, "status": "integrity_mismatch"})
-            continue
-        actual = hashlib.sha256(quote.encode("utf-8")).hexdigest()
-        if (actual != row["content_hash"]
+        # Reuse the Steelprint consumer's structural checks; coordinates are
+        # validated locally, not added to the recall/context disclosure.
+        if (not _valid_local_span(row, row["content_hash"])
                 or (expected_span is not None
-                    and (actual != expected_span
+                    and (row["content_hash"] != expected_span
                          or row["source_content_hash"] != expected_source))):
             results.append({"reference": ref, "status": "integrity_mismatch"})
             continue
