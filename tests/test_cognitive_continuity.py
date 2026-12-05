@@ -1527,6 +1527,39 @@ def test_reviewed_receipt_atomicity_history_and_isolation(projects):
     newer = _put(store, project, "a", "Synthetic later revision", 2)
     assert store.recall_revision_receipt(project, _exact_ref(newer)) is None
     assert store.recall_revision_receipt(project, _exact_ref(by_id["a"])) == receipt
+
+    # Even a recomputed receipt digest and identical sibling rows cannot
+    # override the independently pinned historical successor evidence.
+    import copy
+
+    def overwrite(payload):
+        with conn:
+            conn.execute(
+                "UPDATE cognitive_revision_receipts SET payload=?,digest=? WHERE project_id=?",
+                (canonical(payload), digest([project, payload]), project))
+
+    def wrong_pin(payload):
+        payload["reviews"][0]["challenges"][0]["reviewed_evidence"][0]["span_digest"] = "0" * 64
+
+    def no_challenge(payload):
+        payload["reviews"][0]["challenges"] = []
+
+    def wrong_preview_scope(payload):
+        payload["formal_preview"]["assessment"]["selected"].pop()
+
+    def wrong_proposal(payload):
+        payload["formal_preview"]["assessment"]["proposal"]["replacement_targets"][0]["statement_digest"] = "0" * 64
+
+    for mutate in (wrong_pin, no_challenge, wrong_preview_scope, wrong_proposal):
+        tampered = copy.deepcopy(receipt["receipt"])
+        mutate(tampered)
+        overwrite(tampered)
+        for identity in successors:
+            with pytest.raises(CognitiveIntegrityError, match="receipt integrity"):
+                store.recall_revision_receipt(project, _exact_ref(identity))
+        assert not conn.in_transaction
+    overwrite(receipt["receipt"])
+    assert store.recall_revision_receipt(project, _exact_ref(by_id["a"])) == receipt
     with conn:
         conn.execute("UPDATE cognitive_revision_receipts SET digest=? WHERE project_id=? AND asset_id='b'",
                      ("0" * 64, project))
