@@ -27,6 +27,19 @@ def _hash(*parts: Any) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _valid_local_span(row, span_hash: str) -> bool:
+    """Match the cognitive recall/Passport structural integrity boundary."""
+    quote, source_digest = row["quoted_text"], row["source_content_hash"]
+    return (
+        isinstance(quote, str) and bool(quote.strip())
+        and isinstance(source_digest, str)
+        and re.fullmatch(r"[0-9a-f]{64}", source_digest) is not None
+        and all(isinstance(row[key], str)
+                for key in ("source_id", "uri", "version", "locator"))
+        and _hash(quote) == span_hash
+    )
+
+
 def _stamp_digest(memory_id: str, revision: int, content: str, evidence_id: str,
                   span_hash: str, subject: str, predicate: str, obj: str,
                   support_type: str) -> str:
@@ -223,9 +236,7 @@ class MemorySteelprint:
                WHERE e.id=? AND s.project_id=?""",
             (evidence_id, project_id),
         ).fetchone()
-        if row is None or not isinstance(row["quoted_text"], str):
-            return {}
-        if _hash(row["quoted_text"]) != row["content_hash"]:
+        if row is None or not _valid_local_span(row, row["content_hash"]):
             return {}
         return dict(row)
 
@@ -298,7 +309,8 @@ class MemorySteelprint:
                       e.section_title, e.line_start, e.line_end, e.locator,
                       s.uri, s.title AS source_title, s.version, s.trust_score,
                       e.content_hash AS span_content_hash,
-                       m.content AS memory_content
+                      e.source_id, s.content_hash AS source_content_hash,
+                      m.content AS memory_content
                FROM memory_steelprints ms
                JOIN memories m ON m.id=ms.memory_id
                JOIN evidence_spans e ON e.id=ms.evidence_id
@@ -313,8 +325,12 @@ class MemorySteelprint:
             item = dict(row)
             digest = item.pop("span_content_hash")
             content = item.pop("memory_content")
-            if not isinstance(item["quoted_text"], str) or _hash(item["quoted_text"]) != digest:
+            if not _valid_local_span(item, digest):
                 continue
+            # These two fields are required for validation, not a change to
+            # the existing public stamp response.
+            item.pop("source_id")
+            item.pop("source_content_hash")
             claim = (item["claim_subject"], item["claim_predicate"],
                      item["claim_object"], item["support_type"])
             expected = _stamp_digest(memory_id, item["memory_revision"], content,
