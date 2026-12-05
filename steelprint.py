@@ -36,6 +36,27 @@ def _valid_source_metadata(source_id, uri, version, digest) -> bool:
     )
 
 
+_LOCATION_FIELDS = ("page_number", "paragraph_number", "section_title",
+                    "line_start", "line_end", "char_start", "char_end")
+
+
+def _validate_location(location):
+    if not isinstance(location, dict) or set(location) != set(_LOCATION_FIELDS):
+        raise ValueError("Invalid evidence location fields")
+    if not isinstance(location["section_title"], str):
+        raise ValueError("Invalid evidence section title")
+    for key in _LOCATION_FIELDS:
+        if key == "section_title":
+            continue
+        value = location[key]
+        if value is not None and (type(value) is not int or not 0 <= value <= 2**63 - 1):
+            raise ValueError("Invalid evidence location coordinate")
+    for start, end in (("line_start", "line_end"), ("char_start", "char_end")):
+        if (location[start] is not None and location[end] is not None
+                and location[start] > location[end]):
+            raise ValueError("Invalid evidence location range")
+
+
 def _valid_local_span(row, span_hash: str) -> bool:
     """Match the cognitive recall/Passport structural integrity boundary."""
     quote, source_digest = row["quoted_text"], row["source_content_hash"]
@@ -215,20 +236,11 @@ class MemorySteelprint:
             text = quoted_text.strip()
             if not text:
                 raise ValueError("quoted_text cannot be empty.")
-            for field_name, value in (
-                ("page_number", page_number),
-                ("paragraph_number", paragraph_number),
-                ("line_start", line_start),
-                ("line_end", line_end),
-                ("char_start", char_start),
-                ("char_end", char_end),
-            ):
-                if value is not None and value < 0:
-                    raise ValueError(f"{field_name} cannot be negative.")
-            if line_start is not None and line_end is not None and line_start > line_end:
-                raise ValueError("line_start cannot be greater than line_end.")
-            if char_start is not None and char_end is not None and char_start > char_end:
-                raise ValueError("char_start cannot be greater than char_end.")
+            _validate_location({
+                "page_number": page_number, "paragraph_number": paragraph_number,
+                "section_title": section_title, "line_start": line_start,
+                "line_end": line_end, "char_start": char_start, "char_end": char_end,
+            })
             evidence_id = _uid()
             digest = _hash(text)
             self.db.conn.execute(
