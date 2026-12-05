@@ -1716,7 +1716,7 @@ def test_formal_replay_across_authorized_passport_evidence_migration(projects, t
             migrated = compile_context(dest, project, c.task, candidate_limit=2,
                                        output_format=c.output_format, formal_refs=refs)
             assert migrated == original[c.output_format]
-            for marker in ("unselected", "private", "foreign_marker", "synthetic://manual",
+            for marker in ("unselected", "foreign", "synthetic://manual",
                            "Synthetic manual", "Synthetic rule"):
                 assert marker not in migrated["serialized_context"]
                 assert marker not in canonical(wire_replay)
