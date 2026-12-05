@@ -402,9 +402,12 @@ not proof that the external source was fetched or authenticated.
 Answer sentence coverage preserves dots between digits (decimal quantities,
 scientific notation and dotted versions), while still checking subsequent
 sentences for missing citations. Numeric support requires distinct literal
-quantity occurrences in the same order within one evidence span; additional
-quantities in that span are permitted. This conservative lexical check may
-abstain on reordered paraphrases and does not establish semantic entailment.
+quantity occurrences in the same order within one evidence sentence; additional
+quantities in that sentence are permitted. Support and opposing polarity are
+scored per sentence, not across unrelated statements in a span. The full
+original evidence span remains the cited provenance. This conservative lexical
+check may abstain on reordered paraphrases or multi-sentence inference and
+does not establish semantic entailment.
 A missing or foreign span remains unresolved. Passport v1 retains the
 pins without transferring the evidence. For v2, selected evidence must
 match every pin for that ID in the exported histories; conflicting
