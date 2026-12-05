@@ -1779,3 +1779,101 @@ def test_formal_replay_rejects_wrong_oracle_and_malformed_output(projects, monke
     monkeypatch.setattr(store, "assess_joint_logic", operational_failure)
     with pytest.raises(RuntimeError):
         evaluate_formal_replay(store, project, [case])
+
+
+@pytest.mark.parametrize("output_format", ["json", "chat_messages"])
+def test_formal_context_binds_visible_premises_budget_and_independent_oracle(projects, output_format):
+    import json
+    from memory_server.context_compiler import compile_context, ContextBudgetError
+    from memory_server.cognitive_replay import ReplayCase, evaluate_replay
+    store, project, foreign = projects
+    _, source, evidence = _evidence_fixture(store, project)
+    a = store.put(project, "a", "method", _logic_statement([], "p"),
+                  "Synthetic premise", [evidence["id"]])
+    b = store.put(project, "b", "method", _logic_statement(["p"], "!p"),
+                  "Synthetic premise", [evidence["id"]])
+    z = store.put(project, "z", "method", _logic_statement([], "private_marker"),
+                  "Synthetic optional", [evidence["id"]])
+    other = _put(store, foreign, "foreign", _logic_statement([], "foreign_marker"))
+    refs = (_exact_ref(a), _exact_ref(b))
+    binding = {"reference": evidence["id"], "span_digest": evidence["content_hash"],
+               "source_digest": source["content_hash"]}
+    expected = {
+        "status": "formal_conflict", "reason": None, "semantic_validity": "not_assessed",
+        "selected": [a, b], "derived_literals": ["!p", "p"],
+        "conflicts": [{"symbol": "p", "positive_witness": [a], "negative_witness": [a, b]}],
+        "derivation_witnesses": [{"literal": "!p", "witness": [a, b]},
+                                 {"literal": "p", "witness": [a]}],
+        "premise_evidence": [{"identity": i, "eligible_evidence": [binding]} for i in (a, b)],
+    }
+    before = passport(store, project, asset_ids=["a", "b", "z"])
+    def compile_(**kwargs):
+        return compile_context(store, project, "logic", output_format=output_format, **kwargs)
+    def decode(result):
+        data = json.loads(result["serialized_context"])
+        if output_format == "chat_messages":
+            assert data[0]["role"] == "user"
+            return json.loads(data[0]["content"])
+        return data
+    initial = compile_(candidate_limit=2, formal_refs=refs)
+    payload = decode(initial)
+    assert payload["schema"] == "cogcontinuum/context/5"
+    assert payload["base_schema"] == "cogcontinuum/context/1"
+    assert payload["formal_assessment"] == expected
+    assert [x["asset_id"] for x in payload["context"]] == ["a", "b"]
+    assert compile_(candidate_limit=2, formal_refs=refs[::-1]) == initial
+    # A lower-ranked mandatory premise must remain visible even when other
+    # optional candidates cannot fit. A proof may never be truncated.
+    limited = compile_(candidate_limit=3, formal_refs=refs, max_bytes=initial["bytes"])
+    assert limited["bytes"] <= initial["bytes"]
+    assert decode(limited)["formal_assessment"] == expected
+    assert decode(limited)["omitted_due_to_budget"] == 1
+    assert "private_marker" not in limited["serialized_context"]
+    assert "foreign_marker" not in limited["serialized_context"]
+    assert "synthetic://manual" not in limited["serialized_context"]
+    assert "section 1" not in limited["serialized_context"]
+    with pytest.raises(ContextBudgetError):
+        compile_(candidate_limit=2, formal_refs=refs, max_bytes=initial["bytes"] - 1)
+    # Unselected, foreign, invalid and stale scope cannot silently become
+    # an apparently successful proof.
+    for invalid in ((), refs + (_exact_ref(z),), refs + (_exact_ref(other),)):
+        with pytest.raises(ValueError):
+            compile_(candidate_limit=2, formal_refs=invalid)
+    ordinary = decode(compile_(candidate_limit=2))
+    assert ordinary["schema"] == "cogcontinuum/context/1"
+    assert "formal_assessment" not in ordinary
+    case = ReplayCase("formal-context", "logic", (), tuple(
+        (i["asset_id"], i["revision"], i["digest"]) for i in (a, b)), (),
+        candidate_limit=3, max_bytes=initial["bytes"], output_format=output_format,
+        formal_refs=refs, formal_report=expected)
+    report = evaluate_replay(store, project, [case])
+    assert report["passed"] == 1
+    assert report["results"][0]["checks"]["formal_visible_premises_and_evidence"]
+    assert report["results"][0]["checks"]["formal_report_exact"]
+    assert passport(store, project, asset_ids=["a", "b", "z"]) == before
+    _put(store, project, "a", _logic_statement([], "q"), a["revision"])
+    with pytest.raises(ValueError):
+        compile_(candidate_limit=2, formal_refs=refs)
+    assert not store.db.conn.in_transaction
+
+
+def test_formal_context_abstains_without_evidence_and_preserves_base_schema(projects):
+    import json
+    from memory_server.context_compiler import compile_context
+    from memory_server.cognitive_replay import ReplayCase, evaluate_replay
+    store, project, _ = projects
+    a = _put(store, project, "unverified", _logic_statement([], "p"))
+    refs = (_exact_ref(a),)
+    expected = {"status": "not_assessed", "reason": "context_evidence_unavailable",
+                "semantic_validity": "not_assessed", "selected": [a], "conflicts": []}
+    result = compile_context(store, project, "unverified", formal_refs=refs,
+                             include_dependencies=True)
+    data = json.loads(result["serialized_context"])
+    assert data["base_schema"] == "cogcontinuum/context/2"
+    assert data["formal_assessment"] == expected
+    assert data["context"][0]["dependencies"] == []
+    case = ReplayCase("formal-abstain", "unverified", (), (
+        (a["asset_id"], a["revision"], a["digest"]),), (),
+        dependencies=(), formal_refs=refs, formal_report=expected)
+    assert evaluate_replay(store, project, [case])["passed"] == 1
+    assert not store.db.conn.in_transaction

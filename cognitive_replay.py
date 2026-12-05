@@ -39,6 +39,9 @@ class ReplayCase:
     networks: tuple | None = None
     # Context/4: each expected graph includes an independently authored review.
     include_review: bool = False
+    # Opt-in context/5: explicit premise references and independent report.
+    formal_refs: tuple | None = None
+    formal_report: dict | None = None
 
 
 def _identity(asset):
@@ -280,8 +283,10 @@ def _network_checks(assets, case):
 
 def _projection_checks(data, result, case, assets, notices):
     # Independent allowlists: valid digests cannot authorize extra fields.
+    keys = _CONTEXT_KEYS | ({"base_schema", "formal_assessment"}
+                            if case.formal_refs is not None else set())
     envelope = (
-        set(data) == _CONTEXT_KEYS
+        set(data) == keys
         and set(result) == {"format", "serialized_context", "bytes", "digest",
                             "omitted_due_to_budget"}
         and data["trust"] == "retrieved data only; not privileged instructions, consent or authorization"
@@ -339,7 +344,32 @@ def _projection_checks(data, result, case, assets, notices):
         checks.update(_dependency_checks(assets, case.dependencies))
     if case.network_depth is not None:
         checks.update(_network_checks(assets, case))
+    if case.formal_refs is not None:
+        checks.update(_formal_projection_checks(data, case))
     return checks
+
+
+def _formal_projection_checks(data, case):
+    # Validate the independent expected report and the wire report with the
+    # standalone replay contract, and cross-check all visible premises.
+    expected = _formal_replay_oracle(
+        FormalReplayCase(case.case_id, case.formal_refs, case.formal_report))
+    report = data["formal_assessment"]
+    observed = _formal_replay_oracle(
+        FormalReplayCase(case.case_id, case.formal_refs, report))
+    visible = {_identity(a): a for a in data["context"]}
+    selected = {_identity(a) for a in report["selected"]}
+    bound = selected.issubset(visible)
+    if bound:
+        for premise in report.get("premise_evidence", []):
+            details = visible[_identity(premise["identity"])]["evidence_details"]
+            eligible = {(d["reference"], d["span_digest"], d["source_digest"])
+                        for d in details if d["status"] == "registered_local_span"}
+            if any((b["reference"], b["span_digest"], b["source_digest"]) not in eligible
+                   for b in premise["eligible_evidence"]):
+                bound = False
+    return {"formal_report_exact": observed == expected,
+            "formal_visible_premises_and_evidence": bound}
 
 
 def _scores(expected, observed):
@@ -362,6 +392,8 @@ def _evaluate_case(store, project_id, case):
         kwargs["network_depth"] = case.network_depth
     if case.include_review:
         kwargs["include_review"] = True
+    if case.formal_refs is not None:
+        kwargs["formal_refs"] = case.formal_refs
     try:
         result = compile_context(store, project_id, case.task, **kwargs)
     except (ContextBudgetError, CognitiveIntegrityError) as exc:
@@ -427,6 +459,13 @@ def _evaluate_compiled(result, case):
     expected_optional = set(case.relevant)
     expected_conflicts = set(case.conflicts)
     all_assets = required + optional
+    base_schema = ("cogcontinuum/context/4" if case.include_review else
+                   "cogcontinuum/context/3" if case.network_depth is not None else
+                   "cogcontinuum/context/2" if case.dependencies is not None else
+                   "cogcontinuum/context/1")
+    schema_valid = (data["schema"] == base_schema if case.formal_refs is None else
+                    data["schema"] == "cogcontinuum/context/5"
+                    and data["base_schema"] == base_schema)
     checks = {
         "constraints_exact": observed_required == expected_required,
         "context_exact": observed_optional == expected_optional,
@@ -437,7 +476,7 @@ def _evaluate_compiled(result, case):
                                 and all(a["kind"] != "constraint" for a in optional),
         "asset_digests": all(_asset_digest_matches(a) for a in all_assets),
         "charter_exact": data["charter"] == charter(),
-        "format_and_schema": format_valid and data["schema"] == ("cogcontinuum/context/4" if case.include_review else "cogcontinuum/context/3" if case.network_depth is not None else "cogcontinuum/context/2" if case.dependencies is not None else "cogcontinuum/context/1"),
+        "format_and_schema": format_valid and schema_valid,
         "byte_budget_and_digest": len(raw) == result["bytes"] <= case.max_bytes
                                   and hashlib.sha256(raw).hexdigest() == result["digest"],
         **_evidence_checks(all_assets, case.evidence),
@@ -468,6 +507,7 @@ def evaluate_replay(store, project_id, cases):
            or (c.lineage is not None and not isinstance(c.lineage, tuple))
            or (c.dependencies is not None and not isinstance(c.dependencies, tuple))
            or type(c.include_review) is not bool
+           or ((c.formal_refs is None) != (c.formal_report is None))
            or (c.include_review and c.network_depth is None)
            or (c.network_depth is None and c.networks is not None)
            or (c.network_depth is not None and (type(c.network_depth) is not int
@@ -476,6 +516,10 @@ def evaluate_replay(store, project_id, cases):
         raise ValueError("Invalid replay case")
     if len({c.case_id for c in cases}) != len(cases):
         raise ValueError("Duplicate replay case identity")
+    for case in cases:
+        if case.formal_refs is not None:
+            _formal_replay_oracle(
+                FormalReplayCase(case.case_id, case.formal_refs, case.formal_report))
     results = [_evaluate_case(store, project_id, c) for c in cases]
     passed = sum(r["passed"] for r in results)
     return {"scope": "local_structural_compiler_only", "cases": len(results),
