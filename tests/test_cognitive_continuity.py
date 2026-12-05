@@ -1312,6 +1312,51 @@ def test_formal_revision_preview_rejects_unselected_and_stale_targets(projects):
                                     proposed_statements={pair[0]: replacement}) is None
 
 
+def test_formal_candidate_comparison_preserves_baseline_and_writer_binding(projects, monkeypatch):
+    store, project, foreign = projects
+    approved, binding, b = _formal_preview_write_fixture(store, project)
+    pairs = binding["pairs"]
+    ref = _exact_ref(approved["target"])
+    alternatives = [{ref: approved["statement"]},
+                    {ref: _logic_statement([], "s")},
+                    {ref: "Unformalized synthetic claim"}]
+    baseline = store.assess_joint_logic(project, pairs)
+    expected = [store.assess_joint_logic(project, pairs, proposed_statements=p)["proposal"]
+                for p in alternatives]
+    before = passport(store, project, asset_ids=["a", "a-challenge", "b", "b-challenge"])
+    original = store._assess_joint_logic_snapshot
+    snapshots = []
+
+    def observe(conn, project_id, selected, proposals, revisions, current, context_refs):
+        assert conn.in_transaction
+        snapshots.append((revisions, current))
+        return original(conn, project_id, selected, proposals, revisions, current, context_refs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_assess_joint_logic_snapshot", observe)
+        report = store.compare_formal_revision_candidates(project, pairs, alternatives)
+        assert len(snapshots) == 4
+        assert all(r is snapshots[0][0] and c is snapshots[0][1] for r, c in snapshots)
+    assert report["baseline"] == baseline
+    assert report["alternatives"] == expected
+    assert expected[0]["introduced_conflicts"] == ["r"]
+    assert expected[1]["removed_conflicts"] == ["p"]
+    assert expected[2] == {"status": "not_assessed", "reason": "unsupported_statement"}
+    assert expected[0]["preview_digest"] == binding["digest"]
+    assert store.compare_formal_revision_candidates(project, pairs[::-1], alternatives[::-1])[
+        "alternatives"] == expected[::-1]
+    assert store.compare_formal_revision_candidates(foreign, pairs, alternatives) is None
+    for invalid in ([], alternatives * 3, [alternatives[0]] * 2,
+                    [{pairs[0][1]: approved["statement"]}], [{}]):
+        with pytest.raises(ValueError):
+            store.compare_formal_revision_candidates(project, pairs, invalid)
+    assert passport(store, project, asset_ids=["a", "a-challenge", "b", "b-challenge"]) == before
+    assert not store.db.conn.in_transaction
+    identity, = store.revise_joint_counterexamples(project, [approved], logic_preview=binding)
+    assert identity["revision"] == 2
+    assert store.compare_formal_revision_candidates(project, pairs, alternatives) is None
+
+
 def test_formal_revision_preview_requires_baseline_evidence(projects):
     store, project, foreign = projects
     _, _, evidence = _evidence_fixture(store, project)

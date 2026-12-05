@@ -559,6 +559,19 @@ def _formal_context_refs(context_refs, pairs):
     return tuple(sorted(refs))
 
 
+def _formal_proposals(pairs, proposed_statements):
+    if not isinstance(proposed_statements, dict):
+        raise ValueError("Explicit proposed statements required")
+    proposals = dict(proposed_statements)
+    targets = {target for target, _ in pairs}
+    challengers = {challenger for _, challenger in pairs}
+    if (not proposals or not set(proposals).issubset(targets - challengers)
+            or not all(isinstance(v, str) and 0 < len(v) <= 4096
+                       for v in proposals.values())):
+        raise ValueError("Invalid proposed target or statement")
+    return proposals
+
+
 class CognitiveStore:
     def __init__(self, db):
         self.db = db
@@ -724,17 +737,8 @@ class CognitiveStore:
             raise ValueError("Explicit formal assessment scope required")
         if not pairs and proposed_statements is not None:
             raise ValueError("Formal revision preview requires review pairs")
-        proposals = None
-        if proposed_statements is not None:
-            if not isinstance(proposed_statements, dict):
-                raise ValueError("Explicit proposed statements required")
-            proposals = dict(proposed_statements)
-            targets = {target for target, _ in pairs}
-            challengers = {challenger for _, challenger in pairs}
-            if (not proposals or not set(proposals).issubset(targets - challengers)
-                    or not all(isinstance(v, str) and 0 < len(v) <= 4096
-                               for v in proposals.values())):
-                raise ValueError("Invalid proposed target or statement")
+        proposals = (None if proposed_statements is None else
+                     _formal_proposals(pairs, proposed_statements))
         self._init()
         conn = self.db.conn
         with conn:
@@ -743,6 +747,44 @@ class CognitiveStore:
             current = _verified_history(conn, project_id, revision_index=revisions)
             return self._assess_joint_logic_snapshot(
                 conn, project_id, pairs, proposals, revisions, current, context_refs)
+
+    def compare_formal_revision_candidates(self, project_id, pairs, candidates, *,
+                                           context_refs=()):
+        """Compare explicitly supplied alternatives in one verified snapshot.
+
+        No automatic generation, ranking, selection, semantic adjudication or
+        authorization. Each candidate retains the existing single-preview
+        contract, including its exact write-time revalidation digest if
+        available. A candidate never changes another candidate's baseline.
+        """
+        pairs = _joint_review_pairs(pairs)
+        context_refs = _formal_context_refs(context_refs, pairs)
+        if not isinstance(candidates, (list, tuple)) or not 1 <= len(candidates) <= 8:
+            raise ValueError("Explicit revision candidates required (1–8)")
+        proposals = tuple(_formal_proposals(pairs, candidate) for candidate in candidates)
+        if len({tuple(sorted(p.items())) for p in proposals}) != len(proposals):
+            raise ValueError("Duplicate revision candidate")
+
+        self._init()
+        conn = self.db.conn
+        with conn:
+            conn.execute("BEGIN")
+            revisions = {}
+            current = _verified_history(conn, project_id, revision_index=revisions)
+            baseline = self._assess_joint_logic_snapshot(
+                conn, project_id, pairs, None, revisions, current, context_refs)
+            if baseline is None:
+                return None
+            alternatives = []
+            for proposal in proposals:
+                report = self._assess_joint_logic_snapshot(
+                    conn, project_id, pairs, proposal, revisions, current, context_refs)
+                if report is None or {k: v for k, v in report.items()
+                                      if k != "proposal"} != baseline:
+                    raise CognitiveIntegrityError("Inconsistent revision candidate baseline")
+                alternatives.append(report["proposal"])
+            return {"scope": "local_formal_revision_candidates_only",
+                    "baseline": baseline, "alternatives": alternatives}
 
     @staticmethod
     def _assess_joint_logic_snapshot(conn, project_id, pairs, proposals, revisions, current,
