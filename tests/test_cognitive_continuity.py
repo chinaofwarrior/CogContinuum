@@ -1418,6 +1418,84 @@ def test_generated_formal_candidates_fail_closed_on_unsupported_or_excess_scope(
     assert not store.db.conn.in_transaction
 
 
+def test_generated_joint_candidates_are_opt_in_and_bind_atomic_write(projects):
+    store, project, foreign = projects
+    _, _, evidence = _evidence_fixture(store, project)
+    a, ca, pair_a = _logic_pair(store, project, "a", _logic_statement([], "p"),
+                                _logic_statement([], "!p"), evidence["id"])
+    b, cb, pair_b = _logic_pair(store, project, "b", _logic_statement([], "q"),
+                                _logic_statement([], "!q"), evidence["id"])
+    alt = store.put(project, "a-alt", "counterexample",
+                    _logic_statement(["q"], "!p"), "Synthetic rationale",
+                    [_exact_ref(a), evidence["id"]])
+    pair_alt = (_exact_ref(a), _exact_ref(alt))
+    pairs = [pair_a, pair_b, pair_alt]
+    ids = ["a", "a-challenge", "a-alt", "b", "b-challenge"]
+    before = passport(store, project, asset_ids=ids)
+    single = store.generate_formal_revision_candidates(project, pairs)
+    report = store.generate_formal_revision_candidates(project, pairs, include_joint=True)
+    assert "joint_candidates" not in single
+    assert {k: v for k, v in report.items() if k != "joint_candidates"} == single
+    assert len(single["candidates"]) == 3
+    joint = report["joint_candidates"]
+    assert len(joint) == 2
+    assert report == store.generate_formal_revision_candidates(
+        project, pairs[::-1], include_joint=True)
+    assert store.generate_formal_revision_candidates(foreign, pairs, include_joint=True) is None
+    assert passport(store, project, asset_ids=ids) == before
+    assert not store.db.conn.in_transaction
+    for item in joint:
+        proposal = item["proposed_statements"]
+        assert set(proposal) == {pair_a[0], pair_b[0]}
+        assert item["proposal"] == store.assess_joint_logic(
+            project, pairs, proposed_statements=proposal)["proposal"]
+        assert item["challenger_refs_by_target"][pair_b[0]] == [pair_b[1]]
+    selected = next(item for item in joint
+                    if item["proposed_statements"][pair_a[0]] == _logic_statement([], "!p"))
+    assert selected["challenger_refs_by_target"][pair_a[0]] == [pair_a[1]]
+    assert selected["proposal"]["removed_conflicts"] == ["p", "q"]
+    reviews = store.prepare_joint_review(project, [pair_a, pair_b])["reviews"]
+    approved = [
+        dict(target=item["target"], challenger=item["challenger"],
+             statement=selected["proposed_statements"][_exact_ref(item["target"])],
+             rationale="Explicit synthetic approval",
+             reviewed_evidence=item["eligible_evidence"])
+        for item in reviews
+    ]
+    identities = store.revise_joint_counterexamples(
+        project, approved, logic_preview={
+            "pairs": pairs, "digest": selected["proposal"]["preview_digest"]})
+    assert len(identities) == 2
+    assert all(identity["revision"] == 2 for identity in identities)
+    assert store.generate_formal_revision_candidates(project, pairs, include_joint=True) is None
+
+
+def test_generated_joint_candidate_bound_rejects_before_preview(projects, monkeypatch):
+    store, project, _ = projects
+    _, _, evidence = _evidence_fixture(store, project)
+    pairs = []
+    for i in range(4):
+        symbol = f"j{i}"
+        _, _, pair = _logic_pair(store, project, f"joint-{i}",
+                                  _logic_statement([], symbol),
+                                  _logic_statement([], "!" + symbol), evidence["id"])
+        pairs.append(pair)
+    assert len(store.generate_formal_revision_candidates(project, pairs)["candidates"]) == 4
+    report = store.generate_formal_revision_candidates(project, pairs[:3], include_joint=True)
+    assert len(report["candidates"]) == 3
+    assert len(report["joint_candidates"]) == 4
+
+    def unexpected_preview(*args, **kwargs):
+        pytest.fail("Overflow must be rejected before evaluating candidates")
+
+    monkeypatch.setattr(store, "_compare_formal_candidates_snapshot", unexpected_preview)
+    with pytest.raises(ValueError, match="eight"):
+        store.generate_formal_revision_candidates(project, pairs, include_joint=True)
+    assert not store.db.conn.in_transaction
+    with pytest.raises(ValueError, match="boolean"):
+        store.generate_formal_revision_candidates(project, pairs, include_joint=1)
+
+
 def test_formal_revision_preview_requires_baseline_evidence(projects):
     store, project, foreign = projects
     _, _, evidence = _evidence_fixture(store, project)
