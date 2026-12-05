@@ -1005,6 +1005,27 @@ approval to deny the operation. A digest is not proof of source identity
 or evidence truth. No network transfer is performed by this command.
 
 
+### Explicit structured evidence locations (Passport v4)
+
+A local host may additionally set `include_locations=True` on `passport()`,
+or use `--include-locations` on the interactive export CLI, with explicit
+evidence IDs. Only selected spans receive a location object containing page,
+paragraph, section title, line and character positions. The full object is
+included in the approved bundle digest. Coordinates must be null or
+nonnegative signed-64-bit integers (not booleans); ranges must be ordered.
+Section titles must be text and may themselves be private. Review them before
+approving disclosure. Arbitrary metadata, source trust and unselected spans
+are not exported. Locations are declared provenance, not authenticated
+positions in an independently retrieved document.
+
+V4 retains the v3 receipt envelope; receipts still require separate explicit
+selection. V1–V3 exports and imports are unchanged unless the flag is set.
+Import preserves locations in the existing evidence table in the same
+transaction as cognitive history and receipts. An existing span must match
+all selected fields; even a prior v2/v3 import without matching coordinates
+causes a conflict rather than overwriting local provenance. Re-export requires
+fresh approval; no trust or permissions are inherited.
+
 ### Optional referenced evidence (Passport v2)
 
 The default export remains v1 (asset histories and reference strings only).
