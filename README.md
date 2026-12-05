@@ -641,6 +641,23 @@ retains the existing V2 result and digest. Evidence eligibility is an
 integrity gate, not proof that an ordinary premise is true. No new
 remote interface or authority is granted.
 
+### Compare explicit formal revision alternatives
+
+An authorized local host may call
+`store.compare_formal_revision_candidates(project_id, pairs, candidates,
+context_refs=())` with one to eight distinct replacement mappings, each in
+the existing `proposed_statements` format. All alternatives use one verified
+read transaction and the same unchanged baseline; input candidate order is
+retained. The result contains the baseline and a list of existing proposal
+reports, including lost/gained consequences, conflict changes and preview
+digests when available. Unsupported replacements remain unassessed rather
+than being omitted. Missing or stale selected identities return null.
+Each eligible digest is compatible with the existing explicitly approved
+joint writer, which independently revalidates it before mutation.
+No candidate is automatically generated, ranked, selected or applied;
+formal consistency is not evidence truth or semantic quality. No new MCP
+endpoint, permissions, storage, or network operation is introduced.
+
 ### Atomic authorized joint revision
 
 A trusted local host that has independently reviewed and explicitly approved
