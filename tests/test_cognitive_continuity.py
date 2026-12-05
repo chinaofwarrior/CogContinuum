@@ -2458,3 +2458,87 @@ def test_prepare_behavior_pair_from_independent_context(projects, fmt):
 
     assert passport(store, project, asset_ids=["synthetic-rule"]) == before
     assert not store.db.conn.in_transaction
+
+
+def _located_bundle(store, project):
+    from memory_server.steelprint import MemorySteelprint
+    steel = MemorySteelprint(store.db)
+    source = steel.register_source(project, "synthetic://position", content="Synthetic manual")
+    location = dict(page_number=3, paragraph_number=2, section_title="Synthetic section",
+                    line_start=10, line_end=14, char_start=0, char_end=50)
+    span = steel.add_evidence(source["id"], "Synthetic located rule", locator="section 3",
+                              metadata={"not_authorized": "excluded metadata"}, **location)
+    steel.add_evidence(source["id"], "Unselected synthetic quote", section_title="Excluded section")
+    store.put(project, "located", "method", "Synthetic located rule", "Synthetic rationale",
+              ["steelprint:" + span["id"]])
+    args = dict(asset_ids=["located"], evidence_ids=[span["id"]])
+    return args, location, passport(store, project, **args, include_locations=True)
+
+
+def test_passport_structured_locations_roundtrip(projects, tmp_path):
+    store, source, _ = projects
+    args, location, bundle = _located_bundle(store, source)
+    legacy = passport(store, source, **args)
+    assert legacy["payload"]["schema"] == "cogcontinuum/passport/2"
+    assert "location" not in legacy["payload"]["evidence"][0]
+    assert bundle["payload"]["schema"] == "cogcontinuum/passport/4"
+    assert bundle["payload"]["evidence"][0]["location"] == location
+    assert "Excluded section" not in canonical(bundle)
+    assert "excluded metadata" not in canonical(bundle)
+    with pytest.raises(ValueError):
+        passport(store, source, asset_ids=["located"], include_locations=True)
+    dest = MemoryDB(str(tmp_path / "located-destination.db"))
+    try:
+        pid = dest.create_project("destination")["id"]
+        target = CognitiveStore(dest)
+        assert _import(target, pid, bundle)["evidence_inserted"] == 1
+        assert _import(target, pid, bundle)["evidence_inserted"] == 0
+        assert passport(target, pid, **args, include_locations=True) == bundle
+        assert passport(target, pid, **args) == legacy
+        row = dest.conn.execute("SELECT * FROM evidence_spans WHERE id=?",
+                                (args["evidence_ids"][0],)).fetchone()
+        assert {key: row[key] for key in location} == location
+        assert row["metadata"] == "{}"
+        assert dest.conn.execute("SELECT trust_score FROM provenance_sources").fetchone()[0] == 0.0
+    finally:
+        dest.close()
+
+
+@pytest.mark.parametrize("mutation", [
+    {"page_number": True}, {"line_start": -1}, {"line_start": 15},
+    {"char_end": 2**63}, {"paragraph_number": 1.5},
+    {"section_title": ["invalid"]}, {"extra": "not authorized"},
+])
+def test_passport_rejects_rehashed_invalid_locations(projects, mutation):
+    store, source, target = projects
+    _, _, bundle = _located_bundle(store, source)
+    bundle["payload"]["evidence"][0]["location"].update(mutation)
+    bundle["digest"] = digest(bundle["payload"])
+    with pytest.raises(ValueError, match="location|section title"):
+        _import(store, target, bundle)
+    assert not store.db.conn.in_transaction
+    with pytest.raises(ValueError):
+        passport(store, target, asset_ids=["located"])
+
+
+def test_passport_location_collision_is_atomic_and_never_rewrites(projects, tmp_path):
+    store, source, _ = projects
+    args, location, bundle = _located_bundle(store, source)
+    dest = MemoryDB(str(tmp_path / "legacy-location.db"))
+    try:
+        pid = dest.create_project("destination")["id"]
+        target = CognitiveStore(dest)
+        legacy = passport(store, source, **args)
+        _import(target, pid, legacy)
+        _put(store, source, "additional")
+        expanded = passport(store, source, asset_ids=["located", "additional"],
+                            evidence_ids=args["evidence_ids"], include_locations=True)
+        with pytest.raises(ValueError, match="evidence identity conflict"):
+            _import(target, pid, expanded)
+        assert passport(target, pid, **args) == legacy
+        with pytest.raises(ValueError):
+            passport(target, pid, asset_ids=["additional"])
+        assert dest.conn.execute("SELECT page_number FROM evidence_spans").fetchone()[0] is None
+        assert not dest.conn.in_transaction
+    finally:
+        dest.close()
