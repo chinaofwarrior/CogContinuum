@@ -59,6 +59,10 @@ def _validate_location(location):
 
 def _valid_local_span(row, span_hash: str) -> bool:
     """Match the cognitive recall/Passport structural integrity boundary."""
+    try:
+        _validate_location({key: row[key] for key in _LOCATION_FIELDS})
+    except ValueError:
+        return False
     quote, source_digest = row["quoted_text"], row["source_content_hash"]
     return (
         isinstance(quote, str) and bool(quote.strip())
@@ -348,7 +352,7 @@ class MemorySteelprint:
     def get_memory_steelprint(self, memory_id: str) -> dict:
         rows = self.db.conn.execute(
             """SELECT ms.*, e.quoted_text, e.page_number, e.paragraph_number,
-                      e.section_title, e.line_start, e.line_end, e.locator,
+                      e.section_title, e.line_start, e.line_end, e.char_start, e.char_end, e.locator,
                       s.uri, s.title AS source_title, s.version, s.trust_score,
                       e.content_hash AS span_content_hash,
                       e.source_id, s.content_hash AS source_content_hash,
@@ -373,6 +377,8 @@ class MemorySteelprint:
             # the existing public stamp response.
             item.pop("source_id")
             item.pop("source_content_hash")
+            item.pop("char_start")
+            item.pop("char_end")
             claim = (item["claim_subject"], item["claim_predicate"],
                      item["claim_object"], item["support_type"])
             expected = _stamp_digest(memory_id, item["memory_revision"], content,

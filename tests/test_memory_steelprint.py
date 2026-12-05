@@ -1202,3 +1202,65 @@ def test_location_ingestion_rejects_invalid_values_before_sqlite(tmp_path, locat
         assert valid["char_end"] == 2**63 - 1
     finally:
         db.close()
+
+
+@pytest.mark.parametrize("fields", [
+    {"page_number": 1.5}, {"char_end": -1}, {"section_title": b"invalid"},
+    {"line_start": 4, "line_end": 3}, {"char_start": 4, "char_end": 3},
+])
+def test_invalid_stored_location_is_unusable_without_erasing_history(tmp_path, fields):
+    from memory_server.cognitive_store import CognitiveStore
+
+    db, project, service, source, evidence = _setup(tmp_path)
+    try:
+        pid, eid = project["id"], evidence["id"]
+        memory = db.write_memory(project_id=pid, memory_type="fact",
+                                 title="Synthetic memory", content=evidence["quoted_text"])
+        mid = memory["id"]
+        stamp = service.stamp_memory(mid, [eid])["evidence"][0]
+        assert "char_start" not in stamp and "char_end" not in stamp
+        store = CognitiveStore(db)
+        asset = store.put(pid, "synthetic-location", "method",
+                          evidence["quoted_text"], "Synthetic rationale", ["steelprint:" + eid])
+        ref = "cognitive:{asset_id}@{revision}:{digest}".format(**asset)
+
+        def exact():
+            return store.recall_revision(pid, ref)["asset"]["evidence_details"][0]
+
+        def verify():
+            return service.verify_answer(
+                pid, "Synthetic question?", evidence["quoted_text"],
+                claims=[{"text": evidence["quoted_text"], "evidence_ids": [eid]}],
+                policy="strict",
+            )
+
+        assert exact()["status"] == "registered_local_span"
+        assert "page_number" not in exact() and "location" not in exact()
+        assert verify()["status"] == "grounded"
+        assignments = ", ".join(key + "=?" for key in fields)
+        with db.conn:
+            db.conn.execute("UPDATE evidence_spans SET " + assignments + " WHERE id=?",
+                            (*fields.values(), eid))
+        assert exact() == {"reference": "steelprint:" + eid, "status": "integrity_mismatch"}
+        assert store.recall(pid, "synthetic-location")["context"][0]["evidence_details"] == [exact()]
+        assert service.get_memory_steelprint(mid)["evidence"] == []
+        with pytest.raises(ValueError, match="Evidence unavailable"):
+            service.stamp_memory(mid, [eid])
+        assert not db.conn.in_transaction
+        refused = verify()
+        assert refused["status"] == "refused"
+        assert refused["citation_coverage"] == 0.0
+        assert refused["claims"][0]["support_score"] == 0.0
+        assert db.conn.execute("SELECT COUNT(*) FROM memory_steelprints WHERE memory_id=?",
+                               (mid,)).fetchone()[0] == 1
+        assert service.get_evidence(eid)["quoted_text"] == evidence["quoted_text"]
+
+        with db.conn:
+            db.conn.execute("UPDATE evidence_spans SET " + assignments + " WHERE id=?",
+                            (*(evidence[key] for key in fields), eid))
+        assert exact()["status"] == "registered_local_span"
+        assert service.get_memory_steelprint(mid)["evidence"][0]["id"] == stamp["id"]
+        assert verify()["status"] == "grounded"
+        assert not db.conn.in_transaction
+    finally:
+        db.close()

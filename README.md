@@ -399,6 +399,11 @@ source digests and non-text source identity, quotation or locator fields before
 committing. Structured location inputs follow the same contract as Passport v4:
 nullable nonnegative signed-64-bit integers (not booleans), ordered ranges,
 and a text section title, validated before SQLite can coerce input types.
+Local recall, revision review, active stamps and answer verification also reject
+malformed stored coordinates without deleting historical evidence or stamps.
+Coordinates are checked internally, not added to default recall or stamp output.
+This is structural validation, not authentication of a valid-looking location.
+Passport versions that omit coordinates still do not export them.
 New evidence cannot attach to a structurally invalid legacy source;
 existing records are preserved. An explicitly supplied digest is a declaration,
 not proof that the external source was fetched or authenticated.
