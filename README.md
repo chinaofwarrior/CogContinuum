@@ -399,6 +399,10 @@ source digests and non-text source identity, quotation or locator fields before
 committing. New evidence cannot attach to a structurally invalid legacy source;
 existing records are preserved. An explicitly supplied digest is a declaration,
 not proof that the external source was fetched or authenticated.
+Answer sentence coverage preserves dots between digits (decimal quantities,
+scientific notation and dotted versions), while still checking subsequent
+sentences for missing citations. Numeric support still requires matching
+literal quantities; lexical grounding is not semantic entailment.
 A missing or foreign span remains unresolved. Passport v1 retains the
 pins without transferring the evidence. For v2, selected evidence must
 match every pin for that ID in the exported histories; conflicting
