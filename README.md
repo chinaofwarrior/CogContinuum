@@ -730,6 +730,37 @@ explicit path. This does not infer semantic validity, resolve disagreement
 between multiple challengers automatically, rewrite dependent claims, or
 grant additional authority. No remote endpoint is added.
 
+### Local reviewed revision receipts
+
+Every successful reviewed single or joint write now stores a versioned
+receipt in the same SQLite transaction as all successor revisions. It
+records the exact predecessor, successor, explicitly reviewed challenger
+identities and supplied evidence digest pairs for every changed target.
+When a formal preview was supplied, the receipt also records its selected
+pairs, context references and full write-time revalidated formal report.
+Statements and rationales remain in the exact successor history rather
+than being duplicated in the receipt. Failure to persist any receipt row
+rolls back every successor and receipt in the batch.
+
+An authorized local host can call
+`store.recall_revision_receipt(project_id, successor_ref)` with an exact
+historical successor reference. It returns the receipt and its
+project-bound SHA-256 digest, checking canonical serialization, exact
+historical identities and the matching receipt rows for all successors in
+the batch. Every successor in a joint batch resolves to the same receipt,
+including after a later ordinary revision. The host must be authorized
+to disclose the entire joint scope; this is not an asset-level permission
+filter, proof of actual consent, or semantic adjudication. Hashes are
+integrity checks, not signatures or authentication of the original reviewer.
+A missing receipt returns null, including for legacy or ordinary writes.
+Deletion of all receipt rows cannot be detected by this mechanism.
+
+The local receipt table is created additively; no legacy receipt is
+fabricated. Passport V1/V2 exports and imports are unchanged and do not
+transport these receipts. A history-only import does not attest that a
+reviewed transaction happened at its destination. No remote endpoint,
+network transfer or new permissions are added.
+
 ### Post-revision impact review
 
 After an approved single or joint revision, a trusted local host can call
