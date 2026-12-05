@@ -394,6 +394,11 @@ rows are not returned as registered evidence; their contents are withheld.
 The same structural checks apply to Steelprint stamp creation, live stamp
 recall, conflict detection and answer grounding. Invalid spans do not erase
 historical stamps; this is structural integrity, not source authentication.
+New Steelprint source registration and evidence ingestion also reject malformed
+source digests and non-text source identity, quotation or locator fields before
+committing. New evidence cannot attach to a structurally invalid legacy source;
+existing records are preserved. An explicitly supplied digest is a declaration,
+not proof that the external source was fetched or authenticated.
 A missing or foreign span remains unresolved. Passport v1 retains the
 pins without transferring the evidence. For v2, selected evidence must
 match every pin for that ID in the exported histories; conflicting
