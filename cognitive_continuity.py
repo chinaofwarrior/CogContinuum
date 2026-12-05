@@ -49,20 +49,42 @@ def _pinned_digests(assets):
     return pins
 
 
-def _validate_evidence(items, assets):
+_LOCATION_FIELDS = ("page_number", "paragraph_number", "section_title",
+                    "line_start", "line_end", "char_start", "char_end")
+
+
+def _validate_location(location):
+    if not isinstance(location, dict) or set(location) != set(_LOCATION_FIELDS):
+        raise ValueError("Invalid Passport evidence location fields")
+    if not isinstance(location["section_title"], str):
+        raise ValueError("Invalid Passport evidence section title")
+    for key in _LOCATION_FIELDS:
+        if key == "section_title":
+            continue
+        value = location[key]
+        if value is not None and (type(value) is not int or not 0 <= value <= 2**63 - 1):
+            raise ValueError("Invalid Passport evidence location coordinate")
+    for start, end in (("line_start", "line_end"), ("char_start", "char_end")):
+        if (location[start] is not None and location[end] is not None
+                and location[start] > location[end]):
+            raise ValueError("Invalid Passport evidence location range")
+
+
+def _validate_evidence(items, assets, *, locations=False):
     if not isinstance(items, list):
         raise ValueError("Invalid Passport evidence")
     refs = _referenced_spans(assets)
     pins = _pinned_digests(assets)
     seen, sources = set(), {}
     for item in items:
-        if not isinstance(item, dict) or set(item) != {
-            "id", "source_id", "uri", "version", "source_digest",
-            "locator", "quoted_text", "span_digest",
-        }:
+        fields = {"id", "source_id", "uri", "version", "source_digest",
+                  "locator", "quoted_text", "span_digest"}
+        if not isinstance(item, dict) or set(item) != (fields | {"location"} if locations else fields):
             raise ValueError("Invalid Passport evidence fields")
-        if not all(isinstance(v, str) for v in item.values()):
+        if not all(isinstance(item[key], str) for key in fields):
             raise ValueError("Invalid Passport evidence values")
+        if locations:
+            _validate_location(item["location"])
         key, source = item["id"], item["source_id"]
         if not _asset_id(key) or not _asset_id(source) or key not in refs or key in seen:
             raise ValueError("Unselected or duplicate Passport evidence")
@@ -79,7 +101,7 @@ def _validate_evidence(items, assets):
             raise ValueError("Conflicting Passport source identity")
 
 
-def _export_evidence(conn, project_id, assets, evidence_ids):
+def _export_evidence(conn, project_id, assets, evidence_ids, *, locations=False):
     if not isinstance(evidence_ids, (list, tuple)) or not evidence_ids or not all(
         _asset_id(key) for key in evidence_ids
     ) or len(set(evidence_ids)) != len(evidence_ids):
@@ -96,8 +118,15 @@ def _export_evidence(conn, project_id, assets, evidence_ids):
         ).fetchone()
         if row is None:
             raise ValueError("Selected evidence unavailable in source project")
-        items.append(dict(row))
-    _validate_evidence(items, assets)
+        item = dict(row)
+        if locations:
+            position = conn.execute(
+                "SELECT " + ",".join(_LOCATION_FIELDS) + " FROM evidence_spans WHERE id=?",
+                (key,),
+            ).fetchone()
+            item["location"] = dict(position)
+        items.append(item)
+    _validate_evidence(items, assets, locations=locations)
     return items
 
 
@@ -127,13 +156,18 @@ def _import_evidence(conn, project_id, items):
         elif tuple(old) != source:
             raise ValueError("Passport source identity conflict")
         span = (item["source_id"], item["locator"], item["quoted_text"], item["span_digest"])
+        fields = ("source_id", "locator", "quoted_text", "content_hash")
+        if "location" in item:
+            fields += _LOCATION_FIELDS
+            span += tuple(item["location"][key] for key in _LOCATION_FIELDS)
         old = conn.execute(
-            "SELECT source_id,locator,quoted_text,content_hash FROM evidence_spans WHERE id=?",
+            "SELECT " + ",".join(fields) + " FROM evidence_spans WHERE id=?",
             (item["id"],),
         ).fetchone()
         if old is None:
             conn.execute(
-                "INSERT INTO evidence_spans (id,source_id,locator,quoted_text,content_hash) VALUES (?,?,?,?,?)",
+                "INSERT INTO evidence_spans (id," + ",".join(fields) + ") VALUES ("
+                + ",".join("?" for _ in range(len(fields) + 1)) + ")",
                 (item["id"], *span),
             )
             inserted += 1
@@ -273,7 +307,7 @@ def recall_imported_receipt(store, project_id, receipt_digest):
 
 
 def validate_passport(bundle):
-    """Validate v1, explicit-evidence v2 or explicit-receipt v3; not authenticity."""
+    """Validate Passport v1-v4 structure and integrity; not authenticity."""
     if not isinstance(bundle, dict) or set(bundle) != {"payload", "digest"}:
         raise ValueError("Invalid passport")
     p = bundle["payload"]
@@ -284,7 +318,7 @@ def validate_passport(bundle):
         fields = {"schema", "assets"}
     elif schema == "cogcontinuum/passport/2":
         fields = {"schema", "assets", "evidence"}
-    elif schema == "cogcontinuum/passport/3":
+    elif schema in ("cogcontinuum/passport/3", "cogcontinuum/passport/4"):
         fields = {"schema", "assets", "evidence", "receipts"}
     else:
         raise ValueError("Unsupported passport schema")
@@ -311,10 +345,12 @@ def validate_passport(bundle):
         revisions[key] = rev
     summary = {"valid": True, "assets": len(revisions), "revisions": len(p["assets"]),
                "authenticity": "not verified; hashes are not signatures"}
-    if schema in ("cogcontinuum/passport/2", "cogcontinuum/passport/3"):
-        _validate_evidence(p["evidence"], p["assets"])
+    if schema in ("cogcontinuum/passport/2", "cogcontinuum/passport/3", "cogcontinuum/passport/4"):
+        _validate_evidence(p["evidence"], p["assets"], locations=schema == "cogcontinuum/passport/4")
+        if schema == "cogcontinuum/passport/4" and not p["evidence"]:
+            raise ValueError("Passport v4 requires explicit evidence")
         summary["evidence"] = len(p["evidence"])
-    if schema == "cogcontinuum/passport/3":
+    if schema in ("cogcontinuum/passport/3", "cogcontinuum/passport/4"):
         _validate_archived_receipts(p["receipts"], p["assets"])
         summary["receipts"] = len(p["receipts"])
     return summary
@@ -336,7 +372,7 @@ def _require_project(conn, project_id):
 
 
 def passport(store, project_id, *, asset_ids, evidence_ids=None, receipt_successors=None,
-             imported_receipt_digests=None):
+             imported_receipt_digests=None, include_locations=False):
     """Local host-only export of explicitly selected complete histories.
 
     The calling host must establish user authorization for these IDs and all
@@ -347,6 +383,8 @@ def passport(store, project_id, *, asset_ids, evidence_ids=None, receipt_success
         _asset_id(key) for key in asset_ids
     ) or len(set(asset_ids)) != len(asset_ids):
         raise ValueError("Explicit unique asset selection required")
+    if type(include_locations) is not bool or (include_locations and not evidence_ids):
+        raise ValueError("Explicit evidence selection required for structured locations")
     conn = _local_connection(store)
     with conn:
         conn.execute("BEGIN")
@@ -368,7 +406,8 @@ def passport(store, project_id, *, asset_ids, evidence_ids=None, receipt_success
         payload = {"schema": "cogcontinuum/passport/1", "assets": assets}
         if evidence_ids is not None:
             payload["schema"] = "cogcontinuum/passport/2"
-            payload["evidence"] = _export_evidence(conn, project_id, assets, evidence_ids)
+            payload["evidence"] = _export_evidence(
+                conn, project_id, assets, evidence_ids, locations=include_locations)
         if receipt_successors is not None or imported_receipt_digests is not None:
             payload["schema"] = "cogcontinuum/passport/3"
             payload.setdefault("evidence", [])
@@ -381,6 +420,9 @@ def passport(store, project_id, *, asset_ids, evidence_ids=None, receipt_success
                     if receipts.setdefault(item["digest"], item) != item:
                         raise ValueError("Conflicting receipt selection")
             payload["receipts"] = [receipts[key] for key in sorted(receipts)]
+        if include_locations:
+            payload["schema"] = "cogcontinuum/passport/4"
+            payload.setdefault("receipts", [])
         bundle = {"payload": payload, "digest": digest(payload)}
         validate_passport(bundle)
     return bundle
