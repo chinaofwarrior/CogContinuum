@@ -396,7 +396,10 @@ recall, conflict detection and answer grounding. Invalid spans do not erase
 historical stamps; this is structural integrity, not source authentication.
 New Steelprint source registration and evidence ingestion also reject malformed
 source digests and non-text source identity, quotation or locator fields before
-committing. New evidence cannot attach to a structurally invalid legacy source;
+committing. Structured location inputs follow the same contract as Passport v4:
+nullable nonnegative signed-64-bit integers (not booleans), ordered ranges,
+and a text section title, validated before SQLite can coerce input types.
+New evidence cannot attach to a structurally invalid legacy source;
 existing records are preserved. An explicitly supplied digest is a declaration,
 not proof that the external source was fetched or authenticated.
 Answer sentence coverage preserves dots between digits (decimal quantities,
