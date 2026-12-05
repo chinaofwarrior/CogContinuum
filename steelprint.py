@@ -82,6 +82,23 @@ def _stamp_digest(memory_id: str, revision: int, content: str, evidence_id: str,
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _bound_stamp_digest(memory_id: str, revision: int, content: str,
+                        evidence_id: str, span_hash: str, evidence, *claim: str) -> str:
+    """Bind new stamps to the cited provenance and precise location.
+
+    Trust is deliberately excluded: it is mutable local evaluation policy.
+    The digest detects inconsistent records, not an attacker who can rewrite
+    both the records and their unkeyed hashes.
+    """
+    prior = _stamp_digest(memory_id, revision, content, evidence_id, span_hash, *claim)
+    identity = [evidence[key] for key in (
+        "source_id", "uri", "version", "source_content_hash", "locator", *_LOCATION_FIELDS,
+    )]
+    payload = json.dumps(["steelprint:bound-provenance:v1", prior, identity],
+                         ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 def _tokens(text: str) -> set[str]:
     tokens = {
         token.casefold() for token in _WORD_RE.findall(text or "") if len(token) > 1
@@ -321,9 +338,9 @@ class MemorySteelprint:
             resolved.append(evidence)
         for evidence in resolved:
             evidence_id = evidence["id"]
-            stamp_hash = _stamp_digest(
+            stamp_hash = _bound_stamp_digest(
                 memory_id, memory["steelprint_revision"], memory["content"],
-                evidence_id, evidence["content_hash"],
+                evidence_id, evidence["content_hash"], evidence,
                 claim_subject, claim_predicate, claim_object, support_type,
             )
             stamp_id = _uid()
@@ -341,6 +358,14 @@ class MemorySteelprint:
                 ),
             )
         stamps = self.get_memory_steelprint(memory_id)["evidence"]
+        # INSERT OR IGNORE may encounter a historical stamp whose evidence
+        # has changed. Never report a successful stamp for an unusable row.
+        requested = {(item["id"], claim_subject, claim_predicate, claim_object, support_type)
+                     for item in resolved}
+        active = {(item["evidence_id"], item["claim_subject"], item["claim_predicate"],
+                   item["claim_object"], item["support_type"]) for item in stamps}
+        if not requested.issubset(active):
+            raise ValueError("Existing stamp does not match current evidence or claim.")
         conflicts = self._detect_conflicts_in_transaction(memory["project_id"], memory_id=memory_id)
         return {
             "memory_id": memory_id,
@@ -373,20 +398,20 @@ class MemorySteelprint:
             content = item.pop("memory_content")
             if not _valid_local_span(item, digest):
                 continue
-            # These two fields are required for validation, not a change to
-            # the existing public stamp response.
-            item.pop("source_id")
-            item.pop("source_content_hash")
-            item.pop("char_start")
-            item.pop("char_end")
             claim = (item["claim_subject"], item["claim_predicate"],
                      item["claim_object"], item["support_type"])
+            bound = _bound_stamp_digest(memory_id, item["memory_revision"], content,
+                                        item["evidence_id"], digest, item, *claim)
+            # Historical revision-bound hashes did not bind provenance.
             expected = _stamp_digest(memory_id, item["memory_revision"], content,
                                      item["evidence_id"], digest, *claim)
+            # Keep the existing public stamp disclosure unchanged.
+            for key in ("source_id", "source_content_hash", "char_start", "char_end"):
+                item.pop(key)
             # Legacy hashes are accepted only for the migration baseline.
             legacy = item["memory_revision"] == 0 and item["steelprint_hash"] == _hash(
                 memory_id, content, item["evidence_id"], digest, *claim)
-            if item["steelprint_hash"] == expected or legacy:
+            if item["steelprint_hash"] in (bound, expected) or legacy:
                 evidence.append(item)
         return {"memory_id": memory_id, "evidence": evidence}
 
