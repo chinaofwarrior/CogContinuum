@@ -495,7 +495,7 @@ def _prepare_counterexample_review(conn, project_id, target_ref, challenger_ref,
 
 # Explicit opt-in formal fragment; never infer a proposition from free text.
 # Ground predicates have one to three ordered constant arguments.
-# Legacy rules are ground-only; explicit variable rules are read-only.
+# Legacy rules are ground-only; explicit variable rules are context premises.
 _LOGIC_LITERAL = re.compile(r"!?[A-Za-z][A-Za-z0-9_.-]{0,63}(?:\([A-Za-z0-9_][A-Za-z0-9_.-]{0,63}(?:,[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}){0,2}\))?")
 
 
@@ -1049,6 +1049,7 @@ class CognitiveStore:
                 key = (identity["asset_id"], identity["revision"], identity["digest"])
                 selected[key] = asset
         context_reports = []
+        context_keys = set()
         for ref in context_refs:
             asset = _resolve_cognitive_reference(ref, revisions)
             if asset is None or asset != current.get(asset["asset_id"]):
@@ -1057,6 +1058,7 @@ class CognitiveStore:
             key = (identity["asset_id"], identity["revision"], identity["digest"])
             selected[key] = asset
             evidence = _eligible_review_spans(conn, project_id, asset, revisions)
+            context_keys.add(key)
             context_reports.append({"identity": identity, "eligible_evidence": evidence})
         result = {"status": "not_assessed", "reason": None, "conflicts": [],
                   "semantic_validity": "not_assessed",
@@ -1072,7 +1074,9 @@ class CognitiveStore:
             return result
         rules = []
         for key, asset in sorted(selected.items()):
-            rule = _formal_rule(asset["statement"], allow_variables=not pairs)
+            # Variables are permitted only in explicitly selected premises.
+            # Pair targets, challengers and proposed replacements stay ground-only.
+            rule = _formal_rule(asset["statement"], allow_variables=key in context_keys)
             if rule is None or asset["kind"] == "constraint":
                 result["reason"] = "unsupported_statement"
                 return result

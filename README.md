@@ -669,8 +669,8 @@ are unsupported. Ordinary natural-language statements are never silently
 translated to rules. Existing zero-argument bare identifiers remain valid;
 no schema changes, automatic conversion or additional disclosures occur.
 
-Standalone inference (no review pairs) also accepts a separate, explicit
-variable rule with a canonical `vars` field:
+Explicitly selected formal context premises (with or without review pairs)
+also accept a separate variable rule with a canonical `vars` field:
 `logic:{"if":["edge(?x,?y)","edge(?y,?z)"],"then":"path(?x,?z)","vars":["x","y","z"]}`.
 Declare one to three distinct ASCII variable names in sorted order (names
 start with a letter, contain only letters, digits or underscore, and are
@@ -684,8 +684,12 @@ retaining the exact rule and premise revision witnesses. Results contain
 only ground literals; the existing compiler and replay formats are retained.
 The variable fragment rejects the whole assessment on exceeding 100,000
 candidate match attempts or 4,096 derived facts, rather than returning a
-partial closure. Pair-based conflict assessment, candidate generation and
-revision previews remain ground-only; legacy two-field rule syntax and
+partial closure. Explicit variable context premises may now contribute to
+pair-based conflict assessment, candidate generation, and the bound revision
+preview, including its transaction-time revalidation. The exact context
+references and both closures remain bound by the existing preview digest.
+Targets, challengers and replacement statements remain ground-only; no
+variable rule is automatically revised. Legacy two-field rule syntax and
 all existing authorization/approval boundaries remain unchanged.
 
 The deterministic forward closure derives only consequences of selected

@@ -1321,3 +1321,114 @@ def test_variable_inference_budget_fails_without_partial_closure(monkeypatch):
         core._formal_closure(rules, include_witnesses=True)
     monkeypatch.setattr(core, "_VARIABLE_FACT_LIMIT", 10)
     assert core._formal_closure(rules, include_literals=True)[1] == ["edge(a,b)", "path(a,b)"]
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_variable_context_drives_review_candidates_and_bound_write(projects, stale):
+    import json
+    from memory_server.steelprint import MemorySteelprint
+
+    store, p, q = projects
+    steel = MemorySteelprint(store.db)
+    source = steel.register_source(p, "synthetic://variable-review", content="Synthetic")
+    span = steel.add_evidence(source["id"], "Synthetic")
+    evidence = "steelprint:" + span["id"]
+
+    def logic(premises, conclusion, variables=None):
+        rule = {"if": premises, "then": conclusion}
+        if variables is not None:
+            rule["vars"] = variables
+        return "logic:" + json.dumps(rule, sort_keys=True, separators=(",", ":"))
+
+    claim = put(store, p, "claim", logic([], "claim(a,c)"), refs=[evidence])
+    replacement = logic(["path(a,c)"], "!claim(a,c)")
+    counter = put(store, p, "counter", replacement, kind="counterexample",
+                  refs=[reference(claim), evidence])
+    left = put(store, p, "left", logic([], "edge(a,b)"), refs=[evidence])
+    right = put(store, p, "right", logic([], "edge(b,c)"), refs=[evidence])
+    rule = put(store, p, "rule",
+               logic(["edge(?x,?y)", "edge(?y,?z)"], "path(?x,?z)", ["x", "y", "z"]),
+               refs=[evidence])
+    pair = (reference(claim), reference(counter))
+    refs = [reference(item) for item in (left, right, rule)]
+    proposal = {pair[0]: replacement}
+    ids = ["claim", "counter", "left", "right", "rule"]
+    before = passport(store, p, asset_ids=ids)
+
+    # The explicit rule is necessary; unselected knowledge is not searched.
+    assert store.assess_joint_logic(p, [pair], context_refs=refs[:2])["status"] == "no_derived_conflict"
+    report = store.assess_joint_logic(
+        p, [pair], context_refs=refs, proposed_statements=proposal,
+        verify_local_reviews=True)
+    assert report["conflicts"] == [{
+        "symbol": "claim(a,c)", "positive_witness": [claim],
+        "negative_witness": [counter, left, right, rule],
+    }]
+    assert report["proposal"]["removed_conflicts"] == ["claim(a,c)"]
+    assert report["proposal"]["removed_literals"] == ["claim(a,c)"]
+    assert report["proposal"]["remaining_literals"] == [
+        "!claim(a,c)", "edge(a,b)", "edge(b,c)", "path(a,c)"]
+    generated = store.generate_formal_revision_candidates(
+        p, [pair], context_refs=refs, verify_local_reviews=True)
+    assert len(generated["candidates"]) == 1
+    assert generated["candidates"][0]["proposed_statements"] == proposal
+    assert generated["candidates"][0]["proposal"] == report["proposal"]
+    compared = store.compare_formal_revision_candidates(
+        p, [pair], [proposal], context_refs=list(reversed(refs)), verify_local_reviews=True)
+    assert compared["alternatives"] == [report["proposal"]]
+    assert store.assess_joint_logic(q, [pair], context_refs=refs) is None
+    assert passport(store, p, asset_ids=ids) == before
+
+    approved = dict(target=claim, challenger=counter, statement=replacement,
+                    rationale="Synthetic approval",
+                    reviewed_evidence=store.prepare_counterexample_review(
+                        p, *pair, bind_evidence_identity=True)["eligible_evidence"])
+    binding = {"pairs": [pair], "digest": report["proposal"]["preview_digest"]}
+    with pytest.raises(ValueError, match="preview changed"):
+        store.revise_joint_counterexamples(
+            p, [approved], logic_preview=binding, verify_local_reviews=True)
+    assert passport(store, p, asset_ids=ids) == before
+    binding["context_refs"] = refs
+    if stale:
+        put(store, p, "rule", logic(["edge(?x,?y)"], "different(?x,?y)", ["x", "y"]),
+            refs=[evidence], rev=rule["revision"])
+        snapshot = passport(store, p, asset_ids=ids)
+        with pytest.raises(ValueError, match="preview changed"):
+            store.revise_joint_counterexamples(
+                p, [approved], logic_preview=binding, verify_local_reviews=True)
+        assert passport(store, p, asset_ids=ids) == snapshot
+    else:
+        successor, = store.revise_joint_counterexamples(
+            p, [approved], logic_preview=binding, verify_local_reviews=True)
+        assert successor["revision"] == claim["revision"] + 1
+        receipt = store.recall_revision_receipt(
+            p, reference(successor), verify_current_evidence=True)
+        assert receipt["receipt"]["formal_preview"]["assessment"] == report
+        assert receipt["current_evidence"]["status"] == "verified_full_provenance"
+    assert not store.db.conn.in_transaction
+
+
+def test_variable_review_targets_and_replacements_remain_unsupported(projects):
+    from memory_server.steelprint import MemorySteelprint
+
+    store, p, _ = projects
+    steel = MemorySteelprint(store.db)
+    source = steel.register_source(p, "synthetic://variable-target", content="Synthetic")
+    evidence = "steelprint:" + steel.add_evidence(source["id"], "Synthetic")["id"]
+    variable = 'logic:{"if":["edge(?x,b)"],"then":"path(?x,b)","vars":["x"]}'
+    ground = 'logic:{"if":[],"then":"path(a,b)"}'
+    negative = 'logic:{"if":[],"then":"!path(a,b)"}'
+    for index, (target_statement, challenge_statement) in enumerate(
+            [(variable, negative), (ground, variable), (ground, negative)]):
+        target = put(store, p, "target-" + str(index), target_statement, refs=[evidence])
+        counter = put(store, p, "counter-" + str(index), challenge_statement,
+                      kind="counterexample", refs=[reference(target), evidence])
+        pair = (reference(target), reference(counter))
+        report = store.assess_joint_logic(p, [pair], proposed_statements={pair[0]: variable})
+        if index < 2:
+            assert report["reason"] == "unsupported_statement"
+            assert store.generate_formal_revision_candidates(p, [pair])["candidates"] == []
+        else:
+            assert report["status"] == "formal_conflict"
+            assert report["proposal"]["reason"] == "unsupported_statement"
+        assert "preview_digest" not in report["proposal"]
+    assert not store.db.conn.in_transaction
