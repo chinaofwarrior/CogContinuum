@@ -429,7 +429,13 @@ from the actual answer sentences, in their original order, rather than the
 caller's claim list. Only case-sensitive text matches (ignoring incidental
 whitespace) attach citations; repeated metadata merges all cited evidence,
 including opposing evidence, without increasing claim weight. Off-answer
-claims are not scored or stored in strict mode. Empty answers are refused
+claims are not scored or stored in strict mode. Repeated answer sentences
+remain separate in the audit trail, but each distinct case-sensitive,
+whitespace-normalized sentence counts only once toward strict coverage and
+mean support. The verification summary retains occurrence counts and exposes
+`score_factual_claims` and `score_cited_claims` as the scoring counts.
+This is exact-text deduplication, not semantic paraphrase detection.
+Empty answers are refused
 with zero confidence and coverage even when thresholds are zero. Balanced
 and permissive claim handling is unchanged. Numeric support requires distinct literal
 quantity occurrences in the same order within one evidence sentence; additional
