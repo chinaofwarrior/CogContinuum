@@ -494,7 +494,9 @@ def _prepare_counterexample_review(conn, project_id, target_ref, challenger_ref,
 
 
 # Explicit opt-in formal fragment; never infer a proposition from free text.
-_LOGIC_LITERAL = re.compile(r"!?[A-Za-z][A-Za-z0-9_.-]{0,63}")
+# Ground predicates have one to three ordered constant arguments.
+# No variables, wildcards, nested terms or implicit unification.
+_LOGIC_LITERAL = re.compile(r"!?[A-Za-z][A-Za-z0-9_.-]{0,63}(?:\([A-Za-z0-9_][A-Za-z0-9_.-]{0,63}(?:,[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}){0,2}\))?")
 
 
 def _formal_rule(statement):
