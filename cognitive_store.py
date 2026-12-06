@@ -495,11 +495,24 @@ def _prepare_counterexample_review(conn, project_id, target_ref, challenger_ref,
 
 # Explicit opt-in formal fragment; never infer a proposition from free text.
 # Ground predicates have one to three ordered constant arguments.
-# No variables, wildcards, nested terms or implicit unification.
+# Legacy rules are ground-only; explicit variable rules are read-only.
 _LOGIC_LITERAL = re.compile(r"!?[A-Za-z][A-Za-z0-9_.-]{0,63}(?:\([A-Za-z0-9_][A-Za-z0-9_.-]{0,63}(?:,[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}){0,2}\))?")
 
 
-def _formal_rule(statement):
+_VARIABLE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,31}")
+_VARIABLE_TERM = r"(?:[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}|\?[A-Za-z][A-Za-z0-9_]{0,31})"
+_VARIABLE_LITERAL = re.compile(
+    r"!?[A-Za-z][A-Za-z0-9_.-]{0,63}(?:\(" + _VARIABLE_TERM
+    + r"(?:," + _VARIABLE_TERM + r"){0,2}\))?")
+_VARIABLE_MATCH_LIMIT = 100_000
+_VARIABLE_FACT_LIMIT = 4096
+
+
+def _variables(literal):
+    return set(re.findall(r"\?([A-Za-z][A-Za-z0-9_]{0,31})", literal))
+
+
+def _formal_rule(statement, *, allow_variables=False):
     if not statement.startswith("logic:") or len(statement) > 4096:
         return None
     try:
@@ -509,28 +522,102 @@ def _formal_rule(statement):
             return None
     except (ValueError, TypeError, RecursionError):
         return None
-    if (not isinstance(rule, dict) or set(rule) != {"if", "then"}
-            or not isinstance(rule["if"], list) or len(rule["if"]) > 16
-            or not all(isinstance(x, str) and _LOGIC_LITERAL.fullmatch(x)
+    if not isinstance(rule, dict):
+        return None
+    variable = allow_variables and set(rule) == {"if", "then", "vars"}
+    if not variable and set(rule) != {"if", "then"}:
+        return None
+    literal_pattern = _VARIABLE_LITERAL if variable else _LOGIC_LITERAL
+    if (not isinstance(rule["if"], list) or len(rule["if"]) > 16
+            or not all(isinstance(x, str) and literal_pattern.fullmatch(x)
                        for x in rule["if"] + [rule["then"]])
             or len(set(rule["if"])) != len(rule["if"])):
         return None
+    if variable:
+        names = rule["vars"]
+        if (not isinstance(names, list) or not 1 <= len(names) <= 3
+                or not all(isinstance(n, str) and _VARIABLE_NAME.fullmatch(n) for n in names)
+                or names != sorted(set(names))):
+            return None
+        bound = set().union(*(_variables(p) for p in rule["if"]))
+        # Every declared variable must be bound in an explicit premise;
+        # no fresh entity generation or implicit universal facts.
+        if bound != set(names) or not _variables(rule["then"]) <= bound:
+            return None
     return tuple(sorted(rule["if"])), rule["then"]
+
+
+def _literal_parts(literal):
+    head, separator, arguments = literal.partition("(")
+    return head, tuple(arguments[:-1].split(",")) if separator else ()
+
+
+def _variable_instances(premises, conclusion, derived, charge):
+    """Join signed ground premises using shared, ordered variable bindings."""
+    matches = [({}, set())]
+    facts = sorted(derived)
+    for premise in premises:
+        if not _variables(premise):
+            if premise not in derived:
+                return []
+            matches = [(env, proof | derived[premise]) for env, proof in matches]
+            continue
+        head, args = _literal_parts(premise)
+        joined = []
+        for env, proof in matches:
+            for fact in facts:
+                charge()
+                fact_head, values = _literal_parts(fact)
+                if head != fact_head or len(args) != len(values):
+                    continue
+                binding = dict(env)
+                for term, value in zip(args, values):
+                    if term.startswith("?"):
+                        if binding.setdefault(term[1:], value) != value:
+                            break
+                    elif term != value:
+                        break
+                else:
+                    joined.append((binding, proof | derived[fact]))
+        matches = joined
+        if not matches:
+            return []
+    return [(re.sub(r"\?([A-Za-z][A-Za-z0-9_]{0,31})",
+                    lambda match: env[match[1]], conclusion), proof)
+            for env, proof in matches]
 
 
 def _formal_closure(rules, *, include_literals=False, include_witnesses=False):
     """Forward chaining over explicitly signed literals; no explosion."""
     derived = {}
+    variable_rules = any(any("?" in p for p in premises) for _, premises, _ in rules)
+    work = 0
+
+    def charge():
+        nonlocal work
+        work += 1
+        if work > _VARIABLE_MATCH_LIMIT:
+            raise ValueError("Formal variable inference budget exceeded")
+
     while True:
         changed = False
         for identity, premises, conclusion in rules:
-            if conclusion in derived or not all(p in derived for p in premises):
-                continue
-            witness = {identity}
-            for premise in premises:
-                witness.update(derived[premise])
-            derived[conclusion] = witness
-            changed = True
+            if any("?" in p for p in premises):
+                instances = _variable_instances(premises, conclusion, derived, charge)
+            else:
+                if conclusion in derived or not all(p in derived for p in premises):
+                    continue
+                witness = set()
+                for premise in premises:
+                    witness.update(derived[premise])
+                instances = [(conclusion, witness)]
+            for literal, proof in instances:
+                if literal in derived:
+                    continue
+                if variable_rules and len(derived) >= _VARIABLE_FACT_LIMIT:
+                    raise ValueError("Formal variable inference budget exceeded")
+                derived[literal] = proof | {identity}
+                changed = True
         if not changed:
             break
     def identities(witness):
@@ -985,7 +1072,7 @@ class CognitiveStore:
             return result
         rules = []
         for key, asset in sorted(selected.items()):
-            rule = _formal_rule(asset["statement"])
+            rule = _formal_rule(asset["statement"], allow_variables=not pairs)
             if rule is None or asset["kind"] == "constraint":
                 result["reason"] = "unsupported_statement"
                 return result
