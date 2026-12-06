@@ -394,11 +394,12 @@ def validate_passport(bundle):
     return summary
 
 
-def _local_connection(store):
+def _local_connection(store, *, initialize=True):
     conn = store.db.conn
     if conn.in_transaction:
         raise ValueError("Passport operation requires its own transaction")
-    store._init()
+    if initialize:
+        store._init()
     return conn
 
 
@@ -481,11 +482,13 @@ def import_passport(store, project_id, bundle, *, expected_digest):
     summary = validate_passport(snapshot)
     if not _matches_digest(snapshot["digest"], expected_digest):
         raise ValueError("Passport does not match confirmed digest")
-    conn = _local_connection(store)
+    conn = _local_connection(store, initialize=False)
     inserted = unchanged = 0
     with conn:
         conn.execute("BEGIN IMMEDIATE")
         _require_project(conn, project_id)
+        # First-use DDL must roll back along with the imported records.
+        store._init_schema(conn)
         for key in sorted({a["asset_id"] for a in snapshot["payload"]["assets"]}):
             _verified_history(conn, project_id, key)
         for a in snapshot["payload"]["assets"]:
