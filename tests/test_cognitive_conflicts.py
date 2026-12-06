@@ -1807,3 +1807,91 @@ def test_first_passport_import_rolls_back_schema_and_rows(projects, tmp_path):
         assert not other.conn.in_transaction
     finally:
         other.close()
+
+
+@pytest.mark.parametrize("bound,locations", [(True, True), (False, True), (True, False)])
+def test_v4_later_receipt_matches_destination_disclosed_evidence(projects, tmp_path, bound, locations):
+    from copy import deepcopy
+    from memory_server.cognitive_continuity import digest, recall_imported_receipt
+
+    store, p, q = projects
+    target, challenger, _, span = reviewed_fixture(store, p, q)
+    with store.db.conn:
+        store.db.conn.execute("UPDATE evidence_spans SET page_number=3 WHERE id=?",
+                              (span["id"],))
+    approved = store.prepare_counterexample_review(
+        p, reference(target), reference(challenger),
+        bind_evidence_identity=bound)["eligible_evidence"]
+    successor = store.revise_from_counterexample(
+        p, target, challenger, statement="Corrected claim",
+        rationale="Synthetic review", reviewed_evidence=approved)
+    ids = ["target", "challenge"]
+    history = passport(store, p, asset_ids=ids,
+                       receipt_successors=[reference(successor)])
+    evidence = passport(store, p, asset_ids=ids, evidence_ids=[span["id"]],
+                        include_locations=locations)
+    changed = deepcopy(evidence)
+    if locations:
+        changed["payload"]["evidence"][0]["location"]["page_number"] = 4
+        changed["digest"] = digest(changed["payload"])
+    key = history["payload"]["receipts"][0]["digest"]
+
+    other = MemoryDB(str(tmp_path / "reverse-receipt.db"))
+    try:
+        dest = other.create_project("synthetic-destination")["id"]
+        foreign = other.create_project("synthetic-foreign")["id"]
+        remote = CognitiveStore(other)
+        import_passport(remote, dest, changed, expected_digest=changed["digest"])
+        before = tuple(other.conn.iterdump())
+        if bound and locations:
+            with pytest.raises(ValueError, match="conflicts with destination V4 evidence"):
+                import_passport(remote, dest, history, expected_digest=history["digest"])
+            assert not other.conn.in_transaction
+            assert tuple(other.conn.iterdump()) == before
+            # A different project has no disclosed evidence to constrain it.
+            assert import_passport(remote, foreign, history,
+                                   expected_digest=history["digest"])["receipts_inserted"] == 1
+        else:
+            assert import_passport(remote, dest, history,
+                                   expected_digest=history["digest"])["receipts_inserted"] == 1
+            status = recall_imported_receipt(
+                remote, dest, key, verify_current_evidence=True)["current_evidence"]["status"]
+            assert status == ("integrity_mismatch" if bound else "legacy_digests_only")
+            assert remote.recall_revision_receipt(dest, reference(successor)) is None
+    finally:
+        other.close()
+
+    if locations:
+        separate = MemoryDB(str(tmp_path / "reverse-receipt-matching.db"))
+        try:
+            dest = separate.create_project("synthetic-destination")["id"]
+            remote = CognitiveStore(separate)
+            import_passport(remote, dest, evidence, expected_digest=evidence["digest"])
+            with separate.conn:
+                separate.conn.execute("UPDATE evidence_spans SET page_number=4 WHERE id=?",
+                                      (span["id"],))
+            before = tuple(separate.conn.iterdump())
+            with pytest.raises(ValueError, match="conflicts with destination V4 evidence"):
+                import_passport(remote, dest, history, expected_digest=history["digest"])
+            assert tuple(separate.conn.iterdump()) == before
+            assert not separate.conn.in_transaction
+            # Even a new envelope matching the changed local row cannot rewrite
+            # the previously confirmed V4 commitment.
+            with pytest.raises(ValueError, match="conflicts with prior V4 commitment"):
+                import_passport(remote, dest, changed, expected_digest=changed["digest"])
+            assert tuple(separate.conn.iterdump()) == before
+            with separate.conn:
+                separate.conn.execute("UPDATE evidence_spans SET page_number=3 WHERE id=?",
+                                      (span["id"],))
+            assert import_passport(remote, dest, history,
+                                   expected_digest=history["digest"])["receipts_inserted"] == 1
+            report = recall_imported_receipt(remote, dest, key, verify_current_evidence=True)
+            assert report["current_evidence"]["status"] == (
+                "verified_full_provenance" if bound else "legacy_digests_only")
+            assert remote.recall_revision_receipt(dest, reference(successor)) is None
+            before = tuple(separate.conn.iterdump())
+            assert import_passport(remote, dest, evidence,
+                                   expected_digest=evidence["digest"])["evidence_inserted"] == 0
+            assert tuple(separate.conn.iterdump()) == before
+        finally:
+            separate.close()
