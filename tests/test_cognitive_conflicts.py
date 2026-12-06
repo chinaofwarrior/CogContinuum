@@ -641,3 +641,103 @@ def test_dependency_review_is_opt_in_and_preserves_host_transaction(projects):
         assert conn.in_transaction
     finally:
         conn.rollback()
+
+
+@pytest.mark.parametrize("table, column, changed", [
+    ("provenance_sources", "uri", "synthetic://replacement"),
+    ("provenance_sources", "version", "synthetic-new-version"),
+    ("evidence_spans", "locator", "synthetic-new-locator"),
+    ("evidence_spans", "page_number", 8),
+    ("evidence_spans", "section_title", "Synthetic new section"),
+])
+def test_full_provenance_review_rejects_stale_approval(projects, table, column, changed):
+    store, p, q = projects
+    target, challenge, legacy, span = reviewed_fixture(store, p, q)
+    refs = reference(target), reference(challenge)
+    assert store.prepare_counterexample_review(p, *refs)["eligible_evidence"] == legacy
+    approved = store.prepare_counterexample_review(
+        p, *refs, bind_evidence_identity=True)["eligible_evidence"]
+    assert len(approved) == 1
+    assert set(approved[0]) == set(legacy[0]) | {"identity_digest"}
+    assert len(approved[0]["identity_digest"]) == 64
+    joint = store.prepare_joint_review(p, [refs], bind_evidence_identity=True)
+    assert joint["reviews"][0]["eligible_evidence"] == approved
+    before = passport(store, p, asset_ids=["target", "challenge"])
+    key = span["source_id"] if table == "provenance_sources" else span["id"]
+    with store.db.conn:
+        original = store.db.conn.execute(
+            f"SELECT {column} FROM {table} WHERE id=?", (key,)).fetchone()[0]
+        assert original != changed
+        store.db.conn.execute(f"UPDATE {table} SET {column}=? WHERE id=?", (changed, key))
+    refreshed = store.prepare_counterexample_review(
+        p, *refs, bind_evidence_identity=True)["eligible_evidence"]
+    assert refreshed[0]["identity_digest"] != approved[0]["identity_digest"]
+    assert {k: refreshed[0][k] for k in legacy[0]} == legacy[0]
+    with pytest.raises(ValueError, match="Reviewed evidence changed or unavailable"):
+        store.revise_from_counterexample(
+            p, target, challenge, statement="Corrected claim",
+            rationale="Synthetic review", reviewed_evidence=approved)
+    assert not store.db.conn.in_transaction
+    assert passport(store, p, asset_ids=["target", "challenge"]) == before
+    with store.db.conn:
+        store.db.conn.execute(f"UPDATE {table} SET {column}=? WHERE id=?", (original, key))
+    successor = store.revise_from_counterexample(
+        p, target, challenge, statement="Corrected claim",
+        rationale="Synthetic review", reviewed_evidence=approved)
+    receipt = store.recall_revision_receipt(p, reference(successor))
+    assert receipt["receipt"]["schema"] == "cogcontinuum/revision-receipt/2"
+    assert receipt["receipt"]["reviews"][0]["challenges"][0]["reviewed_evidence"] == approved
+
+
+def test_full_provenance_review_receipt_authorized_roundtrip(projects, tmp_path):
+    from memory_server.cognitive_continuity import recall_imported_receipt
+    store, p, q = projects
+    target, challenge, legacy, span = reviewed_fixture(store, p, q)
+    approved = store.prepare_counterexample_review(
+        p, reference(target), reference(challenge),
+        bind_evidence_identity=True)["eligible_evidence"]
+    successor = store.revise_from_counterexample(
+        p, target, challenge, statement="Corrected claim",
+        rationale="Synthetic review", reviewed_evidence=approved)
+    receipt = store.recall_revision_receipt(p, reference(successor))
+    history = passport(store, p, asset_ids=["target", "challenge"])
+    assert approved[0]["identity_digest"] not in str(history)
+    bundle = passport(store, p, asset_ids=["target", "challenge"],
+                      receipt_successors=[reference(successor)])
+    other = MemoryDB(str(tmp_path / "bound-review-destination.db"))
+    try:
+        dest = other.create_project("synthetic-destination")["id"]
+        remote = CognitiveStore(other)
+        import_passport(remote, dest, bundle, expected_digest=bundle["digest"])
+        archived = recall_imported_receipt(remote, dest, receipt["digest"])
+        assert archived["receipt"] == receipt["receipt"]
+        assert archived["scope"] == "imported_history_not_local_review"
+        assert remote.recall_revision_receipt(dest, reference(successor)) is None
+        again = passport(remote, dest, asset_ids=["target", "challenge"],
+                         imported_receipt_digests=[receipt["digest"]])
+        assert again["payload"]["receipts"] == bundle["payload"]["receipts"]
+    finally:
+        other.close()
+
+
+def test_full_provenance_review_mixed_contract_rejects_joint_write(projects):
+    from memory_server.steelprint import MemorySteelprint
+    store, p, q = projects
+    target, challenge, legacy, span = reviewed_fixture(store, p, q)
+    service = MemorySteelprint(store.db)
+    second = service.add_evidence(span["source_id"], "Second synthetic observation")
+    challenger = put(store, p, "challenge", "Two observations",
+                     kind="counterexample", rev=1,
+                     refs=[reference(target), legacy[0]["reference"],
+                           "steelprint:" + second["id"]])
+    approved = store.prepare_counterexample_review(
+        p, reference(target), reference(challenger),
+        bind_evidence_identity=True)["eligible_evidence"]
+    assert len(approved) == 2
+    approved[1].pop("identity_digest")
+    before = passport(store, p, asset_ids=["target", "challenge"])
+    with pytest.raises(ValueError, match="Mixed reviewed evidence identity contracts"):
+        store.revise_from_counterexample(
+            p, target, challenger, statement="Corrected claim",
+            rationale="Synthetic review", reviewed_evidence=approved)
+    assert passport(store, p, asset_ids=["target", "challenge"]) == before
