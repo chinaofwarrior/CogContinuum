@@ -1481,3 +1481,73 @@ def test_indexed_variable_rules_preserve_multi_round_and_sorted_witnesses():
               for item in witnesses}
     assert proofs["path(a,c)"] == ["b", "bc", "join"]
     assert proofs["reachable(a,c)"] == ["b", "bc", "join", "next"]
+
+def test_strict_successor_rechecks_historical_formal_preview_context(projects):
+    from memory_server.context_compiler import compile_context
+    from memory_server.steelprint import MemorySteelprint
+
+    store, p, q = projects
+    target, challenger, _, hidden = reviewed_fixture(store, p, q)
+    premise = store.revise_from_counterexample(
+        p, target, challenger, statement='logic:{"if":[],"then":"observed(a)"}',
+        rationale="Synthetic premise review",
+        reviewed_evidence=store.prepare_counterexample_review(
+            p, reference(target), reference(challenger),
+            bind_evidence_identity=True)["eligible_evidence"])
+    steel = MemorySteelprint(store.db)
+    source = steel.register_source(p, "synthetic://preview-context", content="Synthetic")
+    evidence = "steelprint:" + steel.add_evidence(source["id"], "Synthetic")["id"]
+    claim = put(store, p, "preview-claim", 'logic:{"if":[],"then":"claim(a)"}',
+                refs=[evidence])
+    replacement = 'logic:{"if":["observed(a)"],"then":"!claim(a)"}'
+    counter = put(store, p, "preview-counter", replacement, kind="counterexample",
+                  refs=[reference(claim), evidence])
+    pair = (reference(claim), reference(counter))
+    refs = [reference(premise)]
+    assessment = store.assess_joint_logic(
+        p, [pair], context_refs=refs, proposed_statements={pair[0]: replacement},
+        verify_local_reviews=True)
+    assert assessment["status"] == "formal_conflict"
+    successor, = store.revise_joint_counterexamples(
+        p, [dict(target=claim, challenger=counter, statement=replacement,
+                 rationale="Synthetic approved preview",
+                 reviewed_evidence=store.prepare_counterexample_review(
+                     p, *pair, bind_evidence_identity=True)["eligible_evidence"])],
+        logic_preview={"pairs": [pair], "context_refs": refs,
+                       "digest": assessment["proposal"]["preview_digest"]},
+        verify_local_reviews=True)
+    ref = reference(successor)
+    historical = store.recall_revision_receipt(p, ref)
+    assert historical["receipt"]["formal_preview"]["context_refs"] == refs
+    assert reference(premise) not in store.recall_revision(p, ref)["asset"]["evidence"]
+    # The premise's newer version cannot replace the explicitly bound history.
+    latest = put(store, p, "target", "Independent later claim", rev=2)
+    independent = put(store, p, "unrelated", "Unrelated claim")
+    before = compile_context(store, p, "preview-claim", candidate_limit=1)
+    assert compile_context(store, p, "preview-claim", candidate_limit=1,
+                           verify_local_reviews=True) == before
+    with store.db.conn:
+        original = store.db.conn.execute(
+            "SELECT page_number FROM evidence_spans WHERE id=?",
+            (hidden["id"],)).fetchone()[0]
+        store.db.conn.execute("UPDATE evidence_spans SET page_number=? WHERE id=?",
+                              (8, hidden["id"]))
+    assert store.recall_revision_receipt(
+        p, ref, verify_current_evidence=True)["current_evidence"]["status"] == "verified_full_provenance"
+    assert store.recall_revision_receipt(p, ref) == historical
+    assert store.recall_revision(p, reference(latest), verify_local_reviews=True)
+    assert store.recall_revision(p, reference(independent), verify_local_reviews=True)
+    assert store.recall_revision(p, ref)
+    for check in (
+            lambda: store.recall_revision(p, ref, verify_local_reviews=True),
+            lambda: compile_context(store, p, "preview-claim", candidate_limit=1,
+                                    verify_local_reviews=True)):
+        with pytest.raises(CognitiveIntegrityError, match="Current local review evidence"):
+            check()
+        assert not store.db.conn.in_transaction
+    with store.db.conn:
+        store.db.conn.execute("UPDATE evidence_spans SET page_number=? WHERE id=?",
+                              (original, hidden["id"]))
+    assert store.recall_revision(p, ref, verify_local_reviews=True)
+    assert compile_context(store, p, "preview-claim", candidate_limit=1,
+                           verify_local_reviews=True) == before
