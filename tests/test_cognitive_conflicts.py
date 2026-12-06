@@ -847,3 +847,67 @@ def test_strict_recall_rechecks_entire_joint_receipt(projects):
         with pytest.raises(CognitiveIntegrityError, match="Current local review evidence"):
             store.recall_revision(p, ref, verify_local_reviews=True)
         assert store.recall_revision_receipt(p, ref) == historical
+
+
+def test_strict_review_traverses_exact_hidden_dependencies(projects):
+    from memory_server.context_compiler import compile_context
+    store, p, q = projects
+    target, challenge, _, span = reviewed_fixture(store, p, q)
+    approved = store.prepare_counterexample_review(
+        p, reference(target), reference(challenge),
+        bind_evidence_identity=True)["eligible_evidence"]
+    reviewed = store.revise_from_counterexample(
+        p, target, challenge, statement="Corrected claim",
+        rationale="Synthetic review", reviewed_evidence=approved)
+    middle = put(store, p, "middle", "Intermediate premise", refs=[reference(reviewed)])
+    root = put(store, p, "root", "Derived conclusion",
+               refs=[reference(middle), reference(reviewed), reference(middle)])
+    independent = put(store, p, "independent", "Independent conclusion")
+    # A newer unreviewed revision must not substitute for the exact premise.
+    latest = put(store, p, "target", "Later independent claim", rev=2)
+    ref = reference(root)
+    def compile_root(strict):
+        return compile_context(store, p, "root", candidate_limit=1,
+                               verify_local_reviews=strict)
+    before = compile_root(False)
+    assert store.recall_revision(p, ref, verify_local_reviews=True)
+    assert compile_root(True) == before
+    with store.db.conn:
+        original = store.db.conn.execute(
+            "SELECT page_number FROM evidence_spans WHERE id=?", (span["id"],)).fetchone()[0]
+        store.db.conn.execute("UPDATE evidence_spans SET page_number=? WHERE id=?",
+                              (8, span["id"]))
+    assert store.recall_revision(p, reference(latest), verify_local_reviews=True)
+    assert store.recall_revision(p, reference(independent), verify_local_reviews=True)
+    assert compile_root(False) == before
+    for check in (
+            lambda: store.recall_revision(p, ref, verify_local_reviews=True),
+            lambda: store.recall(p, "root", 1, verify_local_reviews=True),
+            lambda: store.recall(p, "root", 1, include_dependencies=True,
+                                 network_depth=0, verify_local_reviews=True),
+            lambda: compile_root(True)):
+        with pytest.raises(CognitiveIntegrityError, match="Current local review evidence"):
+            check()
+        assert not store.db.conn.in_transaction
+    with store.db.conn:
+        store.db.conn.execute("UPDATE evidence_spans SET page_number=? WHERE id=?",
+                              (original, span["id"]))
+    assert compile_root(True) == before
+
+
+@pytest.mark.parametrize("link", ["foreign", "missing", "wrong_digest", "malformed"])
+def test_strict_review_rejects_unresolved_transitive_links(projects, link):
+    store, p, q = projects
+    foreign = put(store, q, "foreign", "Foreign premise")
+    local = put(store, p, "local", "Local premise")
+    refs = {"foreign": reference(foreign),
+            "missing": "cognitive:missing@1:" + "0" * 64,
+            "wrong_digest": reference(local)[:-64] + "0" * 64,
+            "malformed": "cognitive:malformed"}
+    middle = put(store, p, "middle", "Intermediate", refs=[refs[link]])
+    root = put(store, p, "root", "Conclusion", refs=[reference(middle)])
+    assert store.recall_revision(p, reference(root))
+    with pytest.raises(CognitiveIntegrityError, match="Local review dependency cannot be resolved"):
+        store.recall_revision(p, reference(root), verify_local_reviews=True)
+    assert not store.db.conn.in_transaction
+    assert store.recall_revision(q, reference(foreign), verify_local_reviews=True)
