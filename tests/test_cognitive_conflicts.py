@@ -1266,8 +1266,16 @@ def test_explicit_variable_joins_replay_compile_and_transfer(projects, tmp_path)
     assert store.assess_joint_logic(q, context_refs=refs) is None
 
     def compiled(current, project):
-        report = compile_context(current, project, "variable join", formal_refs=refs)
-        return json.loads(report["serialized_context"])["formal_assessment"]
+        # Explicit formal scopes must belong to the recalled candidates.
+        # The shared asset ID term "var" matches every synthetic premise;
+        # an unrelated query must not bypass that existing boundary.
+        with pytest.raises(ValueError, match="Formal scope is not in current recalled candidates"):
+            compile_context(current, project, "variable join", formal_refs=refs)
+        report = compile_context(current, project, "var", formal_refs=refs,
+                                 verify_local_reviews=True)
+        payload = json.loads(report["serialized_context"])
+        assert {a["asset_id"] for a in payload["context"]} == set(assets)
+        return payload["formal_assessment"]
 
     assert compiled(store, p) == expected
     bundle = passport(store, p, asset_ids=list(assets), evidence_ids=[span["id"]])
