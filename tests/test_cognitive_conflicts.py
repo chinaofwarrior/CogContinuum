@@ -1551,3 +1551,76 @@ def test_strict_successor_rechecks_historical_formal_preview_context(projects):
     assert store.recall_revision(p, ref, verify_local_reviews=True)
     assert compile_context(store, p, "preview-claim", candidate_limit=1,
                            verify_local_reviews=True) == before
+
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_imported_receipt_current_evidence_is_not_local_review(projects, tmp_path, bound):
+    from memory_server.cognitive_continuity import recall_imported_receipt
+    store, p, q = projects
+    target, challenger, legacy, span = reviewed_fixture(store, p, q)
+    # Give the selected evidence a non-null coordinate before approval.
+    with store.db.conn:
+        store.db.conn.execute("UPDATE evidence_spans SET page_number=3 WHERE id=?",
+                              (span["id"],))
+    approved = store.prepare_counterexample_review(
+        p, reference(target), reference(challenger),
+        bind_evidence_identity=bound)["eligible_evidence"]
+    successor = store.revise_from_counterexample(
+        p, target, challenger, statement="Corrected claim",
+        rationale="Synthetic review", reviewed_evidence=approved)
+    receipt = store.recall_revision_receipt(p, reference(successor))
+    key = receipt["digest"]
+    ids = ["target", "challenge"]
+    history = passport(store, p, asset_ids=ids,
+                       receipt_successors=[reference(successor)])
+    complete = passport(store, p, asset_ids=ids, evidence_ids=[span["id"]],
+                        include_locations=True, receipt_successors=[reference(successor)])
+    other = MemoryDB(str(tmp_path / "imported-review-evidence.db"))
+    try:
+        dest = other.create_project("synthetic-destination")["id"]
+        foreign = other.create_project("synthetic-foreign")["id"]
+        remote = CognitiveStore(other)
+        import_passport(remote, dest, history, expected_digest=history["digest"])
+        before = recall_imported_receipt(remote, dest, key)
+
+        def report():
+            result = recall_imported_receipt(remote, dest, key, verify_current_evidence=True)
+            assert result["scope"] == "imported_history_not_local_review"
+            current = result.pop("current_evidence")
+            assert result == before
+            assert current["scope"] == "entire_imported_joint_receipt"
+            assert current["semantic_validity"] == "not_assessed"
+            assert not other.conn.in_transaction
+            return current
+
+        assert report()["status"] == "unresolved"
+        assert report()["counts"]["unresolved"] == 1
+        assert recall_imported_receipt(remote, foreign, key, verify_current_evidence=True) is None
+        with pytest.raises(ValueError, match="must be boolean"):
+            recall_imported_receipt(remote, dest, key, verify_current_evidence=1)
+        import_passport(remote, dest, complete, expected_digest=complete["digest"])
+        status = "verified_full_provenance" if bound else "legacy_digests_only"
+        assert report()["status"] == status
+        local = store.recall_revision_receipt(p, reference(successor),
+                                              verify_current_evidence=True)["current_evidence"]
+        assert report()["counts"] == local["counts"]
+        with other.conn:
+            other.conn.execute("UPDATE evidence_spans SET page_number=4 WHERE id=?",
+                               (span["id"],))
+        assert report()["status"] == ("integrity_mismatch" if bound else status)
+        with other.conn:
+            other.conn.execute("UPDATE evidence_spans SET page_number=3 WHERE id=?",
+                               (span["id"],))
+            other.conn.execute("UPDATE provenance_sources SET project_id=? WHERE id=?",
+                               (foreign, span["source_id"]))
+        assert report()["status"] == "unresolved"
+        with other.conn:
+            other.conn.execute("UPDATE provenance_sources SET project_id=? WHERE id=?",
+                               (dest, span["source_id"]))
+        assert report()["status"] == status
+        assert recall_imported_receipt(remote, dest, key) == before
+        assert remote.recall_revision_receipt(dest, reference(successor)) is None
+        assert passport(remote, dest, asset_ids=ids,
+                        imported_receipt_digests=[key]) == history
+    finally:
+        other.close()
