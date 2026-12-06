@@ -6,7 +6,7 @@ import re
 from .cognitive_store import CognitiveStore, CognitiveIntegrityError, canonical, _validate_asset_payload, _verified_history, _span_reference, _resolve_evidence
 
 from .steelprint import _LOCATION_FIELDS, _validate_location
-from .cognitive_store import _receipt_current_evidence
+from .cognitive_store import _receipt_current_evidence, _review_evidence_identity
 
 CHARTER = (
     ("love", "Respect life and human dignity; avoid harm."),
@@ -308,6 +308,39 @@ def recall_imported_receipt(store, project_id, receipt_digest, *, verify_current
         return result
 
 
+def _validate_receipt_evidence_consistency(receipts, evidence):
+    """Check the overlap actually disclosed by a full-location envelope.
+
+    Missing evidence remains an allowed historical reference; legacy receipts
+    cannot prove location identity. Never upgrade a historical review.
+    """
+    selected = {item["id"]: item for item in evidence}
+    identities = {}
+    for archived in receipts:
+        for review in archived["receipt"]["reviews"]:
+            for challenge in review["challenges"]:
+                for approved in challenge["reviewed_evidence"]:
+                    span_id, _, _ = _span_reference(approved["reference"])
+                    item = selected.get(span_id)
+                    if item is None:
+                        continue
+                    if any(not _matches_digest(item[k], approved[k])
+                           for k in ("span_digest", "source_digest")):
+                        raise ValueError("Passport evidence conflicts with archived receipt")
+                    if "identity_digest" not in approved:
+                        continue
+                    if span_id not in identities:
+                        identities[span_id] = _review_evidence_identity({
+                            "id": span_id, "content_hash": item["span_digest"],
+                            "source_id": item["source_id"], "uri": item["uri"],
+                            "version": item["version"],
+                            "source_content_hash": item["source_digest"],
+                            "locator": item["locator"], **item["location"],
+                        })
+                    if not _matches_digest(identities[span_id], approved["identity_digest"]):
+                        raise ValueError("Passport evidence conflicts with archived receipt")
+
+
 def validate_passport(bundle):
     """Validate Passport v1-v4 structure and integrity; not authenticity."""
     if not isinstance(bundle, dict) or set(bundle) != {"payload", "digest"}:
@@ -356,6 +389,8 @@ def validate_passport(bundle):
         _validate_archived_receipts(p["receipts"], p["assets"],
                                     allow_empty=schema == "cogcontinuum/passport/4")
         summary["receipts"] = len(p["receipts"])
+        if schema == "cogcontinuum/passport/4":
+            _validate_receipt_evidence_consistency(p["receipts"], p["evidence"])
     return summary
 
 
