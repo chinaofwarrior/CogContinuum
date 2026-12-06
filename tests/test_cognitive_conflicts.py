@@ -1688,3 +1688,75 @@ def test_v4_explicit_evidence_matches_archived_receipt(projects, tmp_path, bound
                                expected_digest=bundle["digest"])["receipts_inserted"] == 1
     finally:
         other.close()
+
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_v4_later_evidence_matches_destination_archived_receipt(projects, tmp_path, bound):
+    from copy import deepcopy
+    from memory_server.cognitive_continuity import digest, validate_passport, recall_imported_receipt
+
+    store, p, q = projects
+    target, challenger, _, span = reviewed_fixture(store, p, q)
+    with store.db.conn:
+        store.db.conn.execute("UPDATE evidence_spans SET page_number=3 WHERE id=?",
+                              (span["id"],))
+    approved = store.prepare_counterexample_review(
+        p, reference(target), reference(challenger),
+        bind_evidence_identity=bound)["eligible_evidence"]
+    successor = store.revise_from_counterexample(
+        p, target, challenger, statement="Corrected claim",
+        rationale="Synthetic review", reviewed_evidence=approved)
+    ids = ["target", "challenge"]
+    history = passport(store, p, asset_ids=ids,
+                       receipt_successors=[reference(successor)])
+    evidence = passport(store, p, asset_ids=ids, evidence_ids=[span["id"]],
+                        include_locations=True)
+    assert evidence["payload"]["receipts"] == []
+    changed = deepcopy(evidence)
+    changed["payload"]["evidence"][0]["location"]["page_number"] = 4
+    changed["digest"] = digest(changed["payload"])
+    assert validate_passport(changed)["valid"]
+    key = history["payload"]["receipts"][0]["digest"]
+
+    other = MemoryDB(str(tmp_path / "later-receipt-evidence.db"))
+    try:
+        dest = other.create_project("synthetic-destination")["id"]
+        remote = CognitiveStore(other)
+        import_passport(remote, dest, history, expected_digest=history["digest"])
+        before = tuple(other.conn.iterdump())
+        archived = recall_imported_receipt(remote, dest, key)
+        if bound:
+            with pytest.raises(ValueError, match="conflicts with archived receipt"):
+                import_passport(remote, dest, changed, expected_digest=changed["digest"])
+            assert not other.conn.in_transaction
+            assert tuple(other.conn.iterdump()) == before
+            assert recall_imported_receipt(
+                remote, dest, key, verify_current_evidence=True
+            )["current_evidence"]["status"] == "unresolved"
+        chosen = evidence if bound else changed
+        assert import_passport(remote, dest, chosen,
+                               expected_digest=chosen["digest"])["evidence_inserted"] == 1
+        result = recall_imported_receipt(remote, dest, key, verify_current_evidence=True)
+        current = result.pop("current_evidence")
+        assert current["status"] == ("verified_full_provenance" if bound else "legacy_digests_only")
+        assert result == archived
+        assert remote.recall_revision_receipt(dest, reference(successor)) is None
+        assert not other.conn.in_transaction
+    finally:
+        other.close()
+
+    # An archived receipt in another project must not constrain the destination.
+    separate = MemoryDB(str(tmp_path / "foreign-receipt-evidence.db"))
+    try:
+        dest = separate.create_project("synthetic-destination")["id"]
+        foreign = separate.create_project("synthetic-foreign")["id"]
+        remote = CognitiveStore(separate)
+        import_passport(remote, foreign, history, expected_digest=history["digest"])
+        assert import_passport(remote, dest, changed,
+                               expected_digest=changed["digest"])["evidence_inserted"] == 1
+        assert recall_imported_receipt(remote, dest, key) is None
+        assert recall_imported_receipt(
+            remote, foreign, key, verify_current_evidence=True
+        )["current_evidence"]["status"] == "unresolved"
+    finally:
+        separate.close()

@@ -1253,9 +1253,14 @@ one of its approved spans, validation also compares their shared commitments,
 including the exact provenance identity for identity-bound receipts. A
 recomputed envelope digest cannot make conflicting coordinates consistent.
 Export and import reject that contradictory envelope; omitted evidence remains
-allowed and legacy receipts cannot authenticate locations. Separate historical
-imports and subsequent local evidence drift remain subject to the explicit
-current-evidence diagnostic, not automatic local review authorization.
+allowed and legacy receipts cannot authenticate locations. If a destination already holds an archived receipt, a later V4 import of
+explicitly selected evidence also checks that receipt's commitments before
+committing the transaction. This check is confined to the destination project,
+and a contradictory import rolls back. The reverse order (receipt after local
+evidence) and older evidence envelopes remain subject to the explicit
+current-evidence diagnostic: absence of a location may mean it was not
+disclosed. Subsequent local evidence drift is also diagnostic. None of these
+checks conveys local review authorization.
 
 ### Optional referenced evidence (Passport v2)
 

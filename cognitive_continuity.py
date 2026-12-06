@@ -543,6 +543,19 @@ def import_passport(store, project_id, bundle, *, expected_digest):
                     (item["span_digest"], item["source_digest"])
                 }:
                     raise ValueError("Passport evidence conflicts with destination reviewed revision")
+        # V4 explicitly discloses complete location identity. Compare it
+        # with previously imported receipts before inserting any spans. Do not
+        # infer undisclosed locations from V2/V3 evidence or grant local trust.
+        if items and snapshot["payload"]["schema"] == "cogcontinuum/passport/4":
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                            "AND name='cognitive_imported_receipts'").fetchone():
+                for row in conn.execute(
+                    "SELECT digest FROM cognitive_imported_receipts "
+                    "WHERE project_id=? ORDER BY digest", (project_id,)
+                ):
+                    archived = _load_archived_receipt(
+                        conn, project_id, row["digest"], revisions)
+                    _validate_receipt_evidence_consistency([archived], items)
         if "evidence" in snapshot["payload"]:
             summary["evidence_inserted"] = _import_evidence(
                 conn, project_id, items)
