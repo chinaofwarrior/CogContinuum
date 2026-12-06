@@ -1519,7 +1519,7 @@ def test_strict_successor_rechecks_historical_formal_preview_context(projects):
     ref = reference(successor)
     historical = store.recall_revision_receipt(p, ref)
     assert historical["receipt"]["formal_preview"]["context_refs"] == refs
-    assert reference(premise) not in store.recall_revision(p, ref)["evidence"]
+    assert reference(premise) not in store.recall_revision(p, ref)["asset"]["evidence"]
     # The premise's newer version cannot replace the explicitly bound history.
     latest = put(store, p, "target", "Independent later claim", rev=2)
     independent = put(store, p, "unrelated", "Unrelated claim")
