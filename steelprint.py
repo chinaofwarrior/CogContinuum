@@ -99,6 +99,21 @@ def _bound_stamp_digest(memory_id: str, revision: int, content: str,
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _stamp_integrity_status(memory_id, revision, content, evidence_id,
+                            span_hash, evidence, stamp_hash, claim):
+    """Classify existing hashes without upgrading legacy commitments."""
+    if stamp_hash == _bound_stamp_digest(
+            memory_id, revision, content, evidence_id, span_hash, evidence, *claim):
+        return "verified_full_provenance"
+    if stamp_hash == _stamp_digest(
+            memory_id, revision, content, evidence_id, span_hash, *claim):
+        return "legacy_digests_only"
+    if revision == 0 and stamp_hash == _hash(
+            memory_id, content, evidence_id, span_hash, *claim):
+        return "legacy_digests_only"
+    return "integrity_mismatch"
+
+
 def _tokens(text: str) -> set[str]:
     tokens = {
         token.casefold() for token in _WORD_RE.findall(text or "") if len(token) > 1
@@ -432,20 +447,56 @@ class MemorySteelprint:
                 continue
             claim = (item["claim_subject"], item["claim_predicate"],
                      item["claim_object"], item["support_type"])
-            bound = _bound_stamp_digest(memory_id, item["memory_revision"], content,
-                                        item["evidence_id"], digest, item, *claim)
-            # Historical revision-bound hashes did not bind provenance.
-            expected = _stamp_digest(memory_id, item["memory_revision"], content,
-                                     item["evidence_id"], digest, *claim)
+            status = _stamp_integrity_status(
+                memory_id, item["memory_revision"], content, item["evidence_id"],
+                digest, item, item["steelprint_hash"], claim)
             # Keep the existing public stamp disclosure unchanged.
             for key in ("source_id", "source_content_hash", "char_start", "char_end"):
                 item.pop(key)
-            # Legacy hashes are accepted only for the migration baseline.
-            legacy = item["memory_revision"] == 0 and item["steelprint_hash"] == _hash(
-                memory_id, content, item["evidence_id"], digest, *claim)
-            if item["steelprint_hash"] in (bound, expected) or legacy:
+            if status != "integrity_mismatch":
                 evidence.append(item)
         return {"memory_id": memory_id, "evidence": evidence}
+
+    def audit_historical_stamp(self, project_id: str, memory_id: str,
+                               revision: int, stamp_id: str, *, historical_content: str) -> dict:
+        """Local-host-only comparison using an explicitly supplied historical body.
+
+        Never retain or return that body, reactivate a stamp, or authorize transfer.
+        Current project membership is checked; historical membership and semantic
+        validity are not established by an unkeyed commitment.
+        """
+        if (not all(isinstance(v, str) and v for v in (project_id, memory_id, stamp_id))
+                or type(revision) is not int or not 0 <= revision <= 2**63 - 1
+                or not isinstance(historical_content, str)):
+            raise ValueError("Invalid historical stamp audit arguments")
+        # One SELECT establishes the current project and evidence snapshot.
+        row = self.db.conn.execute(
+            """SELECT ms.*, e.quoted_text, e.content_hash AS span_content_hash,
+                      e.locator, e.source_id, e.page_number, e.paragraph_number,
+                      e.section_title, e.line_start, e.line_end, e.char_start, e.char_end,
+                      s.uri, s.version, s.content_hash AS source_content_hash
+               FROM memory_steelprints ms
+               JOIN memories m ON m.id=ms.memory_id
+               JOIN evidence_spans e ON e.id=ms.evidence_id
+               JOIN provenance_sources s ON s.id=e.source_id
+               WHERE m.project_id=? AND s.project_id=m.project_id
+                 AND ms.memory_id=? AND ms.id=? AND ms.memory_revision=?
+                 AND ms.memory_revision<m.steelprint_revision""",
+            (project_id, memory_id, stamp_id, revision),
+        ).fetchone()
+        status = "unresolved"
+        if row is not None:
+            digest = row["span_content_hash"]
+            if not _valid_local_span(row, digest):
+                status = "integrity_mismatch"
+            else:
+                claim = (row["claim_subject"], row["claim_predicate"],
+                         row["claim_object"], row["support_type"])
+                status = _stamp_integrity_status(
+                    memory_id, revision, historical_content, row["evidence_id"],
+                    digest, row, row["steelprint_hash"], claim)
+        return {"scope": "historical_stamp_not_active",
+                "status": status, "semantic_validity": "not_assessed"}
 
     @staticmethod
     def _objects_conflict(left: str, right: str) -> bool:
