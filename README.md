@@ -737,6 +737,20 @@ decision log. Preview version 2 binds the new closure fields; previously
 generated version 1 preview digests must be recomputed before a bound write.
 Calls without a preview retain their original behavior.
 
+Trusted local hosts can also pass `verify_local_reviews=True` to
+`revise_joint_counterexamples` or `revise_from_counterexample`.
+This checks the exact approved target/challenger dependency closure (or
+the entire selected formal preview scope, including context) inside the
+existing `BEGIN IMMEDIATE` transaction before staging any successor.
+Strict writes require all newly approved spans to carry the full
+`identity_digest` bindings returned by review preparation with
+`bind_evidence_identity=True`. A stale hidden review, unresolved dependency
+or missing full binding rejects the operation without writing a revision
+or receipt. The preview digest alone does not bind hidden review metadata.
+Default writes and historical receipt formats remain unchanged. Strict
+mode is a local integrity policy, not evidence truth, independent
+authorization, or a new remote permission.
+
 A host may also pass `context_refs=[...]` to `assess_joint_logic` to
 select up to sixteen additional exact current cognitive revisions that
 are not already in the review pairs. These can supply ordinary premises

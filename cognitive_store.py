@@ -1059,13 +1059,14 @@ class CognitiveStore:
         return result
 
     def revise_from_counterexample(self, project_id, target, challenger, *,
-                                   statement, rationale, reviewed_evidence):
+                                   statement, rationale, reviewed_evidence,
+                                   verify_local_reviews=False):
         """Trusted local write of one explicitly reviewed counterexample."""
         return self.revise_joint_counterexamples(project_id, [{
             "target": target, "challenger": challenger,
             "statement": statement, "rationale": rationale,
             "reviewed_evidence": reviewed_evidence,
-        }])[0]
+        }], verify_local_reviews=verify_local_reviews)[0]
 
     @staticmethod
     def _freeze_reviewed_revision(target, challenger, *, statement, rationale, reviewed_evidence):
@@ -1163,7 +1164,8 @@ class CognitiveStore:
         digest = hashlib.sha256(canonical([key, revision, fields]).encode("utf-8")).hexdigest()
         return dict(asset_id=key, revision=revision, digest=digest), canonical(fields)
 
-    def revise_joint_counterexamples(self, project_id, reviews, *, logic_preview=None):
+    def revise_joint_counterexamples(self, project_id, reviews, *, logic_preview=None,
+                                      verify_local_reviews=False):
         """Atomically apply explicitly approved revisions to distinct targets.
 
         A review may use the original single challenger/evidence fields or
@@ -1172,7 +1174,11 @@ class CognitiveStore:
         local host operation neither adjudicates truth nor grants authority.
         An optional logic_preview binds the selected formal assessment to the
         same write transaction; it never substitutes for explicit approval.
+        Strict review rechecks the exact dependency closure in that transaction
+        and requires full identity bindings for every newly approved span.
         """
+        if type(verify_local_reviews) is not bool:
+            raise ValueError("verify_local_reviews must be boolean")
         if not isinstance(reviews, (list, tuple)) or not 1 <= len(reviews) <= 16:
             raise ValueError("Explicit joint reviews required (1–16)")
         snapshots = tuple(dict(item) if isinstance(item, dict) else None
@@ -1213,6 +1219,8 @@ class CognitiveStore:
         if len(identity_modes) != 1:
             raise ValueError("Mixed reviewed evidence identity contracts")
         bound_identity = True in identity_modes
+        if verify_local_reviews and not bound_identity:
+            raise ValueError("Strict review requires full evidence identity bindings")
         targets = {group[0][0]["asset_id"] for group in groups}
         challengers = {f[1]["asset_id"] for group in groups for f in group}
         if len(targets) != len(groups):
@@ -1250,6 +1258,15 @@ class CognitiveStore:
                 if (assessment is None or
                         assessment.get("proposal", {}).get("preview_digest") != expected_digest):
                     raise ValueError("Formal logic preview changed or unavailable")
+            if verify_local_reviews:
+                if assessment is not None:
+                    self._require_formal_scope_reviews(conn, project_id, assessment, revisions)
+                else:
+                    roots = [_resolve_cognitive_reference(ref, revisions)
+                             for group in groups for f in group for ref in f[6:8]]
+                    if any(root is None for root in roots):
+                        raise ValueError("Reviewed revision conflict")
+                    self._require_review_dependency_closure(conn, project_id, roots, revisions)
             staged = []
             for group in groups:
                 checked = [self._stage_reviewed_revision(

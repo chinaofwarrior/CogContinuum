@@ -1125,3 +1125,81 @@ def test_strict_formal_candidates_verify_hidden_review_before_preview(projects, 
     with pytest.raises(ValueError, match="must be boolean"):
         evaluate(1)
     assert not store.db.conn.in_transaction
+
+
+@pytest.mark.parametrize("mode", ["single", "joint", "preview"])
+def test_strict_reviewed_write_rechecks_hidden_dependencies(projects, mode):
+    from memory_server.steelprint import MemorySteelprint
+    store, p, q = projects
+    target, challenge, _, hidden_span = reviewed_fixture(store, p, q)
+    approved = store.prepare_counterexample_review(
+        p, reference(target), reference(challenge),
+        bind_evidence_identity=True)["eligible_evidence"]
+    reviewed = store.revise_from_counterexample(
+        p, target, challenge, statement="Corrected claim",
+        rationale="Synthetic review", reviewed_evidence=approved)
+    middle = put(store, p, "write-middle", "Intermediate premise",
+                 refs=[reference(reviewed)])
+    service = MemorySteelprint(store.db)
+    source = service.register_source(p, "synthetic://write-direct",
+                                     content="Synthetic direct observation")
+    span = service.add_evidence(source["id"], "Synthetic direct observation")
+    evidence = "steelprint:" + span["id"]
+    claim = put(store, p, "write-claim", 'logic:{"if":[],"then":"observed(alpha,beta)"}',
+                refs=[reference(middle), evidence])
+    replacement = 'logic:{"if":[],"then":"!observed(alpha,beta)"}'
+    counter = put(store, p, "write-counter", replacement, kind="counterexample",
+                  refs=[reference(claim), evidence])
+    pair = (reference(claim), reference(counter))
+    review = dict(target=claim, challenger=counter, statement=replacement,
+                  rationale="Synthetic write review",
+                  reviewed_evidence=store.prepare_counterexample_review(
+                      p, *pair, bind_evidence_identity=True)["eligible_evidence"])
+    preview = None
+    if mode == "preview":
+        report = store.assess_joint_logic(
+            p, [pair], proposed_statements={pair[0]: replacement},
+            verify_local_reviews=True)
+        preview = {"pairs": [pair], "digest": report["proposal"]["preview_digest"]}
+
+    def write(strict, item=review):
+        if mode == "single":
+            return store.revise_from_counterexample(
+                p, **item, verify_local_reviews=strict)
+        return store.revise_joint_counterexamples(
+            p, [item], logic_preview=preview, verify_local_reviews=strict)[0]
+
+    before = passport(store, p, asset_ids=["write-claim", "write-counter"])
+    legacy = {**review, "reviewed_evidence": [
+        {k: v for k, v in item.items() if k != "identity_digest"}
+        for item in review["reviewed_evidence"]]}
+    with pytest.raises(ValueError, match="full evidence identity"):
+        write(True, legacy)
+    with pytest.raises(ValueError, match="must be boolean"):
+        write(1)
+    with store.db.conn:
+        original = store.db.conn.execute(
+            "SELECT page_number FROM evidence_spans WHERE id=?",
+            (hidden_span["id"],)).fetchone()[0]
+        store.db.conn.execute("UPDATE evidence_spans SET page_number=? WHERE id=?",
+                              (8, hidden_span["id"]))
+    assert store.prepare_counterexample_review(
+        p, *pair, bind_evidence_identity=True)["eligible_evidence"] == review["reviewed_evidence"]
+    if preview is not None:
+        assert store.assess_joint_logic(
+            p, [pair], proposed_statements={pair[0]: replacement}
+        )["proposal"]["preview_digest"] == preview["digest"]
+    with pytest.raises(CognitiveIntegrityError, match="Current local review evidence"):
+        write(True)
+    assert not store.db.conn.in_transaction
+    assert passport(store, p, asset_ids=["write-claim", "write-counter"]) == before
+    with store.db.conn:
+        store.db.conn.execute("UPDATE evidence_spans SET page_number=? WHERE id=?",
+                              (original, hidden_span["id"]))
+    successor = write(True)
+    assert successor["revision"] == claim["revision"] + 1
+    assert store.recall_revision(p, reference(successor), verify_local_reviews=True)
+    receipt = store.recall_revision_receipt(
+        p, reference(successor), verify_current_evidence=True)
+    assert receipt["current_evidence"]["status"] == "verified_full_provenance"
+    assert not store.db.conn.in_transaction
