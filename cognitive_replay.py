@@ -762,6 +762,23 @@ def compare_behavior(cases, baseline_responses, inherited_responses):
 
     def accumulate(group, before, after):
         group["cases"] += 1
+        # Keep operational failures in the existing all-case scores, but
+        # do not mistake an unobserved answer for known semantic failure.
+        # Bound the answer/decision delta over all possible binary outcomes
+        # of missing or invalid responses, without assuming random missingness.
+        uncertainty = group.setdefault("answer_decision_uncertainty", {
+            "valid_pairs": 0, "valid_pair_delta_sum": 0,
+            "lower_delta_sum": 0, "upper_delta_sum": 0,
+        })
+        a_valid, b_valid = before["response_valid"], after["response_valid"]
+        a_min, b_min = int(before["answer_decision"]), int(after["answer_decision"])
+        a_max = a_min if a_valid else 1
+        b_max = b_min if b_valid else 1
+        uncertainty["lower_delta_sum"] += b_min - a_max
+        uncertainty["upper_delta_sum"] += b_max - a_min
+        if a_valid and b_valid:
+            uncertainty["valid_pairs"] += 1
+            uncertainty["valid_pair_delta_sum"] += b_min - a_min
         for metric, a in before.items():
             b = after[metric]
             counts = group["metrics"].setdefault(metric, {
@@ -781,6 +798,18 @@ def compare_behavior(cases, baseline_responses, inherited_responses):
         accumulate(group, before, after)
 
     for group in (overall, *dimensions.values()):
+        uncertainty = group["answer_decision_uncertainty"]
+        n = group["cases"]
+        valid_pairs = uncertainty["valid_pairs"]
+        uncertainty["unknown_pairs"] = n - valid_pairs
+        uncertainty["valid_pair_delta_rate"] = (
+            uncertainty.pop("valid_pair_delta_sum") / valid_pairs
+            if valid_pairs else None
+        )
+        # Always remove the internal accumulator, including empty complete pairs.
+        uncertainty.pop("valid_pair_delta_sum", None)
+        uncertainty["lower_delta_rate"] = uncertainty.pop("lower_delta_sum") / n
+        uncertainty["upper_delta_rate"] = uncertainty.pop("upper_delta_sum") / n
         for counts in group["metrics"].values():
             n = group["cases"]
             counts["baseline_passed"] = counts["both_pass"] + counts["baseline_only"]
