@@ -1002,6 +1002,16 @@ a separate project-scoped archive; repeated imports are idempotent.
 `recall_imported_receipt(store, project_id, receipt_digest)` returns the
 archived record with scope `imported_history_not_local_review`.
 It never grants review authority or creates a local reviewed-write receipt.
+The trusted local host may opt into `verify_current_evidence=True` on
+`recall_imported_receipt()` to compare all approved commitments in the
+archived joint receipt against the destination project’s current evidence.
+The diagnostic uses the same full-identity and legacy digest checks as local
+receipt inspection and reports only counts and status, with scope
+`entire_imported_joint_receipt`. Missing or foreign evidence is unresolved;
+location drift is detected only for full-identity commitments. Matching
+commitments do not authenticate sources, replay semantic judgments, validate
+the transitive premise network, or create a local receipt. Default archive
+recall and export remain unchanged; no additional quotation is disclosed.
 Imported receipts are not re-exported as local receipts. A subsequent
 transfer requires an explicit, fresh selection of the archived digest:
 `passport(..., imported_receipt_digests=[receipt_digest])` or repeat
