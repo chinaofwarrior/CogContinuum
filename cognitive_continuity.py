@@ -308,6 +308,73 @@ def recall_imported_receipt(store, project_id, receipt_digest, *, verify_current
         return result
 
 
+def _passport_evidence_identity(item):
+    return _review_evidence_identity({
+        "id": item["id"], "content_hash": item["span_digest"],
+        "source_id": item["source_id"], "uri": item["uri"],
+        "version": item["version"],
+        "source_content_hash": item["source_digest"],
+        "locator": item["locator"], **item["location"],
+    })
+
+
+def _record_v4_evidence_commitments(conn, project_id, items):
+    """Record only the digest of explicitly transferred full identity."""
+    if not items:
+        return
+    conn.execute("""CREATE TABLE IF NOT EXISTS cognitive_v4_evidence_commitments (
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        span_id TEXT NOT NULL REFERENCES evidence_spans(id) ON DELETE CASCADE,
+        identity_digest TEXT NOT NULL,
+        PRIMARY KEY(project_id, span_id))""")
+    for item in items:
+        identity = _passport_evidence_identity(item)
+        conn.execute(
+            "INSERT OR IGNORE INTO cognitive_v4_evidence_commitments "
+            "(project_id,span_id,identity_digest) VALUES (?,?,?)",
+            (project_id, item["id"], identity))
+        saved = conn.execute(
+            "SELECT identity_digest FROM cognitive_v4_evidence_commitments "
+            "WHERE project_id=? AND span_id=?", (project_id, item["id"])).fetchone()
+        if not _matches_digest(identity, saved[0]):
+            raise ValueError("Passport evidence conflicts with prior V4 commitment")
+
+
+def _validate_destination_receipt_evidence(conn, project_id, receipts):
+    """Check only identities whose full location was explicitly transferred.
+
+    Pre-existing or legacy evidence has no such commitment; do not infer
+    disclosure from its current coordinates. No local review is granted.
+    """
+    if not receipts or not conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' "
+        "AND name='cognitive_v4_evidence_commitments'").fetchone():
+        return
+    for archived in receipts:
+        for review in archived["receipt"]["reviews"]:
+            for challenge in review["challenges"]:
+                for approved in challenge["reviewed_evidence"]:
+                    span_id, _, _ = _span_reference(approved["reference"])
+                    saved = conn.execute(
+                        """SELECT c.identity_digest
+                           FROM cognitive_v4_evidence_commitments c
+                           JOIN evidence_spans e ON e.id=c.span_id
+                           JOIN provenance_sources s ON s.id=e.source_id
+                           WHERE c.project_id=? AND c.span_id=? AND s.project_id=?""",
+                        (project_id, span_id, project_id)).fetchone()
+                    if saved is None:
+                        continue
+                    actual = _resolve_evidence(conn, project_id, [approved["reference"]],
+                                               include_identity=True)[0]
+                    if (actual["status"] != "registered_local_span"
+                            or not _matches_digest(actual["identity_digest"], saved[0])
+                            or any(not _matches_digest(actual[k], approved[k])
+                                   for k in ("span_digest", "source_digest"))
+                            or ("identity_digest" in approved and not _matches_digest(
+                                saved[0], approved["identity_digest"]))):
+                        raise ValueError("Passport archived receipt conflicts with destination V4 evidence")
+
+
 def _validate_receipt_evidence_consistency(receipts, evidence):
     """Check the overlap actually disclosed by a full-location envelope.
 
@@ -330,13 +397,7 @@ def _validate_receipt_evidence_consistency(receipts, evidence):
                     if "identity_digest" not in approved:
                         continue
                     if span_id not in identities:
-                        identities[span_id] = _review_evidence_identity({
-                            "id": span_id, "content_hash": item["span_digest"],
-                            "source_id": item["source_id"], "uri": item["uri"],
-                            "version": item["version"],
-                            "source_content_hash": item["source_digest"],
-                            "locator": item["locator"], **item["location"],
-                        })
+                        identities[span_id] = _passport_evidence_identity(item)
                     if not _matches_digest(identities[span_id], approved["identity_digest"]):
                         raise ValueError("Passport evidence conflicts with archived receipt")
 
@@ -562,7 +623,11 @@ def import_passport(store, project_id, bundle, *, expected_digest):
         if "evidence" in snapshot["payload"]:
             summary["evidence_inserted"] = _import_evidence(
                 conn, project_id, items)
+        if snapshot["payload"]["schema"] == "cogcontinuum/passport/4":
+            _record_v4_evidence_commitments(conn, project_id, items)
         if "receipts" in snapshot["payload"]:
+            _validate_destination_receipt_evidence(
+                conn, project_id, snapshot["payload"]["receipts"])
             _init_receipt_archive(conn)
             count = 0
             for item in snapshot["payload"]["receipts"]:
