@@ -1001,3 +1001,65 @@ def test_ground_predicates_reject_ambiguous_or_unsupported_terms(projects, liter
     assert report["status"] == "not_assessed"
     assert report["reason"] == "unsupported_statement"
     assert not report["conflicts"]
+
+def test_strict_ground_inference_and_replay_reject_stale_transitive_review(projects):
+    from memory_server.cognitive_replay import FormalReplayCase, evaluate_formal_replay
+    from memory_server.context_compiler import compile_context
+    store, p, q = projects
+    target, challenge, _, span = reviewed_fixture(store, p, q)
+    approved = store.prepare_counterexample_review(
+        p, reference(target), reference(challenge),
+        bind_evidence_identity=True)["eligible_evidence"]
+    reviewed = store.revise_from_counterexample(
+        p, target, challenge, statement="Corrected claim",
+        rationale="Synthetic review", reviewed_evidence=approved)
+    middle = put(store, p, "ground-middle", "Intermediate premise",
+                 refs=[reference(reviewed)])
+    root = put(store, p, "ground-root", 'logic:{"if":[],"then":"observed(alpha,beta)"}',
+               refs=[reference(middle), "steelprint:" + span["id"]])
+    refs = (reference(root),)
+    binding = {key: approved[0][key] for key in
+               ("reference", "span_digest", "source_digest")}
+    binding["reference"] = "steelprint:" + span["id"]
+    expected = {
+        "status": "no_derived_conflict", "reason": None,
+        "semantic_validity": "not_assessed", "selected": [root], "conflicts": [],
+        "derived_literals": ["observed(alpha,beta)"],
+        "derivation_witnesses": [{"literal": "observed(alpha,beta)", "witness": [root]}],
+        "premise_evidence": [{"identity": root, "eligible_evidence": [binding]}],
+    }
+    case = FormalReplayCase("strict-ground-review", refs, expected)
+
+    def assess(strict):
+        return store.assess_joint_logic(p, context_refs=refs,
+                                        verify_local_reviews=strict)
+
+    def replay(strict):
+        return evaluate_formal_replay(store, p, [case], verify_local_reviews=strict)
+
+    def compile_root(strict):
+        return compile_context(store, p, "ground-root", candidate_limit=1,
+                               formal_refs=refs, verify_local_reviews=strict)
+
+    assert assess(True) == expected
+    assert replay(True)["passed"] == 1
+    assert compile_root(True) == compile_root(False)
+    assert store.assess_joint_logic(q, context_refs=refs, verify_local_reviews=True) is None
+    with store.db.conn:
+        original = store.db.conn.execute(
+            "SELECT page_number FROM evidence_spans WHERE id=?", (span["id"],)).fetchone()[0]
+        store.db.conn.execute("UPDATE evidence_spans SET page_number=? WHERE id=?",
+                              (8, span["id"]))
+    assert assess(False) == expected
+    assert replay(False)["passed"] == 1
+    for check in (lambda: assess(True), lambda: replay(True), lambda: compile_root(True)):
+        with pytest.raises(CognitiveIntegrityError, match="Current local review evidence"):
+            check()
+        assert not store.db.conn.in_transaction
+    with store.db.conn:
+        store.db.conn.execute("UPDATE evidence_spans SET page_number=? WHERE id=?",
+                              (original, span["id"]))
+    assert replay(True)["passed"] == 1
+    for check in (lambda: assess(1), lambda: replay(1)):
+        with pytest.raises(ValueError, match="must be boolean"):
+            check()
