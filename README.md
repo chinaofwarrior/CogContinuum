@@ -1248,6 +1248,14 @@ transaction as cognitive history and receipts. An existing span must match
 all selected fields; even a prior v2/v3 import without matching coordinates
 causes a conflict rather than overwriting local provenance. Re-export requires
 fresh approval; no trust or permissions are inherited.
+When a V4 envelope explicitly includes both a historical review receipt and
+one of its approved spans, validation also compares their shared commitments,
+including the exact provenance identity for identity-bound receipts. A
+recomputed envelope digest cannot make conflicting coordinates consistent.
+Export and import reject that contradictory envelope; omitted evidence remains
+allowed and legacy receipts cannot authenticate locations. Separate historical
+imports and subsequent local evidence drift remain subject to the explicit
+current-evidence diagnostic, not automatic local review authorization.
 
 ### Optional referenced evidence (Passport v2)
 
