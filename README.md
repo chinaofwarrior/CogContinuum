@@ -445,9 +445,13 @@ receipts that cannot fully verify their current evidence (including legacy
 digest-only receipts). The check uses the same verified read snapshot as
 the selected revision(s); a joint receipt is checked in its entirety.
 The guard applies to the exact recalled revision or ranked candidate roots
-and mandatory constraints, before compiler budget selection. It does not
-check transitive dependency nodes or earlier ancestors merely because they
-are linked. Revisions without a local receipt, including imported history,
+and mandatory constraints, and follows all explicitly declared cognitive
+dependencies transitively in the same verified project snapshot. Missing,
+malformed, foreign and self-referential exact links are rejected rather
+than silently skipped. Each reachable revision is visited once, independent
+of graph projection depth and compiler budget. A newer revision is never
+substituted for the exact linked revision. Unreferenced historical ancestors
+are not automatically treated as premises. Revisions without a local receipt, including imported history,
 are not certified by this guard; it cannot detect deletion of all local
 receipt records. Successful outputs are unchanged and errors do not disclose
 receipt payloads or identities. No receipt data is added to portable context,
