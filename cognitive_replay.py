@@ -1083,7 +1083,7 @@ def _formal_replay_oracle(case):
     return json.dumps(report, sort_keys=True, allow_nan=False)
 
 
-def evaluate_formal_replay(store, project_id, cases):
+def evaluate_formal_replay(store, project_id, cases, *, verify_local_reviews=False):
     """Compare actual standalone inference with independent exact oracles.
 
     All completed fields (including witnesses and evidence digests) must match;
@@ -1092,7 +1092,11 @@ def evaluate_formal_replay(store, project_id, cases):
     authorized fixture. Return only case labels and booleans, never actual or
     expected literals, identities, evidence, or exception details.
     Operational exceptions propagate; this is not a model behavior evaluation.
+    Opt in to the same local receipt/dependency guard as strict compilation.
     """
+    if type(verify_local_reviews) is not bool:
+        raise ValueError("verify_local_reviews must be boolean")
+    kwargs = {"verify_local_reviews": True} if verify_local_reviews else {}
     cases = tuple(cases)
     if not cases:
         raise ValueError("Nonempty formal replay cases required")
@@ -1109,7 +1113,7 @@ def evaluate_formal_replay(store, project_id, cases):
 
     results = []
     for case, oracle in zip(cases, expected):
-        actual = store.assess_joint_logic(project_id, context_refs=case.context_refs)
+        actual = store.assess_joint_logic(project_id, context_refs=case.context_refs, **kwargs)
         # Serialize the first observation before a second call can mutate a
         # reused report object. Invalid output is distinct from an absent report.
         valid = True
@@ -1117,7 +1121,7 @@ def evaluate_formal_replay(store, project_id, cases):
             observed = encode(actual)
         except (TypeError, ValueError, RecursionError, OverflowError):
             valid = False
-        repeated = store.assess_joint_logic(project_id, context_refs=case.context_refs[::-1])
+        repeated = store.assess_joint_logic(project_id, context_refs=case.context_refs[::-1], **kwargs)
         checks = {"report_exact": False, "deterministic": False}
         try:
             second = encode(repeated)
