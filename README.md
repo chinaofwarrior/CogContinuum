@@ -789,6 +789,15 @@ operational errors propagate. Use a quiescent authorized fixture and synthetic
 case labels; this is local formal replay, not model reasoning, proof of
 natural-language entailment or a grant of read/write/transfer permission.
 
+Trusted local hosts may also pass `verify_local_reviews=True` to
+`assess_joint_logic` or `evaluate_formal_replay`. The selected formal roots
+and all declared cognitive dependencies are verified in the same read
+snapshot as the assessment, using the existing strict recall guard.
+A failed check raises an integrity error rather than producing a passing
+replay or returning a formal report. Both replay invocations use the guard;
+valid outputs and default behavior are unchanged. This does not certify
+unreviewed premises or authorize a subsequent write or candidate selection.
+
 The migration regression independently checks that history-only Passport
 import cannot silently supply missing evidence, while explicit evidence
 import into a separate database restores the expected formal derivation
