@@ -796,3 +796,89 @@ def test_paired_answer_decision_bounds_aggregate_across_dimensions_and_bindings(
     assert report["dimensions"]["application"]["answer_decision_uncertainty"]["lower_delta_rate"] == .5
     assert report["dimensions"]["generalization"]["answer_decision_uncertainty"]["lower_delta_rate"] == -1
     assert report["dimensions"]["generalization"]["answer_decision_uncertainty"]["valid_pair_delta_rate"] is None
+
+
+def _synthetic_pinned_plan():
+    from memory_server.cognitive_replay import BehaviorCase
+    citations = (("synthetic-alpha", 1, "a" * 64),
+                 ("synthetic-beta", 2, "b" * 64))
+    cases = [BehaviorCase("first", "application", "A", "apply", citations),
+             BehaviorCase("second", "generalization", "B", "abstain", ())]
+    pins = {"first": {"baseline": "1" * 64, "inherited": "2" * 64},
+            "second": {"baseline": "3" * 64, "inherited": "4" * 64}}
+    return cases, pins
+
+
+def test_pinned_behavior_plan_preserves_aggregate_scoring_and_privacy():
+    from dataclasses import replace
+    from memory_server.cognitive_replay import (
+        pin_behavior_plan, compare_pinned_behavior, compare_bound_behavior,
+    )
+    cases, pins = _synthetic_pinned_plan()
+    approved = pin_behavior_plan(iter(cases), pins)
+    reordered = [cases[1], replace(cases[0],
+                                  expected_citations=cases[0].expected_citations[::-1])]
+    assert pin_behavior_plan(reordered, dict(reversed(list(pins.items())))) == approved
+    baseline = {"first": {"request_digest": pins["first"]["baseline"],
+                          "response": _behavior_wire("first", "B", "apply", ())}}
+    inherited = {"first": {"request_digest": pins["first"]["inherited"],
+                           "response": _behavior_wire("first", "A", "apply",
+                                                      cases[0].expected_citations)}}
+    report = compare_pinned_behavior(reordered, pins, baseline, inherited,
+                                     expected_plan_digest=approved)
+    old = compare_bound_behavior(cases, pins, baseline, inherited)
+    assert report["scope"] == "local_plan_pinned_paired_behavior_only"
+    for key in ("overall", "dimensions", "request_bindings"):
+        assert report[key] == old[key]
+    assert report["overall"]["cases"] == 2
+    assert report["overall"]["answer_decision_uncertainty"]["valid_pairs"] == 1
+    serialized = json.dumps(report)
+    for private in (approved, "synthetic-alpha", "synthetic-beta", "first", "second",
+                    "a" * 64, "1" * 64):
+        assert private not in serialized
+
+
+@pytest.mark.parametrize("mutation", [
+    "choice", "decision", "dimension", "citation", "max_bytes", "scope",
+    "case_id", "request", "swap_arms",
+])
+def test_pinned_behavior_rejects_posthoc_plan_changes(mutation):
+    from dataclasses import replace
+    from memory_server.cognitive_replay import pin_behavior_plan, compare_pinned_behavior
+    cases, pins = _synthetic_pinned_plan()
+    approved = pin_behavior_plan(cases, pins)
+    if mutation == "choice":
+        cases[0] = replace(cases[0], expected_choice="B")
+    elif mutation == "decision":
+        cases[0] = replace(cases[0], expected_decision="revise")
+    elif mutation == "dimension":
+        cases[0] = replace(cases[0], dimension="correction")
+    elif mutation == "citation":
+        cases[0] = replace(cases[0], expected_citations=cases[0].expected_citations[:1])
+    elif mutation == "max_bytes":
+        cases[0] = replace(cases[0], max_bytes=512)
+    elif mutation == "scope":
+        cases.pop()
+        pins.pop("second")
+    elif mutation == "case_id":
+        cases[0] = replace(cases[0], case_id="renamed")
+        pins["renamed"] = pins.pop("first")
+    elif mutation == "request":
+        pins["first"]["baseline"] = "5" * 64
+    elif mutation == "swap_arms":
+        pins["first"]["baseline"], pins["first"]["inherited"] = (
+            pins["first"]["inherited"], pins["first"]["baseline"])
+    assert pin_behavior_plan(cases, pins) != approved
+    with pytest.raises(ValueError, match="Behavior plan does not match approved digest"):
+        compare_pinned_behavior(cases, pins, {}, {}, expected_plan_digest=approved)
+
+
+def test_pinned_behavior_requires_valid_private_pin_and_request_scope():
+    from memory_server.cognitive_replay import pin_behavior_plan, compare_pinned_behavior
+    cases, pins = _synthetic_pinned_plan()
+    for bad in (None, True, "G" * 64, "short"):
+        with pytest.raises(ValueError, match="Invalid approved behavior plan digest"):
+            compare_pinned_behavior(cases, pins, {}, {}, expected_plan_digest=bad)
+    pins["second"]["baseline"] = pins["first"]["baseline"]
+    with pytest.raises(ValueError, match="Invalid or reused approved request digest"):
+        pin_behavior_plan(cases, pins)

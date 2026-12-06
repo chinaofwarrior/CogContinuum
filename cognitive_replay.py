@@ -822,16 +822,7 @@ def compare_behavior(cases, baseline_responses, inherited_responses):
             "overall": overall, "dimensions": dimensions}
 
 
-def compare_bound_behavior(cases, approved_request_digests,
-                           baseline_observations, inherited_observations):
-    """Score host-supplied observations bound to independently pinned requests.
-
-    Pin each arm's digest from prepare_behavior_pair before execution in
-    trusted local storage. Observations contain request_digest and response.
-    A missing or mismatched binding fails that arm, without removing a case
-    from the denominator. Digests are not evidence of provider execution,
-    consent, session isolation or truthful observation metadata.
-    """
+def _approved_behavior_pins(cases, approved_request_digests):
     cases = tuple(cases)
     ids = set()
     for case in cases:
@@ -856,6 +847,22 @@ def compare_bound_behavior(cases, approved_request_digests,
                 raise ValueError("Invalid or reused approved request digest")
             seen.add(digest)
             pins[case_id, arm] = digest
+
+    return cases, pins
+
+
+def compare_bound_behavior(cases, approved_request_digests,
+                           baseline_observations, inherited_observations):
+    """Score host-supplied observations bound to independently pinned requests.
+
+    Pin each arm's digest from prepare_behavior_pair before execution in
+    trusted local storage. Observations contain request_digest and response.
+    A missing or mismatched binding fails that arm, without removing a case
+    from the denominator. Digests are not evidence of provider execution,
+    consent, session isolation or truthful observation metadata.
+    """
+    cases, pins = _approved_behavior_pins(cases, approved_request_digests)
+    ids = {case.case_id for case in cases}
 
     def collect(arm, observations):
         if not isinstance(observations, dict) or set(observations) - ids:
@@ -884,6 +891,63 @@ def compare_bound_behavior(cases, approved_request_digests,
     report["scope"] = "local_request_bound_paired_behavior_only"
     report["request_bindings"] = {"baseline": baseline_counts,
                                   "inherited": inherited_counts}
+    return report
+
+
+def _behavior_plan_digest(cases, pins):
+    # Canonicalize case and citation order: neither affects paired scoring.
+    entries = [{
+        "case_id": case.case_id,
+        "dimension": case.dimension,
+        "expected_choice": case.expected_choice,
+        "expected_decision": case.expected_decision,
+        "expected_citations": sorted(case.expected_citations),
+        "max_bytes": case.max_bytes,
+        "baseline": pins[case.case_id, "baseline"],
+        "inherited": pins[case.case_id, "inherited"],
+    } for case in sorted(cases, key=lambda item: item.case_id)]
+    wire = json.dumps(["cogcontinuum/behavior-plan/1", entries],
+                      sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(wire.encode("utf-8")).hexdigest()
+
+
+def pin_behavior_plan(cases, approved_request_digests):
+    """Commit to the local oracle, scheduled scope and both request arms.
+
+    Keep this digest in trusted private storage before model execution.
+    It is not a signature, proof of preregistration or disclosure consent.
+    Do not publish it: low-entropy oracle contents may be guessable.
+    No persistence, transmission or model invocation occurs.
+    """
+    cases, pins = _approved_behavior_pins(cases, approved_request_digests)
+    return _behavior_plan_digest(cases, pins)
+
+
+def compare_pinned_behavior(cases, approved_request_digests,
+                            baseline_observations, inherited_observations, *,
+                            expected_plan_digest):
+    """Require a previously pinned experimental plan before scoring.
+
+    Reject changes to the oracle or scheduled scope, even when the request
+    digests still match. The caller must retain the original plan digest
+    independently of the observations. Return only aggregate diagnostics.
+    """
+    if (not isinstance(expected_plan_digest, str)
+            or re.fullmatch(r"[0-9a-f]{64}", expected_plan_digest) is None):
+        raise ValueError("Invalid approved behavior plan digest")
+    cases, pins = _approved_behavior_pins(cases, approved_request_digests)
+    if _behavior_plan_digest(cases, pins) != expected_plan_digest:
+        raise ValueError("Behavior plan does not match approved digest")
+    # Reuse the validated, detached request pins rather than the caller's
+    # mutable mapping when collecting responses.
+    frozen_pins = {
+        case.case_id: {arm: pins[case.case_id, arm]
+                       for arm in ("baseline", "inherited")}
+        for case in cases
+    }
+    report = compare_bound_behavior(cases, frozen_pins,
+                                    baseline_observations, inherited_observations)
+    report["scope"] = "local_plan_pinned_paired_behavior_only"
     return report
 
 
