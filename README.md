@@ -514,6 +514,18 @@ entire stamp batch rather than reporting success. The public response fields
 and trust-score policy remain unchanged. These unkeyed hashes detect
 inconsistency, not deliberate rewriting of both records and hashes, and do not
 authenticate external source contents.
+A trusted local host with an independently retained, explicitly authorized
+historical memory body may call
+`MemorySteelprint.audit_historical_stamp(project_id, memory_id, revision, stamp_id, historical_content=body)`.
+Only a selected inactive stamp with current project-local memory and evidence
+is considered. The exact body is compared in memory against the original hash;
+the API returns only scope, status and an unassessed semantic-validity marker.
+It never persists or returns the supplied text, reactivates a stamp, grants
+transfer authority, or proves historical project membership. Bound hashes
+verify full provenance; earlier hash formats report legacy digests only.
+Missing, foreign or active stamps are unresolved. This is a prerequisite for
+future explicitly authorized history migration, not a Passport history export.
+Historical bodies are not automatically retained.
 Passport versions that omit coordinates still do not export them. Local coordinates are
 validated for every explicitly selected evidence export and on reuse of an
 existing span during import, even for older envelopes. A damaged local
