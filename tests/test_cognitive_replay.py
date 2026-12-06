@@ -729,3 +729,70 @@ def test_paired_behavior_rejects_unknown_case_on_either_side(side):
                          invalid if side == "inherited" else {})
     with pytest.raises(ValueError):
         compare_behavior([], {}, {})
+
+
+@pytest.mark.parametrize("baseline_state,inherited_state,lower,upper,complete", [
+    ("missing", "correct", 0, 1, None),
+    ("correct", "malformed", -1, 0, None),
+    ("missing", "malformed", -1, 1, None),
+    ("wrong", "correct", 1, 1, 1),
+    ("correct", "wrong", -1, -1, -1),
+    ("wrong", "wrong", 0, 0, 0),
+    ("wrong", "missing", 0, 1, None),
+    ("malformed", "wrong", -1, 0, None),
+    ("correct", "correct", 0, 0, 0),
+])
+def test_paired_answer_decision_bounds(baseline_state, inherited_state, lower, upper, complete):
+    from memory_server.cognitive_replay import BehaviorCase, compare_behavior
+
+    case = BehaviorCase("trial", "application", "A", "apply", ())
+    def responses(state):
+        if state == "missing":
+            return {}
+        if state == "malformed":
+            return {"trial": "invalid synthetic response"}
+        return {"trial": _behavior_wire("trial", "A" if state == "correct" else "B", "apply", ())}
+
+    report = compare_behavior([case], responses(baseline_state), responses(inherited_state))
+    expected = {
+        "valid_pairs": int(complete is not None),
+        "unknown_pairs": int(complete is None),
+        "valid_pair_delta_rate": complete,
+        "lower_delta_rate": lower,
+        "upper_delta_rate": upper,
+    }
+    assert report["overall"]["answer_decision_uncertainty"] == expected
+    assert report["dimensions"]["application"]["answer_decision_uncertainty"] == expected
+    assert "invalid synthetic response" not in json.dumps(report)
+
+
+def test_paired_answer_decision_bounds_aggregate_across_dimensions_and_bindings():
+    from memory_server.cognitive_replay import BehaviorCase, compare_bound_behavior
+
+    cases = [
+        BehaviorCase("one", "application", "A", "apply", ()),
+        BehaviorCase("two", "application", "A", "apply", ()),
+        BehaviorCase("three", "generalization", "A", "apply", ()),
+    ]
+    pins = {case.case_id: {"baseline": str(i * 2 + 1) * 64,
+                          "inherited": str(i * 2 + 2) * 64}
+            for i, case in enumerate(cases)}
+    def observation(key, arm, choice):
+        return {"request_digest": pins[key][arm],
+                "response": _behavior_wire(key, choice, "apply", ())}
+    baseline = {"one": observation("one", "baseline", "B"),
+                "two": observation("two", "inherited", "A"),
+                "three": observation("three", "baseline", "A")}
+    inherited = {"one": observation("one", "inherited", "A"),
+                 "two": observation("two", "inherited", "A")}
+    report = compare_bound_behavior(cases, pins, baseline, inherited)
+    assert report["request_bindings"]["baseline"]["invalid_binding"] == 1
+    assert report["overall"]["metrics"]["answer_decision"]["delta_rate"] == pytest.approx(1 / 3)
+    assert report["overall"]["answer_decision_uncertainty"] == {
+        "valid_pairs": 1, "unknown_pairs": 2,
+        "valid_pair_delta_rate": 1, "lower_delta_rate": 0,
+        "upper_delta_rate": pytest.approx(2 / 3),
+    }
+    assert report["dimensions"]["application"]["answer_decision_uncertainty"]["lower_delta_rate"] == .5
+    assert report["dimensions"]["generalization"]["answer_decision_uncertainty"]["lower_delta_rate"] == -1
+    assert report["dimensions"]["generalization"]["answer_decision_uncertainty"]["valid_pair_delta_rate"] is None
