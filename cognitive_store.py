@@ -552,10 +552,12 @@ def _literal_parts(literal):
     return head, tuple(arguments[:-1].split(",")) if separator else ()
 
 
-def _variable_instances(premises, conclusion, derived, charge):
+def _variable_instances(premises, conclusion, derived, fact_index, charge):
     """Join signed ground premises using shared, ordered variable bindings."""
     matches = [({}, set())]
-    facts = sorted(derived)
+    # The index is updated only after this rule's instances have been built.
+    # Cache sorted buckets per rule to preserve deterministic proof selection.
+    buckets = {}
     for premise in premises:
         if not _variables(premise):
             if premise not in derived:
@@ -563,13 +565,13 @@ def _variable_instances(premises, conclusion, derived, charge):
             matches = [(env, proof | derived[premise]) for env, proof in matches]
             continue
         head, args = _literal_parts(premise)
+        key = (head, len(args))
+        if key not in buckets:
+            buckets[key] = sorted(fact_index.get(key, ()))
         joined = []
         for env, proof in matches:
-            for fact in facts:
+            for fact, values in buckets[key]:
                 charge()
-                fact_head, values = _literal_parts(fact)
-                if head != fact_head or len(args) != len(values):
-                    continue
                 binding = dict(env)
                 for term, value in zip(args, values):
                     if term.startswith("?"):
@@ -591,6 +593,9 @@ def _formal_closure(rules, *, include_literals=False, include_witnesses=False):
     """Forward chaining over explicitly signed literals; no explosion."""
     derived = {}
     variable_rules = any(any("?" in p for p in premises) for _, premises, _ in rules)
+    # Index by signed predicate and arity; unrelated facts cannot consume
+    # variable-match budget. Ground-only closures need no index.
+    fact_index = {}
     work = 0
 
     def charge():
@@ -603,7 +608,8 @@ def _formal_closure(rules, *, include_literals=False, include_witnesses=False):
         changed = False
         for identity, premises, conclusion in rules:
             if any("?" in p for p in premises):
-                instances = _variable_instances(premises, conclusion, derived, charge)
+                instances = _variable_instances(
+                    premises, conclusion, derived, fact_index, charge)
             else:
                 if conclusion in derived or not all(p in derived for p in premises):
                     continue
@@ -617,6 +623,9 @@ def _formal_closure(rules, *, include_literals=False, include_witnesses=False):
                 if variable_rules and len(derived) >= _VARIABLE_FACT_LIMIT:
                     raise ValueError("Formal variable inference budget exceeded")
                 derived[literal] = proof | {identity}
+                if variable_rules:
+                    head, values = _literal_parts(literal)
+                    fact_index.setdefault((head, len(values)), []).append((literal, values))
                 changed = True
         if not changed:
             break

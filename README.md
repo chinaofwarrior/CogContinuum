@@ -684,7 +684,9 @@ retaining the exact rule and premise revision witnesses. Results contain
 only ground literals; the existing compiler and replay formats are retained.
 The variable fragment rejects the whole assessment on exceeding 100,000
 candidate match attempts or 4,096 derived facts, rather than returning a
-partial closure. Explicit variable context premises may now contribute to
+partial closure. Match attempts are charged only for facts with the same
+signed predicate and arity, using an incremental relation index. Sorted
+candidate order preserves deterministic witness selection. Explicit variable context premises may now contribute to
 pair-based conflict assessment, candidate generation, and the bound revision
 preview, including its transaction-time revalidation. The exact context
 references and both closures remain bound by the existing preview digest.
