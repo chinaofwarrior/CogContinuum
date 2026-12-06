@@ -451,7 +451,11 @@ malformed, foreign and self-referential exact links are rejected rather
 than silently skipped. Each reachable revision is visited once, independent
 of graph projection depth and compiler budget. A newer revision is never
 substituted for the exact linked revision. Unreferenced historical ancestors
-are not automatically treated as premises. Revisions without a local receipt, including imported history,
+are not automatically treated as premises. When a local receipt binds a formal
+preview, the guard also follows every exact revision selected in that preview
+(including explicit context premises), even if absent from successor evidence.
+Receipt-only current evidence summaries still cover the approved spans of
+that receipt, not the transitive preview scope. Revisions without a local receipt, including imported history,
 are not certified by this guard; it cannot detect deletion of all local
 receipt records. Successful outputs are unchanged and errors do not disclose
 receipt payloads or identities. No receipt data is added to portable context,
