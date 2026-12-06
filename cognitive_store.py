@@ -122,7 +122,17 @@ def _span_reference(ref):
     return (plain.group(1), None, None) if plain else (None, None, None)
 
 
-def _resolve_evidence(conn, project_id, refs):
+def _review_evidence_identity(row):
+    """Private commitment to the exact reviewed provenance, not source authenticity."""
+    fields = ("id", "content_hash", "source_id", "uri", "version",
+              "source_content_hash", "locator", "page_number", "paragraph_number",
+              "section_title", "line_start", "line_end", "char_start", "char_end")
+    return hashlib.sha256(canonical([
+        "cogcontinuum/review-evidence/1", [row[key] for key in fields]
+    ]).encode("utf-8")).hexdigest()
+
+
+def _resolve_evidence(conn, project_id, refs, *, include_identity=False):
     """Resolve exact span IDs locally, never across project boundaries.
 
     A matching span with an intact stored quote is registered evidence, not
@@ -159,6 +169,8 @@ def _resolve_evidence(conn, project_id, refs):
                         "locator": row["locator"], "quoted_text": row["quoted_text"],
                         "span_digest": row["content_hash"],
                         "source_digest": row["source_content_hash"]})
+        if include_identity:
+            results[-1]["identity_digest"] = _review_evidence_identity(row)
     return results
 
 
@@ -405,11 +417,11 @@ def _review_dependents(conn, project_id, graph, index, latest):
     graph["review"] = _dependency_review(conn, project_id, graph, index, latest)
 
 
-def _eligible_review_spans(conn, project_id, asset, revisions):
+def _eligible_review_spans(conn, project_id, asset, revisions, *, bind_evidence_identity=False):
     """Resolve only digest-valid, historically consistent declared spans."""
     refs = sorted({ref for ref in asset["evidence"]
                    if _span_reference(ref)[0] is not None})
-    details = _resolve_evidence(conn, project_id, refs)
+    details = _resolve_evidence(conn, project_id, refs, include_identity=bind_evidence_identity)
     # Only SHA-256 identities accepted by the existing writer qualify.
     candidates = {}
     for detail in details:
@@ -421,8 +433,11 @@ def _eligible_review_spans(conn, project_id, asset, revisions):
     pairs = {key: (d["span_digest"], d["source_digest"])
              for key, d in candidates.items()}
     conflicts = _historical_pin_conflicts(revisions, pairs)
+    fields = ("reference", "span_digest", "source_digest")
+    if bind_evidence_identity:
+        fields += ("identity_digest",)
     return [
-        {k: d[k] for k in ("reference", "span_digest", "source_digest")}
+        {k: d[k] for k in fields}
         for key, d in sorted(candidates.items()) if key not in conflicts
     ]
 
@@ -454,7 +469,8 @@ def _joint_evidence_groups(target, target_evidence, reviews):
     return {"target": _revision_identity(target), "sources": output}
 
 
-def _prepare_counterexample_review(conn, project_id, target_ref, challenger_ref, revisions, current):
+def _prepare_counterexample_review(conn, project_id, target_ref, challenger_ref, revisions, current,
+                                   *, bind_evidence_identity=False):
     """Shared structural preflight in the caller's verified snapshot."""
     target = _resolve_cognitive_reference(target_ref, revisions)
     challenger = _resolve_cognitive_reference(challenger_ref, revisions)
@@ -470,7 +486,8 @@ def _prepare_counterexample_review(conn, project_id, target_ref, challenger_ref,
               "eligible_evidence": [], "semantic_validity": "not_assessed"}
     if target["kind"] == "constraint":
         return {**result, "status": "constraint_requires_separate_revision"}
-    result["eligible_evidence"] = _eligible_review_spans(conn, project_id, challenger, revisions)
+    result["eligible_evidence"] = _eligible_review_spans(
+        conn, project_id, challenger, revisions, bind_evidence_identity=bind_evidence_identity)
     result["status"] = ("review_available" if result["eligible_evidence"]
                         else "no_eligible_evidence")
     return result
@@ -638,7 +655,8 @@ class CognitiveStore:
             conn.execute("INSERT INTO cognitive_revisions VALUES (?,?,?,?,?)",(project_id,asset_id,revision,payload,digest))
         return dict(asset_id=asset_id,revision=revision,digest=digest)
 
-    def prepare_counterexample_review(self, project_id, target_ref, challenger_ref):
+    def prepare_counterexample_review(self, project_id, target_ref, challenger_ref, *,
+                                      bind_evidence_identity=False):
         """Local read-only preflight for an explicitly selected pair of revisions.
 
         Return only exact identities and eligible evidence references/digests.
@@ -646,7 +664,10 @@ class CognitiveStore:
         The host must independently review the actual content and replacement.
         The existing writer rechecks everything in its own write transaction.
         Missing, foreign, stale and unlinked pairs all return None.
+        Opt in to private full-provenance commitments with bind_evidence_identity.
         """
+        if type(bind_evidence_identity) is not bool:
+            raise ValueError("Invalid review identity selection")
         self._init()
         conn = self.db.conn
         with conn:
@@ -654,16 +675,19 @@ class CognitiveStore:
             revisions = {}
             current = _verified_history(conn, project_id, revision_index=revisions)
             return _prepare_counterexample_review(
-                conn, project_id, target_ref, challenger_ref, revisions, current)
+                conn, project_id, target_ref, challenger_ref, revisions, current,
+                bind_evidence_identity=bind_evidence_identity)
 
     def prepare_joint_review(self, project_id, pairs, *, max_depth=4,
-                             max_nodes=100, max_edges=300):
+                             max_nodes=100, max_edges=300, bind_evidence_identity=False):
         """Compare explicitly selected challenge pairs in one local snapshot.
 
         Return structural preflights, shared span identities and bounded
         forward/reverse impact graphs. No semantic adjudication, automatic
         revision, remote exposure or additional permission is implied.
         """
+        if type(bind_evidence_identity) is not bool:
+            raise ValueError("Invalid review identity selection")
         pairs = _joint_review_pairs(pairs)
         for value, lower, upper in ((max_depth, 0, 16), (max_nodes, 1, 256),
                                     (max_edges, 1, 1024)):
@@ -680,7 +704,8 @@ class CognitiveStore:
             span_uses = {}
             for target_ref, challenger_ref in sorted(pairs):
                 report = _prepare_counterexample_review(
-                    conn, project_id, target_ref, challenger_ref, revisions, current)
+                    conn, project_id, target_ref, challenger_ref, revisions, current,
+                    bind_evidence_identity=bind_evidence_identity)
                 # Do not return a partial plan if any selected pair is invalid.
                 if report is None:
                     return None
@@ -1042,13 +1067,14 @@ class CognitiveStore:
         if not isinstance(reviewed_evidence, list) or not reviewed_evidence:
             raise ValueError("Explicit reviewed evidence required")
         refs = []
+        required = {"reference", "span_digest", "source_digest"}
         for item in reviewed_evidence:
             if (not isinstance(item, dict)
-                    or set(item) != {"reference", "span_digest", "source_digest"}
+                    or set(item) not in (required, required | {"identity_digest"})
                     or not all(isinstance(v, str) for v in item.values())
                     or _span_reference(item["reference"])[0] is None
                     or not all(re.fullmatch(r"[0-9a-f]{64}", item[k])
-                               for k in ("span_digest", "source_digest"))):
+                               for k in set(item) - {"reference"}))):
                 raise ValueError("Exact reviewed evidence identity required")
             refs.append(item["reference"])
         if len({_span_reference(r)[0] for r in refs}) != len(refs):
@@ -1076,11 +1102,13 @@ class CognitiveStore:
             raise ValueError("Constraint requires separate explicit revision")
         if statement == prior["statement"] and rationale == prior["rationale"]:
             raise ValueError("Review must change statement or rationale")
-        resolved = _resolve_evidence(conn, project_id, refs)
+        resolved = _resolve_evidence(conn, project_id, refs, include_identity=True)
         for expected, actual in zip(reviewed_evidence, resolved):
             if (actual["status"] != "registered_local_span"
                     or any(actual[k] != expected[k]
-                           for k in ("span_digest", "source_digest"))):
+                           for k in ("span_digest", "source_digest"))
+                    or ("identity_digest" in expected
+                        and not hmac.compare_digest(actual["identity_digest"], expected["identity_digest"]))):
                 raise ValueError("Reviewed evidence changed or unavailable")
         # A reviewed write must not create an unrestorable history.
         # Include superseded revisions, even if their evidence was absent
@@ -1150,6 +1178,11 @@ class CognitiveStore:
             if len({f[1]["asset_id"] for f in group}) != len(group):
                 raise ValueError("Duplicate reviewed challenger")
             groups.append(group)
+        identity_modes = {"identity_digest" in evidence for group in groups
+                          for f in group for evidence in f[4]}
+        if len(identity_modes) != 1:
+            raise ValueError("Mixed reviewed evidence identity contracts")
+        bound_identity = True in identity_modes
         targets = {group[0][0]["asset_id"] for group in groups}
         challengers = {f[1]["asset_id"] for group in groups for f in group}
         if len(targets) != len(groups):
@@ -1214,7 +1247,8 @@ class CognitiveStore:
             # in the same transaction as every successor. The host's review
             # is recorded as supplied; this is not authentication of consent.
             receipt = {
-                "schema": "cogcontinuum/revision-receipt/1",
+                "schema": ("cogcontinuum/revision-receipt/2" if bound_identity
+                           else "cogcontinuum/revision-receipt/1"),
                 "scope": "local_reviewed_write_only",
                 "reviews": [
                     {"target": group[0][0], "successor": identity,
@@ -1238,7 +1272,8 @@ class CognitiveStore:
     @staticmethod
     def _validate_revision_receipt_history(receipt, index):
         """Verify an entire receipt using only the supplied exact histories."""
-        if (receipt["schema"] != "cogcontinuum/revision-receipt/1"
+        if (receipt["schema"] not in ("cogcontinuum/revision-receipt/1",
+                                     "cogcontinuum/revision-receipt/2")
                 or receipt["scope"] != "local_reviewed_write_only"):
             raise ValueError("Invalid receipt")
         if (set(receipt) != {"schema", "scope", "reviews", "formal_preview"}
@@ -1300,6 +1335,8 @@ class CognitiveStore:
                 approved_pairs.add((frozen[6], frozen[7]))
                 expected_refs.add(frozen[7])
                 for evidence in frozen[4]:
+                    if ("identity_digest" in evidence) != (receipt["schema"] == "cogcontinuum/revision-receipt/2"):
+                        raise ValueError("Receipt evidence identity contract mismatch")
                     span_id, span_pin, source_pin = _span_reference(evidence["reference"])
                     if span_pin is not None and (
                             span_pin != evidence["span_digest"]
@@ -1370,7 +1407,8 @@ class CognitiveStore:
                     canonical([project_id, receipt]).encode("utf-8")).hexdigest()
                 if (canonical(receipt) != row["payload"]
                         or not hmac.compare_digest(expected, row["digest"])
-                        or receipt["schema"] != "cogcontinuum/revision-receipt/1"
+                        or receipt["schema"] not in ("cogcontinuum/revision-receipt/1",
+                                                    "cogcontinuum/revision-receipt/2")
                         or receipt["scope"] != "local_reviewed_write_only"):
                     raise ValueError("Invalid receipt")
                 seen = self._validate_revision_receipt_history(receipt, index)
