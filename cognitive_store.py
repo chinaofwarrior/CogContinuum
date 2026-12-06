@@ -1400,69 +1400,84 @@ class CognitiveStore:
             successor = _resolve_cognitive_reference(successor_ref, index)
             if successor is None:
                 return None
-            row = conn.execute(
-                "SELECT payload,digest FROM cognitive_revision_receipts "
-                "WHERE project_id=? AND asset_id=? AND revision=?",
-                (project_id, successor["asset_id"], successor["revision"])).fetchone()
-            if row is None:
-                return None
-            try:
-                receipt = json.loads(row["payload"])
-                expected = hashlib.sha256(
-                    canonical([project_id, receipt]).encode("utf-8")).hexdigest()
-                if (canonical(receipt) != row["payload"]
-                        or not hmac.compare_digest(expected, row["digest"])
-                        or receipt["schema"] not in ("cogcontinuum/revision-receipt/1",
-                                                    "cogcontinuum/revision-receipt/2")
-                        or receipt["scope"] != "local_reviewed_write_only"):
-                    raise ValueError("Invalid receipt")
-                seen = self._validate_revision_receipt_history(receipt, index)
-                if (successor["asset_id"], successor["revision"]) not in seen:
-                    raise ValueError("Receipt does not bind successor")
-                for key in seen:
-                    sibling = conn.execute(
-                        "SELECT payload,digest FROM cognitive_revision_receipts "
-                        "WHERE project_id=? AND asset_id=? AND revision=?",
-                        (project_id, *key)).fetchone()
-                    if (sibling is None or sibling["payload"] != row["payload"]
-                            or sibling["digest"] != row["digest"]):
-                        raise ValueError("Incomplete joint receipt")
-            except (ValueError, TypeError, KeyError, AttributeError, UnicodeError,
-                    RecursionError) as exc:
-                raise CognitiveIntegrityError("Cognitive revision receipt integrity check failed") from None
-            result = {"receipt": receipt, "digest": expected}
-            if verify_current_evidence:
-                counts = dict(verified_full_provenance=0, verified_legacy_digests=0,
-                              unresolved=0, integrity_mismatch=0)
-                for review in receipt["reviews"]:
-                    for challenge in review["challenges"]:
-                        for approved in challenge["reviewed_evidence"]:
-                            actual = _resolve_evidence(
-                                conn, project_id, [approved["reference"]],
-                                include_identity=True)[0]
-                            status = actual["status"]
-                            if status == "registered_local_span":
-                                if any(not hmac.compare_digest(actual[k], approved[k])
-                                       for k in ("span_digest", "source_digest")):
-                                    status = "integrity_mismatch"
-                                elif "identity_digest" not in approved:
-                                    status = "verified_legacy_digests"
-                                elif hmac.compare_digest(actual["identity_digest"],
-                                                         approved["identity_digest"]):
-                                    status = "verified_full_provenance"
-                                else:
-                                    status = "integrity_mismatch"
-                            counts[status] += 1
-                result["current_evidence"] = {
-                    "scope": "entire_local_joint_receipt",
-                    "counts": counts,
-                    "status": ("integrity_mismatch" if counts["integrity_mismatch"]
-                               else "unresolved" if counts["unresolved"]
-                               else "legacy_digests_only" if counts["verified_legacy_digests"]
-                               else "verified_full_provenance"),
-                    "semantic_validity": "not_assessed",
-                }
-            return result
+            return self._revision_receipt_snapshot(
+                conn, project_id, successor, index,
+                verify_current_evidence=verify_current_evidence)
+
+    def _revision_receipt_snapshot(self, conn, project_id, successor, index, *,
+                                   verify_current_evidence=False):
+        """Internal receipt verifier; caller owns the verified read snapshot."""
+        row = conn.execute(
+            "SELECT payload,digest FROM cognitive_revision_receipts "
+            "WHERE project_id=? AND asset_id=? AND revision=?",
+            (project_id, successor["asset_id"], successor["revision"])).fetchone()
+        if row is None:
+            return None
+        try:
+            receipt = json.loads(row["payload"])
+            expected = hashlib.sha256(
+                canonical([project_id, receipt]).encode("utf-8")).hexdigest()
+            if (canonical(receipt) != row["payload"]
+                    or not hmac.compare_digest(expected, row["digest"])
+                    or receipt["schema"] not in ("cogcontinuum/revision-receipt/1",
+                                                "cogcontinuum/revision-receipt/2")
+                    or receipt["scope"] != "local_reviewed_write_only"):
+                raise ValueError("Invalid receipt")
+            seen = self._validate_revision_receipt_history(receipt, index)
+            if (successor["asset_id"], successor["revision"]) not in seen:
+                raise ValueError("Receipt does not bind successor")
+            for key in seen:
+                sibling = conn.execute(
+                    "SELECT payload,digest FROM cognitive_revision_receipts "
+                    "WHERE project_id=? AND asset_id=? AND revision=?",
+                    (project_id, *key)).fetchone()
+                if (sibling is None or sibling["payload"] != row["payload"]
+                        or sibling["digest"] != row["digest"]):
+                    raise ValueError("Incomplete joint receipt")
+        except (ValueError, TypeError, KeyError, AttributeError, UnicodeError,
+                RecursionError) as exc:
+            raise CognitiveIntegrityError("Cognitive revision receipt integrity check failed") from None
+        result = {"receipt": receipt, "digest": expected}
+        if verify_current_evidence:
+            counts = dict(verified_full_provenance=0, verified_legacy_digests=0,
+                          unresolved=0, integrity_mismatch=0)
+            for review in receipt["reviews"]:
+                for challenge in review["challenges"]:
+                    for approved in challenge["reviewed_evidence"]:
+                        actual = _resolve_evidence(
+                            conn, project_id, [approved["reference"]],
+                            include_identity=True)[0]
+                        status = actual["status"]
+                        if status == "registered_local_span":
+                            if any(not hmac.compare_digest(actual[k], approved[k])
+                                   for k in ("span_digest", "source_digest")):
+                                status = "integrity_mismatch"
+                            elif "identity_digest" not in approved:
+                                status = "verified_legacy_digests"
+                            elif hmac.compare_digest(actual["identity_digest"],
+                                                     approved["identity_digest"]):
+                                status = "verified_full_provenance"
+                            else:
+                                status = "integrity_mismatch"
+                        counts[status] += 1
+            result["current_evidence"] = {
+                "scope": "entire_local_joint_receipt",
+                "counts": counts,
+                "status": ("integrity_mismatch" if counts["integrity_mismatch"]
+                           else "unresolved" if counts["unresolved"]
+                           else "legacy_digests_only" if counts["verified_legacy_digests"]
+                           else "verified_full_provenance"),
+                "semantic_validity": "not_assessed",
+            }
+        return result
+
+    def _require_current_local_review(self, conn, project_id, asset, index):
+        report = self._revision_receipt_snapshot(
+            conn, project_id, asset, index, verify_current_evidence=True)
+        if report is not None and (
+                report["current_evidence"]["status"] != "verified_full_provenance"
+                or not report["current_evidence"]["counts"]["verified_full_provenance"]):
+            raise CognitiveIntegrityError("Current local review evidence cannot be fully verified")
 
     def review_revision_impact(self, project_id, successor_refs, *, max_depth=4,
                                max_nodes=100, max_edges=300, baseline_refs=None):
@@ -1557,14 +1572,18 @@ class CognitiveStore:
                                else "no_current_dependents_found"),
                     "semantic_validity": "not_assessed"}
 
-    def recall_revision(self, project_id, reference):
+    def recall_revision(self, project_id, reference, *, verify_local_reviews=False):
         """Read an exact revision and its direct dependency identities locally.
 
         Trusted host must authorize project access. No automatic traversal,
         substitution of the latest revision, or remote permission is implied.
         Missing, malformed and digest-mismatched references return None.
         Integrity failures in stored histories propagate instead.
+        Opt-in local review verification rejects stale, unresolved or legacy
+        receipts. Absence of a local receipt is not an assurance of validity.
         """
+        if type(verify_local_reviews) is not bool:
+            raise ValueError("verify_local_reviews must be boolean")
         if not isinstance(reference, str) or not _COGNITIVE_REF.fullmatch(reference):
             return None
         self._init()
@@ -1576,6 +1595,8 @@ class CognitiveStore:
             asset = _resolve_cognitive_reference(reference, index)
             if asset is None:
                 return None
+            if verify_local_reviews:
+                self._require_current_local_review(conn, project_id, asset, index)
             dependencies = _direct_dependencies(asset, index, latest)
             return {"asset": {**asset,
                               "revision_lineage": _lineage(asset, index),
@@ -1624,7 +1645,14 @@ class CognitiveStore:
             return graph
 
     def recall(self, project_id, task, limit=10, *, include_dependencies=False, network_depth=None,
-               include_review=False, formal_refs=None):
+               include_review=False, formal_refs=None, verify_local_reviews=False):
+        """Optionally reject candidates with unverifiable existing local review receipts.
+
+        This is a local integrity guard, not semantic validation or a claim
+        that every candidate has a local receipt. No receipt data is projected.
+        """
+        if type(verify_local_reviews) is not bool:
+            raise ValueError("verify_local_reviews must be boolean")
         if formal_refs is not None:
             formal_refs = _formal_context_refs(formal_refs, ())
             if not formal_refs:
@@ -1660,6 +1688,9 @@ class CognitiveStore:
             ranked.sort(key=lambda pair: (*(-n for n in pair[0]), pair[1]["asset_id"]))
             optional = [asset for _, asset in ranked[:max(0, min(100, limit))]]
             selected = required + optional
+            if verify_local_reviews:
+                for asset in selected:
+                    self._require_current_local_review(conn, project_id, asset, revision_index)
             formal_report = None
             if formal_refs is not None:
                 # No hidden premises or cross-project lookup: the caller's

@@ -697,14 +697,36 @@ def test_full_provenance_review_rejects_stale_approval(projects, table, column, 
 
     assert current()["status"] == "verified_full_provenance"
     assert current()["counts"]["verified_full_provenance"] == 1
+    from memory_server.context_compiler import compile_context
+    ref = reference(successor)
+    def compile_selected(**kwargs):
+        return compile_context(store, p, "target", candidate_limit=1, **kwargs)
+
+    exact = store.recall_revision(p, ref)
+    normal = store.recall(p, "target", 1)
+    compiled = compile_selected()
+    assert normal["context"][0]["asset_id"] == "target"
+    assert store.recall_revision(p, ref, verify_local_reviews=True) == exact
+    assert store.recall(p, "target", 1, verify_local_reviews=True) == normal
+    assert compile_selected(verify_local_reviews=True) == compiled
     with store.db.conn:
         store.db.conn.execute(f"UPDATE {table} SET {column}=? WHERE id=?", (changed, key))
     assert current()["status"] == "integrity_mismatch"
     assert current()["counts"]["integrity_mismatch"] == 1
+    assert store.recall_revision(p, ref) is not None
+    assert compile_selected()["serialized_context"]
+    for check in (
+            lambda: store.recall_revision(p, ref, verify_local_reviews=True),
+            lambda: store.recall(p, "target", 1, verify_local_reviews=True),
+            lambda: compile_selected(verify_local_reviews=True)):
+        with pytest.raises(CognitiveIntegrityError, match="Current local review evidence"):
+            check()
+        assert not store.db.conn.in_transaction
     assert store.recall_revision_receipt(p, reference(successor)) == receipt
     with store.db.conn:
         store.db.conn.execute(f"UPDATE {table} SET {column}=? WHERE id=?", (original, key))
     assert current()["status"] == "verified_full_provenance"
+    assert compile_selected(verify_local_reviews=True) == compiled
 
 
 def test_full_provenance_review_receipt_authorized_roundtrip(projects, tmp_path):
@@ -771,6 +793,10 @@ def test_current_receipt_evidence_distinguishes_legacy_and_project_scope(project
     result = store.recall_revision_receipt(p, ref, verify_current_evidence=True)
     assert result["current_evidence"]["status"] == "legacy_digests_only"
     assert result["current_evidence"]["counts"]["verified_legacy_digests"] == 1
+    with pytest.raises(CognitiveIntegrityError, match="Current local review evidence"):
+        store.recall_revision(p, ref, verify_local_reviews=True)
+    assert store.recall_revision(q, ref, verify_local_reviews=True) is None
+    assert store.recall_revision(p, reference(target), verify_local_reviews=True)
     assert store.recall_revision_receipt(q, ref, verify_current_evidence=True) is None
     assert "current_evidence" not in store.recall_revision_receipt(p, ref)
     with pytest.raises(ValueError, match="must be boolean"):
@@ -781,3 +807,43 @@ def test_current_receipt_evidence_distinguishes_legacy_and_project_scope(project
     result = store.recall_revision_receipt(p, ref, verify_current_evidence=True)
     assert result["current_evidence"]["status"] == "unresolved"
     assert result["current_evidence"]["counts"]["unresolved"] == 1
+
+
+def test_strict_recall_rechecks_entire_joint_receipt(projects):
+    from memory_server.steelprint import MemorySteelprint
+    store, p, q = projects
+    target, challenge, _, _ = reviewed_fixture(store, p, q)
+    service = MemorySteelprint(store.db)
+    source = service.register_source(p, "synthetic://joint-second",
+                                     content="Synthetic second observation")
+    span = service.add_evidence(source["id"], "Synthetic second observation")
+    other = put(store, p, "second", "Another claim")
+    counter = put(store, p, "second-counter", "Another dispute",
+                  kind="counterexample",
+                  refs=[reference(other), "steelprint:" + span["id"]])
+    reviews = []
+    for old, challenger in ((target, challenge), (other, counter)):
+        approved = store.prepare_counterexample_review(
+            p, reference(old), reference(challenger),
+            bind_evidence_identity=True)["eligible_evidence"]
+        reviews.append(dict(target=old, challenger=challenger,
+                            statement="Corrected " + old["asset_id"],
+                            rationale="Synthetic joint review", reviewed_evidence=approved))
+    successors = store.revise_joint_counterexamples(p, reviews)
+    refs = [reference(asset) for asset in successors]
+    historical = store.recall_revision_receipt(p, refs[0])
+    assert store.recall_revision_receipt(p, refs[1]) == historical
+    for ref in refs:
+        report = store.recall_revision_receipt(p, ref, verify_current_evidence=True)
+        assert report["current_evidence"]["counts"]["verified_full_provenance"] == 2
+        assert store.recall_revision(p, ref, verify_local_reviews=True)
+    with store.db.conn:
+        store.db.conn.execute("UPDATE evidence_spans SET page_number=? WHERE id=?",
+                              (8, span["id"]))
+    for ref in refs:
+        report = store.recall_revision_receipt(p, ref, verify_current_evidence=True)
+        assert report["current_evidence"]["counts"]["integrity_mismatch"] == 1
+        assert report["current_evidence"]["counts"]["verified_full_provenance"] == 1
+        with pytest.raises(CognitiveIntegrityError, match="Current local review evidence"):
+            store.recall_revision(p, ref, verify_local_reviews=True)
+        assert store.recall_revision_receipt(p, ref) == historical

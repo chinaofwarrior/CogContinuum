@@ -167,13 +167,16 @@ def _serialize(payload, output_format):
 
 def compile_context(store, project_id, task, *, max_bytes=16384,
                     candidate_limit=100, output_format="json", include_dependencies=False,
-                    network_depth=None, include_review=False, formal_refs=None):
+                    network_depth=None, include_review=False, formal_refs=None,
+                    verify_local_reviews=False):
     """Compile one verified, project-scoped recall into bounded UTF-8 JSON.
 
     No network calls, credentials, provider SDKs or permission changes.
     The host must establish project authorization and any external transfer
     consent. The byte limit applies to the serialized context itself, not
     the MCP response wrapper, provider framing, or a model token count.
+    Opt-in verification rejects unverifiable existing local review receipts
+    for all recalled roots before budgeting; no receipt content is exported.
     """
     if type(max_bytes) is not int or not 1 <= max_bytes <= 1048576:
         raise ValueError("max_bytes must be an integer from 1 to 1048576")
@@ -193,6 +196,8 @@ def compile_context(store, project_id, task, *, max_bytes=16384,
         raise ValueError("include_review must be boolean")
     if include_review and network_depth is None:
         raise ValueError("Review requires network_depth")
+    if type(verify_local_reviews) is not bool:
+        raise ValueError("verify_local_reviews must be boolean")
     _require_project(store.db.conn, project_id)
     kwargs = {"include_dependencies": True} if include_dependencies else {}
     if network_depth is not None:
@@ -201,6 +206,8 @@ def compile_context(store, project_id, task, *, max_bytes=16384,
         kwargs["include_review"] = True
     if formal_refs is not None:
         kwargs["formal_refs"] = formal_refs
+    if verify_local_reviews:
+        kwargs["verify_local_reviews"] = True
     recall = store.recall(project_id, task, candidate_limit, **kwargs)
     constraints = [_project_asset(a, include_dependencies, network_depth, include_review) for a in recall["constraints"]]
     candidates = [_project_asset(a, include_dependencies, network_depth, include_review) for a in recall["context"]]
