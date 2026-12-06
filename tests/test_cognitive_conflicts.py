@@ -1203,3 +1203,113 @@ def test_strict_reviewed_write_rechecks_hidden_dependencies(projects, mode):
         p, reference(successor), verify_current_evidence=True)
     assert receipt["current_evidence"]["status"] == "verified_full_provenance"
     assert not store.db.conn.in_transaction
+
+def test_explicit_variable_joins_replay_compile_and_transfer(projects, tmp_path):
+    import json
+    from memory_server.cognitive_replay import FormalReplayCase, evaluate_formal_replay
+    from memory_server.context_compiler import compile_context
+    from memory_server.steelprint import MemorySteelprint
+
+    store, p, q = projects
+    service = MemorySteelprint(store.db)
+    source = service.register_source(p, "synthetic://variable-join", content="Synthetic")
+    span = service.add_evidence(source["id"], "Synthetic")
+    evidence = "steelprint:" + span["id"]
+    definitions = [
+        ("var-a", {"if": [], "then": "edge(a,b)"}),
+        ("var-b", {"if": [], "then": "edge(b,c)"}),
+        ("var-c", {"if": [], "then": "edge(d,d)"}),
+        ("var-d", {"if": [], "then": "!path(a,c)"}),
+        ("var-e", {"if": ["edge(?x,?y)", "edge(?y,?z)"],
+                   "then": "path(?x,?z)", "vars": ["x", "y", "z"]}),
+        ("var-f", {"if": ["edge(?x,?x)"], "then": "loop(?x)", "vars": ["x"]}),
+        ("var-g", {"if": ["path(?x,?z)"], "then": "reachable(?x,?z)",
+                   "vars": ["x", "z"]}),
+    ]
+    assets = {key: put(store, p, key, "logic:" + json.dumps(
+        rule, sort_keys=True, separators=(",", ":")), refs=[evidence])
+        for key, rule in definitions}
+    ids = {key: {field: a[field] for field in ("asset_id", "revision", "digest")}
+           for key, a in assets.items()}
+    refs = tuple(reference(a) for a in assets.values())
+    # Explicit independent oracle: shared variable y must match, and x=x
+    # must not match either of the nonreflexive edges.
+    proofs = {
+        "edge(a,b)": ["var-a"],
+        "edge(b,c)": ["var-b"],
+        "edge(d,d)": ["var-c"],
+        "!path(a,c)": ["var-d"],
+        "path(a,c)": ["var-a", "var-b", "var-e"],
+        "path(d,d)": ["var-c", "var-e"],
+        "loop(d)": ["var-c", "var-f"],
+        "reachable(a,c)": ["var-a", "var-b", "var-e", "var-g"],
+        "reachable(d,d)": ["var-c", "var-e", "var-g"],
+    }
+    bindings = [{"reference": evidence, "span_digest": span["content_hash"],
+                 "source_digest": source["content_hash"]}]
+    expected = {
+        "status": "formal_conflict", "reason": None, "semantic_validity": "not_assessed",
+        "selected": list(ids.values()),
+        "conflicts": [{"symbol": "path(a,c)",
+                       "positive_witness": [ids[k] for k in proofs["path(a,c)"]],
+                       "negative_witness": [ids["var-d"]]}],
+        "derived_literals": sorted(proofs),
+        "derivation_witnesses": [
+            {"literal": literal, "witness": [ids[k] for k in proofs[literal]]}
+            for literal in sorted(proofs)],
+        "premise_evidence": [{"identity": identity, "eligible_evidence": bindings}
+                             for identity in ids.values()],
+    }
+    case = FormalReplayCase("variable-joins", refs, expected)
+    assert evaluate_formal_replay(store, p, [case])["passed"] == 1
+    assert store.assess_joint_logic(p, context_refs=refs, verify_local_reviews=True) == expected
+    assert store.assess_joint_logic(q, context_refs=refs) is None
+
+    def compiled(current, project):
+        report = compile_context(current, project, "variable join", formal_refs=refs)
+        return json.loads(report["serialized_context"])["formal_assessment"]
+
+    assert compiled(store, p) == expected
+    bundle = passport(store, p, asset_ids=list(assets), evidence_ids=[span["id"]])
+    other = MemoryDB(str(tmp_path / "variable-import.db"))
+    try:
+        destination = other.create_project("synthetic-variable-destination")["id"]
+        target = CognitiveStore(other)
+        import_passport(target, destination, bundle, expected_digest=bundle["digest"])
+        assert evaluate_formal_replay(target, destination, [case])["passed"] == 1
+        assert compiled(target, destination) == expected
+    finally:
+        other.close()
+
+
+@pytest.mark.parametrize("rule", [
+    {"if": [], "then": "edge(?x,b)", "vars": ["x"]},
+    {"if": ["edge(?x,b)"], "then": "edge(?y,b)", "vars": ["x", "y"]},
+    {"if": ["edge(?x,b)"], "then": "edge(?x,b)", "vars": ["x", "x"]},
+    {"if": ["edge(?x,b)"], "then": "edge(?x,b)", "vars": ["y"]},
+    {"if": ["edge(?x,*)"], "then": "edge(?x,b)", "vars": ["x"]},
+    {"if": ["edge(?x,?y)"], "then": "edge(?x,?y)", "vars": ["y", "x"]},
+])
+def test_explicit_variable_rules_reject_unsafe_bindings(rule):
+    import json
+    from memory_server.cognitive_store import _formal_rule
+    statement = "logic:" + json.dumps(rule, sort_keys=True, separators=(",", ":"))
+    assert _formal_rule(statement, allow_variables=True) is None
+    assert _formal_rule(statement) is None
+
+
+def test_variable_inference_budget_fails_without_partial_closure(monkeypatch):
+    from memory_server import cognitive_store as core
+    rules = [
+        (("a", 1, "a"), (), "edge(a,b)"),
+        (("b", 1, "b"), ("edge(?x,?y)",), "path(?x,?y)"),
+    ]
+    monkeypatch.setattr(core, "_VARIABLE_MATCH_LIMIT", 0)
+    with pytest.raises(ValueError, match="inference budget exceeded"):
+        core._formal_closure(rules, include_witnesses=True)
+    monkeypatch.setattr(core, "_VARIABLE_MATCH_LIMIT", 100)
+    monkeypatch.setattr(core, "_VARIABLE_FACT_LIMIT", 1)
+    with pytest.raises(ValueError, match="inference budget exceeded"):
+        core._formal_closure(rules, include_witnesses=True)
+    monkeypatch.setattr(core, "_VARIABLE_FACT_LIMIT", 10)
+    assert core._formal_closure(rules, include_literals=True)[1] == ["edge(a,b)", "path(a,b)"]
