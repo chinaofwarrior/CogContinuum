@@ -1,0 +1,71 @@
+"""Historical Steelprint audits use synthetic, explicitly provided bodies."""
+
+import pytest
+
+from memory_server.db import MemoryDB
+from memory_server.steelprint import MemorySteelprint, _hash, _stamp_digest
+
+
+@pytest.mark.parametrize("mode", ["bound", "revision", "baseline"])
+def test_historical_stamp_audit_without_retention(tmp_path, mode):
+    db = MemoryDB(str(tmp_path / "historical.db"))
+    try:
+        p = db.create_project("synthetic-origin")["id"]
+        q = db.create_project("synthetic-foreign")["id"]
+        steel = MemorySteelprint(db)
+        memory = db.write_memory(p, "fact", "Synthetic fact", "Original synthetic content.")
+        mid, body = memory["id"], memory["content"]
+        rev = memory["steelprint_revision"]
+        source = steel.register_source(p, "synthetic://source", content="Synthetic source")
+        span = steel.add_evidence(source["id"], "Synthetic quotation", page_number=3)
+        item = steel.stamp_memory(mid, [span["id"]], "subject", "relation", "object")["evidence"][0]
+        sid = item["id"]
+        claim = ("subject", "relation", "object", "supports")
+        if mode != "bound":
+            digest = (_stamp_digest(mid, rev, body, span["id"], span["content_hash"], *claim)
+                      if mode == "revision" else
+                      _hash(mid, body, span["id"], span["content_hash"], *claim))
+            with db.conn:
+                db.conn.execute("UPDATE memory_steelprints SET steelprint_hash=? WHERE id=?",
+                                (digest, sid))
+
+        def audit(content=body, project=p, revision=rev, stamp_id=sid):
+            return steel.audit_historical_stamp(project, mid, revision, stamp_id,
+                                               historical_content=content)
+
+        assert audit()["status"] == "unresolved"  # active stamp is not historical
+        assert steel.get_memory_steelprint(mid)["evidence"]
+        db.update_memory(mid, content="Revised synthetic content.")
+        assert steel.get_memory_steelprint(mid)["evidence"] == []
+        expected = "verified_full_provenance" if mode == "bound" else "legacy_digests_only"
+        before = tuple(db.conn.execute("SELECT * FROM memory_steelprints WHERE id=?", (sid,)).fetchone())
+        changes = db.conn.total_changes
+        assert audit() == {"scope": "historical_stamp_not_active", "status": expected,
+                           "semantic_validity": "not_assessed"}
+        assert audit(content="Wrong synthetic content.")["status"] == "integrity_mismatch"
+        assert audit(project=q)["status"] == "unresolved"
+        assert audit(revision=rev+1)["status"] == "unresolved"
+        assert audit(stamp_id="absent")["status"] == "unresolved"
+        with pytest.raises(ValueError, match="Invalid historical stamp"):
+            audit(revision=True)
+        assert db.conn.total_changes == changes
+        assert not db.conn.in_transaction
+
+        with db.conn:
+            db.conn.execute("UPDATE evidence_spans SET page_number=4 WHERE id=?", (span["id"],))
+        assert audit()["status"] == ("integrity_mismatch" if mode == "bound" else expected)
+        with db.conn:
+            db.conn.execute("UPDATE evidence_spans SET page_number=3 WHERE id=?", (span["id"],))
+            db.conn.execute("UPDATE provenance_sources SET project_id=? WHERE id=?", (q, source["id"]))
+        assert audit()["status"] == "unresolved"
+        with db.conn:
+            db.conn.execute("UPDATE provenance_sources SET project_id=? WHERE id=?", (p, source["id"]))
+        assert audit()["status"] == expected
+        with db.conn:
+            db.conn.execute("UPDATE evidence_spans SET quoted_text='Tampered' WHERE id=?", (span["id"],))
+        assert audit()["status"] == "integrity_mismatch"
+        assert tuple(db.conn.execute("SELECT * FROM memory_steelprints WHERE id=?", (sid,)).fetchone()) == before
+        assert steel.get_memory_steelprint(mid)["evidence"] == []
+        assert db.get_memory(mid)["content"] == "Revised synthetic content."
+    finally:
+        db.close()
