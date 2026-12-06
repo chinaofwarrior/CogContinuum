@@ -439,6 +439,20 @@ and its default return shape is unchanged. Imported historical receipts are
 not local approvals. This opt-in report does not certify semantic correctness,
 automatically revise claims, or alter ordinary recall or Passport disclosure.
 
+Trusted local hosts can explicitly set `verify_local_reviews=True` on
+`recall_revision`, `recall` or `compile_context` to refuse existing local
+receipts that cannot fully verify their current evidence (including legacy
+digest-only receipts). The check uses the same verified read snapshot as
+the selected revision(s); a joint receipt is checked in its entirety.
+The guard applies to the exact recalled revision or ranked candidate roots
+and mandatory constraints, before compiler budget selection. It does not
+check transitive dependency nodes or earlier ancestors merely because they
+are linked. Revisions without a local receipt, including imported history,
+are not certified by this guard; it cannot detect deletion of all local
+receipt records. Successful outputs are unchanged and errors do not disclose
+receipt payloads or identities. No receipt data is added to portable context,
+and no remote interface, automatic authorization or semantic proof is implied.
+
 The reviewed writer takes detached snapshots of both revision identities
 and all selected evidence digest records before validation. Subsequent
 caller mutations cannot change the authorization inputs or shorten the
