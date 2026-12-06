@@ -364,6 +364,35 @@ metadata against trusted pins, not provider authenticity, actual execution,
 session isolation, or consent. The host remains responsible for those
 controls and private storage; no transport or persistence is added.
 
+For an experiment with an independently frozen scoring plan, use the
+opt-in `pin_behavior_plan(cases, approved_request_digests)` before execution.
+Store the returned digest privately and independently of the observations.
+It binds every scheduled case ID, dimension, expected choice, decision,
+citation identity, response byte limit and both arm request digests under
+a versioned canonical SHA-256 domain. Case and citation ordering is
+immaterial; duplicate cases or reused request digests are rejected.
+
+After collection, use:
+
+```python
+from memory_server.cognitive_replay import compare_pinned_behavior
+
+report = compare_pinned_behavior(
+    cases, approved_request_digests, baseline_observations,
+    inherited_observations, expected_plan_digest=original_private_pin,
+)
+```
+
+Changes to the oracle, scope or request pins fail before scoring. Existing
+unbound and request-bound APIs remain available. The new aggregate report
+does not expose the plan digest, answer key or request identities. Keep the
+digest private: a hash of a small answer space may be guessable. This is a
+local integrity commitment, not a signature, independent timestamp, proof
+of preregistration, model execution, isolation or consent. The host must
+protect the original pin and preserve the same scoring implementation and
+experiment configuration for any comparison. No external transmission,
+new permission, persistence or model call occurs.
+
 ### Explicit local counterexample revision
 
 Trusted local applications may call
