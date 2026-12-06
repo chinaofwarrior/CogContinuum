@@ -1063,3 +1063,65 @@ def test_strict_ground_inference_and_replay_reject_stale_transitive_review(proje
     for check in (lambda: assess(1), lambda: replay(1)):
         with pytest.raises(ValueError, match="must be boolean"):
             check()
+
+
+@pytest.mark.parametrize("mode", ["compare", "generate", "joint"])
+def test_strict_formal_candidates_verify_hidden_review_before_preview(projects, mode, monkeypatch):
+    store, p, q = projects
+    target, challenge, _, span = reviewed_fixture(store, p, q)
+    approved = store.prepare_counterexample_review(
+        p, reference(target), reference(challenge),
+        bind_evidence_identity=True)["eligible_evidence"]
+    reviewed = store.revise_from_counterexample(
+        p, target, challenge, statement="Corrected claim",
+        rationale="Synthetic review", reviewed_evidence=approved)
+    middle = put(store, p, "candidate-middle", "Intermediate premise",
+                 refs=[reference(reviewed)])
+    pairs = []
+    proposals = []
+    for name in ("alpha", "beta"):
+        claim = put(store, p, "candidate-" + name,
+                    'logic:{"if":[],"then":"observed(' + name + ',gamma)"}',
+                    refs=[reference(middle)])
+        counter = 'logic:{"if":[],"then":"!observed(' + name + ',gamma)"}'
+        opposing = put(store, p, "opposing-" + name, counter,
+                       kind="counterexample",
+                       refs=[reference(claim), "steelprint:" + span["id"]])
+        pairs.append((reference(claim), reference(opposing)))
+        proposals.append({reference(claim): counter})
+
+    def evaluate(strict):
+        if mode == "compare":
+            return store.compare_formal_revision_candidates(
+                p, pairs, proposals, verify_local_reviews=strict)
+        return store.generate_formal_revision_candidates(
+            p, pairs, include_joint=(mode == "joint"), verify_local_reviews=strict)
+
+    expected = evaluate(False)
+    assert expected["baseline"]["status"] == "formal_conflict"
+    assert len(expected["alternatives"] if mode == "compare" else expected["candidates"]) == 2
+    if mode == "joint":
+        assert len(expected["joint_candidates"]) == 1
+    assert evaluate(True) == expected
+    with store.db.conn:
+        original = store.db.conn.execute(
+            "SELECT page_number FROM evidence_spans WHERE id=?", (span["id"],)).fetchone()[0]
+        store.db.conn.execute("UPDATE evidence_spans SET page_number=? WHERE id=?",
+                              (8, span["id"]))
+    assert evaluate(False) == expected
+
+    def unexpected_preview(*args, **kwargs):
+        pytest.fail("Strict candidate preview ran before review verification")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_compare_formal_candidates_snapshot", unexpected_preview)
+        with pytest.raises(CognitiveIntegrityError, match="Current local review evidence"):
+            evaluate(True)
+    assert not store.db.conn.in_transaction
+    with store.db.conn:
+        store.db.conn.execute("UPDATE evidence_spans SET page_number=? WHERE id=?",
+                              (original, span["id"]))
+    assert evaluate(True) == expected
+    with pytest.raises(ValueError, match="must be boolean"):
+        evaluate(1)
+    assert not store.db.conn.in_transaction
