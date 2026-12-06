@@ -1377,13 +1377,18 @@ class CognitiveStore:
                 raise ValueError("Receipt preview replacement mismatch")
         return seen
 
-    def recall_revision_receipt(self, project_id, successor_ref):
+    def recall_revision_receipt(self, project_id, successor_ref, *, verify_current_evidence=False):
         """Return a local reviewed-write receipt for an exact historical successor.
 
         Legacy, ordinary and history-only imported revisions have no receipt.
         The trusted host must authorize disclosure of the entire joint review.
         No remote access or claim of semantic validity is implied.
+        Opt-in current evidence verification covers the entire joint receipt
+        in the same read snapshot without returning additional evidence data.
+        A historical receipt remains intact even when current evidence changes.
         """
+        if type(verify_current_evidence) is not bool:
+            raise ValueError("verify_current_evidence must be boolean")
         if not isinstance(successor_ref, str) or not _COGNITIVE_REF.fullmatch(successor_ref):
             return None
         self._init()
@@ -1425,7 +1430,39 @@ class CognitiveStore:
             except (ValueError, TypeError, KeyError, AttributeError, UnicodeError,
                     RecursionError) as exc:
                 raise CognitiveIntegrityError("Cognitive revision receipt integrity check failed") from None
-            return {"receipt": receipt, "digest": expected}
+            result = {"receipt": receipt, "digest": expected}
+            if verify_current_evidence:
+                counts = dict(verified_full_provenance=0, verified_legacy_digests=0,
+                              unresolved=0, integrity_mismatch=0)
+                for review in receipt["reviews"]:
+                    for challenge in review["challenges"]:
+                        for approved in challenge["reviewed_evidence"]:
+                            actual = _resolve_evidence(
+                                conn, project_id, [approved["reference"]],
+                                include_identity=True)[0]
+                            status = actual["status"]
+                            if status == "registered_local_span":
+                                if any(not hmac.compare_digest(actual[k], approved[k])
+                                       for k in ("span_digest", "source_digest")):
+                                    status = "integrity_mismatch"
+                                elif "identity_digest" not in approved:
+                                    status = "verified_legacy_digests"
+                                elif hmac.compare_digest(actual["identity_digest"],
+                                                         approved["identity_digest"]):
+                                    status = "verified_full_provenance"
+                                else:
+                                    status = "integrity_mismatch"
+                            counts[status] += 1
+                result["current_evidence"] = {
+                    "scope": "entire_local_joint_receipt",
+                    "counts": counts,
+                    "status": ("integrity_mismatch" if counts["integrity_mismatch"]
+                               else "unresolved" if counts["unresolved"]
+                               else "legacy_digests_only" if counts["verified_legacy_digests"]
+                               else "verified_full_provenance"),
+                    "semantic_validity": "not_assessed",
+                }
+            return result
 
     def review_revision_impact(self, project_id, successor_refs, *, max_depth=4,
                                max_nodes=100, max_edges=300, baseline_refs=None):

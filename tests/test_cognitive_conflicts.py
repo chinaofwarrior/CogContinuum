@@ -687,6 +687,24 @@ def test_full_provenance_review_rejects_stale_approval(projects, table, column, 
     receipt = store.recall_revision_receipt(p, reference(successor))
     assert receipt["receipt"]["schema"] == "cogcontinuum/revision-receipt/2"
     assert receipt["receipt"]["reviews"][0]["challenges"][0]["reviewed_evidence"] == approved
+    def current():
+        result = store.recall_revision_receipt(
+            p, reference(successor), verify_current_evidence=True)
+        assert result["receipt"] == receipt["receipt"]
+        assert result["digest"] == receipt["digest"]
+        assert approved[0]["identity_digest"] not in str(result["current_evidence"])
+        return result["current_evidence"]
+
+    assert current()["status"] == "verified_full_provenance"
+    assert current()["counts"]["verified_full_provenance"] == 1
+    with store.db.conn:
+        store.db.conn.execute(f"UPDATE {table} SET {column}=? WHERE id=?", (changed, key))
+    assert current()["status"] == "integrity_mismatch"
+    assert current()["counts"]["integrity_mismatch"] == 1
+    assert store.recall_revision_receipt(p, reference(successor)) == receipt
+    with store.db.conn:
+        store.db.conn.execute(f"UPDATE {table} SET {column}=? WHERE id=?", (original, key))
+    assert current()["status"] == "verified_full_provenance"
 
 
 def test_full_provenance_review_receipt_authorized_roundtrip(projects, tmp_path):
@@ -741,3 +759,25 @@ def test_full_provenance_review_mixed_contract_rejects_joint_write(projects):
             p, target, challenger, statement="Corrected claim",
             rationale="Synthetic review", reviewed_evidence=approved)
     assert passport(store, p, asset_ids=["target", "challenge"]) == before
+
+
+def test_current_receipt_evidence_distinguishes_legacy_and_project_scope(projects):
+    store, p, q = projects
+    target, challenge, legacy, span = reviewed_fixture(store, p, q)
+    successor = store.revise_from_counterexample(
+        p, target, challenge, statement="Corrected claim",
+        rationale="Synthetic review", reviewed_evidence=legacy)
+    ref = reference(successor)
+    result = store.recall_revision_receipt(p, ref, verify_current_evidence=True)
+    assert result["current_evidence"]["status"] == "legacy_digests_only"
+    assert result["current_evidence"]["counts"]["verified_legacy_digests"] == 1
+    assert store.recall_revision_receipt(q, ref, verify_current_evidence=True) is None
+    assert "current_evidence" not in store.recall_revision_receipt(p, ref)
+    with pytest.raises(ValueError, match="must be boolean"):
+        store.recall_revision_receipt(p, ref, verify_current_evidence=1)
+    with store.db.conn:
+        store.db.conn.execute("UPDATE provenance_sources SET project_id=? WHERE id=?",
+                              (q, span["source_id"]))
+    result = store.recall_revision_receipt(p, ref, verify_current_evidence=True)
+    assert result["current_evidence"]["status"] == "unresolved"
+    assert result["current_evidence"]["counts"]["unresolved"] == 1

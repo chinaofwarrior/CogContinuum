@@ -429,6 +429,16 @@ not establish continued validity of current coordinates, semantic support,
 source authenticity or consent. There is no new remote interface or
 automatic disclosure.
 
+For a local receipt, `recall_revision_receipt(..., verify_current_evidence=True)`
+now rechecks every approved evidence occurrence in the entire joint receipt
+in the same verified read snapshot. The additional `current_evidence` report
+contains only counts and a status: full provenance verified, legacy digests
+only, unresolved, or integrity mismatch. Missing/foreign spans are unresolved;
+changed commitments are mismatches. The historical receipt is not rewritten,
+and its default return shape is unchanged. Imported historical receipts are
+not local approvals. This opt-in report does not certify semantic correctness,
+automatically revise claims, or alter ordinary recall or Passport disclosure.
+
 The reviewed writer takes detached snapshots of both revision identities
 and all selected evidence digest records before validation. Subsequent
 caller mutations cannot change the authorization inputs or shorten the
