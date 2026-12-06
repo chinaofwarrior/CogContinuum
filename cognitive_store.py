@@ -754,7 +754,7 @@ class CognitiveStore:
             }
 
     def assess_joint_logic(self, project_id, pairs=(), *, proposed_statements=None,
-                           context_refs=()):
+                           context_refs=(), verify_local_reviews=False):
         """Read-only formal conflict assessment of selected current claims.
 
         Only explicitly encoded signed rules are assessed. This does not
@@ -764,7 +764,12 @@ class CognitiveStore:
         snapshot; neither an improved result nor a witness grants approval.
         Ordinary explicitly selected premises may be assessed without a
         counterexample pair. Such a scope is read-only, not a revision preview.
+        Opt-in strict review checks the exact selected dependency closure in
+        the same snapshot, including evidence for local revision receipts.
+        It does not grant authorization or establish semantic validity.
         """
+        if type(verify_local_reviews) is not bool:
+            raise ValueError("verify_local_reviews must be boolean")
         pairs = _joint_review_pairs(pairs, allow_empty=True)
         context_refs = _formal_context_refs(context_refs, pairs)
         if not pairs and not context_refs:
@@ -779,8 +784,16 @@ class CognitiveStore:
             conn.execute("BEGIN")
             revisions = {}
             current = _verified_history(conn, project_id, revision_index=revisions)
-            return self._assess_joint_logic_snapshot(
+            report = self._assess_joint_logic_snapshot(
                 conn, project_id, pairs, proposals, revisions, current, context_refs)
+            if verify_local_reviews and report is not None:
+                roots = [_resolve_cognitive_reference(
+                    "cognitive:{asset_id}@{revision}:{digest}".format(**identity), revisions)
+                    for identity in report["selected"]]
+                if any(root is None for root in roots):
+                    raise CognitiveIntegrityError("Formal scope could not be verified")
+                self._require_review_dependency_closure(conn, project_id, roots, revisions)
+            return report
 
     def compare_formal_revision_candidates(self, project_id, pairs, candidates, *,
                                            context_refs=()):
