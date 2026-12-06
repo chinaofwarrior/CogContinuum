@@ -306,6 +306,21 @@ dimension. Every scheduled case remains in both denominators; missing and
 malformed responses count as failures, and unknown case IDs are rejected.
 No case IDs, answer choices, raw responses or citation identities are returned.
 
+Each overall and dimension report also includes `answer_decision_uncertainty`.
+The existing all-case rates still count missing and malformed responses as
+operational failures. For the separate uncertainty analysis, an invalid or
+missing response has unknown binary answer/decision correctness (0 or 1);
+a valid response retains its observed exact correctness. The lower delta
+uses the inherited minimum minus the baseline maximum, and the upper delta
+uses the inherited maximum minus the baseline minimum, averaged over all
+scheduled cases. These are worst-case missingness bounds, not confidence
+intervals. The report also gives valid and unknown pair counts and the
+delta restricted to valid pairs (null when none); that restricted delta
+can suffer selection bias. A positive operational delta whose lower bound
+is zero or negative does not establish an answer/decision improvement
+robust to missingness. The same analysis applies after request binding
+checks in `compare_bound_behavior`. No additional response content is exposed.
+
 In particular, a model without the context may lack access to exact revision
 identities. A gain in citation matching or full exact matching must not be
 presented as a gain in answer/decision accuracy. Compare that latter metric
