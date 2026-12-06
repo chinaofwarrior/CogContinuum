@@ -174,6 +174,40 @@ def _resolve_evidence(conn, project_id, refs, *, include_identity=False):
     return results
 
 
+def _receipt_current_evidence(conn, project_id, receipt, *, scope):
+    """Compare approved commitments with local evidence; do not grant review authority."""
+    counts = dict(verified_full_provenance=0, verified_legacy_digests=0,
+                  unresolved=0, integrity_mismatch=0)
+    for review in receipt["reviews"]:
+        for challenge in review["challenges"]:
+            for approved in challenge["reviewed_evidence"]:
+                actual = _resolve_evidence(
+                    conn, project_id, [approved["reference"]],
+                    include_identity=True)[0]
+                status = actual["status"]
+                if status == "registered_local_span":
+                    if any(not hmac.compare_digest(actual[k], approved[k])
+                           for k in ("span_digest", "source_digest")):
+                        status = "integrity_mismatch"
+                    elif "identity_digest" not in approved:
+                        status = "verified_legacy_digests"
+                    elif hmac.compare_digest(actual["identity_digest"],
+                                             approved["identity_digest"]):
+                        status = "verified_full_provenance"
+                    else:
+                        status = "integrity_mismatch"
+                counts[status] += 1
+    return {
+        "scope": scope,
+        "counts": counts,
+        "status": ("integrity_mismatch" if counts["integrity_mismatch"]
+                   else "unresolved" if counts["unresolved"]
+                   else "legacy_digests_only" if counts["verified_legacy_digests"]
+                   else "verified_full_provenance"),
+        "semantic_validity": "not_assessed",
+    }
+
+
 def _historical_pin_conflicts(revisions, reviewed_pairs):
     """Return touched IDs whose immutable historical digest pairs disagree."""
     conflicts = set()
@@ -1586,36 +1620,8 @@ class CognitiveStore:
             raise CognitiveIntegrityError("Cognitive revision receipt integrity check failed") from None
         result = {"receipt": receipt, "digest": expected}
         if verify_current_evidence:
-            counts = dict(verified_full_provenance=0, verified_legacy_digests=0,
-                          unresolved=0, integrity_mismatch=0)
-            for review in receipt["reviews"]:
-                for challenge in review["challenges"]:
-                    for approved in challenge["reviewed_evidence"]:
-                        actual = _resolve_evidence(
-                            conn, project_id, [approved["reference"]],
-                            include_identity=True)[0]
-                        status = actual["status"]
-                        if status == "registered_local_span":
-                            if any(not hmac.compare_digest(actual[k], approved[k])
-                                   for k in ("span_digest", "source_digest")):
-                                status = "integrity_mismatch"
-                            elif "identity_digest" not in approved:
-                                status = "verified_legacy_digests"
-                            elif hmac.compare_digest(actual["identity_digest"],
-                                                     approved["identity_digest"]):
-                                status = "verified_full_provenance"
-                            else:
-                                status = "integrity_mismatch"
-                        counts[status] += 1
-            result["current_evidence"] = {
-                "scope": "entire_local_joint_receipt",
-                "counts": counts,
-                "status": ("integrity_mismatch" if counts["integrity_mismatch"]
-                           else "unresolved" if counts["unresolved"]
-                           else "legacy_digests_only" if counts["verified_legacy_digests"]
-                           else "verified_full_provenance"),
-                "semantic_validity": "not_assessed",
-            }
+            result["current_evidence"] = _receipt_current_evidence(
+                conn, project_id, receipt, scope="entire_local_joint_receipt")
         return result
 
     def _require_current_local_review(self, conn, project_id, asset, index):
