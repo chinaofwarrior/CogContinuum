@@ -660,7 +660,7 @@ mark. For example, `logic:{"if":["observed(alpha,beta)"],"then":"supports(alpha,
 derives the exact ordered relation only when that premise is available.
 Predicate names retain the existing 64-character identifier limit; each
 constant has 1–64 ASCII identifier characters (letters, digits, underscore,
-dot or hyphen, starting with a letter, digit or underscore). No whitespace,
+dot or hyphen, starting with a letter, digit or underscore). In this two-field encoding, no whitespace,
 variables, wildcards, nested terms, implicit unification or quantification
 are supported. Distinct argument orders and values remain distinct, and
 explicit negation conflicts only with the identical positive literal.
@@ -668,6 +668,25 @@ Statements exceeding 4096 characters or not conforming to this encoding
 are unsupported. Ordinary natural-language statements are never silently
 translated to rules. Existing zero-argument bare identifiers remain valid;
 no schema changes, automatic conversion or additional disclosures occur.
+
+Standalone inference (no review pairs) also accepts a separate, explicit
+variable rule with a canonical `vars` field:
+`logic:{"if":["edge(?x,?y)","edge(?y,?z)"],"then":"path(?x,?z)","vars":["x","y","z"]}`.
+Declare one to three distinct ASCII variable names in sorted order (names
+start with a letter, contain only letters, digits or underscore, and are
+at most 32 characters). Every declared variable must occur in a premise,
+and every conclusion variable must be bound there. Shared and repeated
+variables require identical constants. Explicit negative premises match
+only explicit negative facts. No existential heads, wildcards, implicit
+facts, nested terms or new entities are generated. Inference iterates
+deterministically over the selected ground facts and derived facts,
+retaining the exact rule and premise revision witnesses. Results contain
+only ground literals; the existing compiler and replay formats are retained.
+The variable fragment rejects the whole assessment on exceeding 100,000
+candidate match attempts or 4,096 derived facts, rather than returning a
+partial closure. Pair-based conflict assessment, candidate generation and
+revision previews remain ground-only; legacy two-field rule syntax and
+all existing authorization/approval boundaries remain unchanged.
 
 The deterministic forward closure derives only consequences of selected
 rules. If both a symbol and its explicit negation are derived, the result
