@@ -1432,3 +1432,52 @@ def test_variable_review_targets_and_replacements_remain_unsupported(projects):
             assert report["proposal"]["reason"] == "unsupported_statement"
         assert "preview_digest" not in report["proposal"]
     assert not store.db.conn.in_transaction
+
+
+def test_variable_match_budget_counts_only_signed_predicate_and_arity(monkeypatch):
+    from memory_server import cognitive_store as core
+
+    # Different predicates, signs and arities cannot unify with edge(?x,?y).
+    noise = [f"noise(n{i})" for i in range(20)] + ["!edge(a,z)", "edge(a)"]
+    rules = [((f"noise-{i}", 1, str(i)), (), literal)
+             for i, literal in enumerate(noise)]
+    rules += [
+        (("edge", 1, "e"), (), "edge(a,b)"),
+        (("rule", 1, "r"), ("edge(?x,?y)",), "path(?x,?y)"),
+    ]
+    # One actual candidate per pass: first derives the conclusion; second
+    # establishes the fixed point. Irrelevant facts must not exhaust budget.
+    monkeypatch.setattr(core, "_VARIABLE_MATCH_LIMIT", 2)
+    conflicts, literals, witnesses = core._formal_closure(rules, include_witnesses=True)
+    assert conflicts == []
+    assert literals == sorted(noise + ["edge(a,b)", "path(a,b)"])
+    assert next(item["witness"] for item in witnesses if item["literal"] == "path(a,b)") == [
+        {"asset_id": "edge", "revision": 1, "digest": "e"},
+        {"asset_id": "rule", "revision": 1, "digest": "r"},
+    ]
+    monkeypatch.setattr(core, "_VARIABLE_MATCH_LIMIT", 1)
+    with pytest.raises(ValueError, match="inference budget exceeded"):
+        core._formal_closure(rules, include_witnesses=True)
+
+
+def test_indexed_variable_rules_preserve_multi_round_and_sorted_witnesses():
+    from memory_server import cognitive_store as core
+
+    rules = [
+        (("join", 1, "j"), ("edge(?x,?y)", "edge(?y,?z)"), "path(?x,?z)"),
+        (("z", 1, "z"), (), "edge(a,z)"),
+        (("za", 1, "za"), (), "edge(z,c)"),
+        (("b", 1, "b"), (), "edge(a,b)"),
+        (("bc", 1, "bc"), (), "edge(b,c)"),
+        (("next", 1, "n"), ("path(?x,?y)",), "reachable(?x,?y)"),
+    ]
+    conflicts, literals, witnesses = core._formal_closure(rules, include_witnesses=True)
+    assert conflicts == []
+    assert literals == [
+        "edge(a,b)", "edge(a,z)", "edge(b,c)", "edge(z,c)",
+        "path(a,c)", "reachable(a,c)",
+    ]
+    proofs = {item["literal"]: [ref["asset_id"] for ref in item["witness"]]
+              for item in witnesses}
+    assert proofs["path(a,c)"] == ["b", "bc", "join"]
+    assert proofs["reachable(a,c)"] == ["b", "bc", "join", "next"]
