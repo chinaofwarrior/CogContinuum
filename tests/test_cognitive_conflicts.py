@@ -1655,15 +1655,15 @@ def test_v4_explicit_evidence_matches_archived_receipt(projects, tmp_path, bound
         dest = other.create_project("synthetic-destination")["id"]
         remote = CognitiveStore(other)
         if bound:
+            # Cognitive tables are lazily created. A rejected envelope must
+            # leave both the schema and all existing rows untouched.
+            before = tuple(other.conn.iterdump())
             with pytest.raises(ValueError, match="conflicts with archived receipt"):
                 validate_passport(changed)
             with pytest.raises(ValueError, match="conflicts with archived receipt"):
                 import_passport(remote, dest, changed, expected_digest=changed["digest"])
-            assert other.conn.execute(
-                "SELECT COUNT(*) FROM cognitive_revisions WHERE project_id=?", (dest,)
-            ).fetchone()[0] == 0
-            assert other.conn.execute("SELECT COUNT(*) FROM evidence_spans").fetchone()[0] == 0
             assert not other.conn.in_transaction
+            assert tuple(other.conn.iterdump()) == before
         else:
             # Legacy receipts did not commit to location: do not upgrade them.
             assert validate_passport(changed)["valid"]
