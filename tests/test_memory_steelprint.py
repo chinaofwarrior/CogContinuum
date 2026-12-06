@@ -1436,3 +1436,74 @@ def test_strict_claim_mapping_does_not_casefold_unit_symbols(tmp_path):
         assert result["citation_coverage"] == 0.0
     finally:
         db.close()
+
+
+def test_strict_repeated_answer_sentences_cannot_inflate_confidence(tmp_path):
+    db, project, service, source, evidence = _setup(tmp_path)
+    try:
+        pid = project["id"]
+        low = "The synthetic sensor reads 5."
+        low_source = service.register_source(
+            pid, "synthetic://repeat-low-trust", content=low, trust_score=0.35)
+        low_span = service.add_evidence(low_source["id"], low)
+        high = evidence["quoted_text"]
+        claims = [{"text": low, "evidence_ids": [low_span["id"]]},
+                  {"text": high, "evidence_ids": [evidence["id"]]}]
+        baseline = service.verify_answer(pid, "Synthetic?", low + " " + high,
+                                         claims=claims, min_confidence=0.8)
+        repeated = service.verify_answer(
+            pid, "Synthetic?", " ".join([low, high, high, high, high]),
+            claims=claims, min_confidence=0.8)
+        assert baseline["status"] == repeated["status"] == "refused"
+        assert baseline["confidence"] == repeated["confidence"] == round(0.45 + 0.55 * ((0.35 + 0.8) / 2), 4)
+        assert repeated["verification"]["factual_claims"] == 5
+        assert repeated["verification"]["score_factual_claims"] == 2
+        assert repeated["verification"]["score_cited_claims"] == 2
+        assert [c["sentence_index"] for c in repeated["claims"]] == list(range(5))
+        assert len(repeated["claims"]) == 5
+        assert db.conn.execute(
+            "SELECT COUNT(*) FROM answer_claims WHERE answer_id=?",
+            (repeated["answer_id"],)).fetchone()[0] == 5
+    finally:
+        db.close()
+
+
+def test_strict_repeated_answer_sentences_cannot_inflate_coverage(tmp_path):
+    db, project, service, source, evidence = _setup(tmp_path)
+    try:
+        pid = project["id"]
+        high = evidence["quoted_text"]
+        missing = "A synthetic sensor reads 9."
+        claims = [{"text": high, "evidence_ids": [evidence["id"]]}]
+        result = service.verify_answer(
+            pid, "Synthetic?", " ".join([high, high, missing, high]),
+            claims=claims)
+        assert result["status"] == "refused"
+        assert result["citation_coverage"] == 0.5
+        assert result["verification"]["factual_claims"] == 4
+        assert result["verification"]["cited_claims"] == 3
+        assert result["verification"]["score_factual_claims"] == 2
+        assert result["verification"]["score_cited_claims"] == 1
+        assert result["verification"]["unsupported_claims"] == 1
+    finally:
+        db.close()
+
+
+def test_strict_distinct_scoring_preserves_case_and_collapses_whitespace(tmp_path):
+    db, project, service, source, evidence = _setup(tmp_path)
+    try:
+        pid = project["id"]
+        lower = "The synthetic output is 5 mW."
+        upper = "The synthetic output is 5 MW."
+        span = service.add_evidence(source["id"], lower)
+        result = service.verify_answer(
+            pid, "Output?", lower + " " + lower.replace(" ", "  ") + " " + upper,
+            claims=[{"text": lower, "evidence_ids": [span["id"]]}])
+        assert result["status"] == "refused"
+        assert result["citation_coverage"] == 0.5
+        assert result["verification"]["factual_claims"] == 3
+        assert result["verification"]["score_factual_claims"] == 2
+        assert result["verification"]["score_cited_claims"] == 1
+        assert not result["claims"][-1]["evidence_ids"]
+    finally:
+        db.close()
