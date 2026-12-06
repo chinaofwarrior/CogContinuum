@@ -1624,3 +1624,67 @@ def test_imported_receipt_current_evidence_is_not_local_review(projects, tmp_pat
                         imported_receipt_digests=[key]) == history
     finally:
         other.close()
+
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_v4_explicit_evidence_matches_archived_receipt(projects, tmp_path, bound):
+    from copy import deepcopy
+    from memory_server.cognitive_continuity import digest, validate_passport
+
+    store, p, q = projects
+    target, challenger, _, span = reviewed_fixture(store, p, q)
+    with store.db.conn:
+        store.db.conn.execute("UPDATE evidence_spans SET page_number=3 WHERE id=?",
+                              (span["id"],))
+    approved = store.prepare_counterexample_review(
+        p, reference(target), reference(challenger),
+        bind_evidence_identity=bound)["eligible_evidence"]
+    successor = store.revise_from_counterexample(
+        p, target, challenger, statement="Corrected claim",
+        rationale="Synthetic review", reviewed_evidence=approved)
+    options = dict(asset_ids=["target", "challenge"], evidence_ids=[span["id"]],
+                   receipt_successors=[reference(successor)], include_locations=True)
+    bundle = passport(store, p, **options)
+    assert validate_passport(bundle)["receipts"] == 1
+    changed = deepcopy(bundle)
+    changed["payload"]["evidence"][0]["location"]["page_number"] = 4
+    changed["digest"] = digest(changed["payload"])
+
+    other = MemoryDB(str(tmp_path / "explicit-receipt-evidence.db"))
+    try:
+        dest = other.create_project("synthetic-destination")["id"]
+        remote = CognitiveStore(other)
+        if bound:
+            # Cognitive tables are lazily created. A rejected envelope must
+            # leave both the schema and all existing rows untouched.
+            before = tuple(other.conn.iterdump())
+            with pytest.raises(ValueError, match="conflicts with archived receipt"):
+                validate_passport(changed)
+            with pytest.raises(ValueError, match="conflicts with archived receipt"):
+                import_passport(remote, dest, changed, expected_digest=changed["digest"])
+            assert not other.conn.in_transaction
+            assert tuple(other.conn.iterdump()) == before
+        else:
+            # Legacy receipts did not commit to location: do not upgrade them.
+            assert validate_passport(changed)["valid"]
+
+        with store.db.conn:
+            store.db.conn.execute("UPDATE evidence_spans SET page_number=4 WHERE id=?",
+                                  (span["id"],))
+        if bound:
+            with pytest.raises(ValueError, match="conflicts with archived receipt"):
+                passport(store, p, **options)
+        else:
+            assert passport(store, p, **options) == changed
+        # History without selected evidence is still an authorized archive.
+        assert passport(store, p, asset_ids=options["asset_ids"],
+                        receipt_successors=options["receipt_successors"])["payload"]["receipts"]
+        assert not store.db.conn.in_transaction
+        with store.db.conn:
+            store.db.conn.execute("UPDATE evidence_spans SET page_number=3 WHERE id=?",
+                                  (span["id"],))
+        assert passport(store, p, **options) == bundle
+        assert import_passport(remote, dest, bundle,
+                               expected_digest=bundle["digest"])["receipts_inserted"] == 1
+    finally:
+        other.close()
