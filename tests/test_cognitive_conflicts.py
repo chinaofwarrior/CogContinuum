@@ -913,3 +913,91 @@ def test_strict_review_rejects_unresolved_transitive_links(projects, link):
         store.recall_revision(p, reference(root), verify_local_reviews=True)
     assert not store.db.conn.in_transaction
     assert store.recall_revision(q, reference(foreign), verify_local_reviews=True)
+
+
+def test_ground_predicates_preserve_argument_identity_across_replay_and_transfer(projects, tmp_path):
+    import json
+    from memory_server.cognitive_replay import FormalReplayCase, evaluate_formal_replay
+    from memory_server.context_compiler import compile_context
+    from memory_server.steelprint import MemorySteelprint
+
+    store, p, _ = projects
+    service = MemorySteelprint(store.db)
+    source = service.register_source(p, "synthetic://ground", content="Synthetic premises")
+    span = service.add_evidence(source["id"], "Synthetic premises")
+    ref = "steelprint:" + span["id"]
+    bindings = [{"reference": ref, "span_digest": span["content_hash"],
+                 "source_digest": source["content_hash"]}]
+    definitions = [
+        ("ground-a", [], "observed(alpha,beta)"),
+        ("ground-b", ["observed(alpha,beta)"], "supports(alpha,beta)"),
+        ("ground-c", [], "!supports(alpha,beta)"),
+        ("ground-d", [], "supports(beta,alpha)"),
+        ("ground-e", ["observed(beta,alpha)"], "unreachable(alpha)"),
+        ("ground-f", [], "supports(alpha,gamma)"),
+    ]
+    assets = {}
+    for key, premises, conclusion in definitions:
+        statement = "logic:" + json.dumps({"if": premises, "then": conclusion},
+                                          sort_keys=True, separators=(",", ":"))
+        assets[key] = put(store, p, key, statement, refs=[ref])
+    identities = {key: {field: asset[field] for field in ("asset_id", "revision", "digest")}
+                  for key, asset in assets.items()}
+    refs = tuple(reference(asset) for asset in assets.values())
+    # Independent oracle: only the ordered alpha,beta pair conflicts.
+    proofs = {
+        "!supports(alpha,beta)": [identities["ground-c"]],
+        "observed(alpha,beta)": [identities["ground-a"]],
+        "supports(alpha,beta)": [identities["ground-a"], identities["ground-b"]],
+        "supports(alpha,gamma)": [identities["ground-f"]],
+        "supports(beta,alpha)": [identities["ground-d"]],
+    }
+    expected = {
+        "status": "formal_conflict", "reason": None, "semantic_validity": "not_assessed",
+        "selected": list(identities.values()),
+        "conflicts": [{"symbol": "supports(alpha,beta)",
+                       "positive_witness": proofs["supports(alpha,beta)"],
+                       "negative_witness": proofs["!supports(alpha,beta)"]}],
+        "derived_literals": sorted(proofs),
+        "derivation_witnesses": [{"literal": literal, "witness": proofs[literal]}
+                                 for literal in sorted(proofs)],
+        "premise_evidence": [{"identity": identity, "eligible_evidence": bindings}
+                             for identity in identities.values()],
+    }
+    case = FormalReplayCase("grounded-predicates", refs, expected)
+    assert evaluate_formal_replay(store, p, [case])["passed"] == 1
+    def compiled(current_store, project):
+        result = compile_context(current_store, project, "ground", formal_refs=refs)
+        return json.loads(result["serialized_context"])["formal_assessment"]
+    assert compiled(store, p) == expected
+    bundle = passport(store, p, asset_ids=list(assets), evidence_ids=[span["id"]])
+    other = MemoryDB(str(tmp_path / "ground-import.db"))
+    try:
+        destination = other.create_project("synthetic-ground-destination")["id"]
+        target = CognitiveStore(other)
+        import_passport(target, destination, bundle, expected_digest=bundle["digest"])
+        assert evaluate_formal_replay(target, destination, [case])["passed"] == 1
+        assert compiled(target, destination) == expected
+    finally:
+        other.close()
+
+
+@pytest.mark.parametrize("literal", [
+    "supports()", "supports(alpha, beta)", "supports(?x,beta)",
+    "supports(alpha,*)", "supports(alpha,nested(beta))",
+    "supports(a,b,c,d)", "supports(a,)", "!!supports(a,b)",
+])
+def test_ground_predicates_reject_ambiguous_or_unsupported_terms(projects, literal):
+    import json
+    from memory_server.steelprint import MemorySteelprint
+    store, p, _ = projects
+    service = MemorySteelprint(store.db)
+    source = service.register_source(p, "synthetic://invalid-ground", content="Synthetic")
+    span = service.add_evidence(source["id"], "Synthetic")
+    statement = "logic:" + json.dumps({"if": [], "then": literal},
+                                      sort_keys=True, separators=(",", ":"))
+    asset = put(store, p, "ground-invalid", statement, refs=["steelprint:" + span["id"]])
+    report = store.assess_joint_logic(p, context_refs=(reference(asset),))
+    assert report["status"] == "not_assessed"
+    assert report["reason"] == "unsupported_statement"
+    assert not report["conflicts"]
