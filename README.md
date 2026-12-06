@@ -654,10 +654,20 @@ form `logic:` followed by canonical JSON, e.g.
 `logic:{"if":[],"then":"p"}` or `logic:{"if":["p"],"then":"!q"}`.
 An empty premise list is an asserted fact, and `!` denotes explicit
 negation (not negation by failure). A rule has at most sixteen distinct
-premises; each literal is an ASCII identifier with an optional leading
-exclamation mark. Statements exceeding 4096 characters or not conforming
-to this encoding are unsupported. Ordinary natural-language statements
-are never silently translated to rules.
+premises. A literal is an ASCII identifier or a ground predicate with one
+to three ordered constant arguments, with an optional leading exclamation
+mark. For example, `logic:{"if":["observed(alpha,beta)"],"then":"supports(alpha,beta)"}`
+derives the exact ordered relation only when that premise is available.
+Predicate names retain the existing 64-character identifier limit; each
+constant has 1–64 ASCII identifier characters (letters, digits, underscore,
+dot or hyphen, starting with a letter, digit or underscore). No whitespace,
+variables, wildcards, nested terms, implicit unification or quantification
+are supported. Distinct argument orders and values remain distinct, and
+explicit negation conflicts only with the identical positive literal.
+Statements exceeding 4096 characters or not conforming to this encoding
+are unsupported. Ordinary natural-language statements are never silently
+translated to rules. Existing zero-argument bare identifiers remain valid;
+no schema changes, automatic conversion or additional disclosures occur.
 
 The deterministic forward closure derives only consequences of selected
 rules. If both a symbol and its explicit negation are derived, the result
