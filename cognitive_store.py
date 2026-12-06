@@ -1479,6 +1479,34 @@ class CognitiveStore:
                 or not report["current_evidence"]["counts"]["verified_full_provenance"]):
             raise CognitiveIntegrityError("Current local review evidence cannot be fully verified")
 
+    def _require_review_dependency_closure(self, conn, project_id, roots, index):
+        """Check exact declared premises in the existing project read snapshot.
+
+        No projection depth or compiler budget may hide a linked receipt.
+        Visit each resolved revision once; never substitute its latest version
+        or follow unreferenced historical ancestors.
+        """
+        pending = []
+        seen = set()
+
+        def enqueue(asset):
+            key = (asset["asset_id"], asset["revision"])
+            if key not in seen:
+                seen.add(key)
+                pending.append(asset)
+
+        for root in roots:
+            enqueue(root)
+        for asset in pending:
+            self._require_current_local_review(conn, project_id, asset, index)
+            for ref in asset["evidence"]:
+                if not ref.startswith("cognitive:"):
+                    continue
+                target = _resolve_cognitive_reference(ref, index)
+                if target is None or _revision_identity(target) == _revision_identity(asset):
+                    raise CognitiveIntegrityError("Local review dependency cannot be resolved")
+                enqueue(target)
+
     def review_revision_impact(self, project_id, successor_refs, *, max_depth=4,
                                max_nodes=100, max_edges=300, baseline_refs=None):
         """Review current dependents of explicitly selected new revisions.
@@ -1579,8 +1607,9 @@ class CognitiveStore:
         substitution of the latest revision, or remote permission is implied.
         Missing, malformed and digest-mismatched references return None.
         Integrity failures in stored histories propagate instead.
-        Opt-in local review verification rejects stale, unresolved or legacy
-        receipts. Absence of a local receipt is not an assurance of validity.
+        Opt-in local review verification checks all exact declared dependencies
+        and rejects unresolved links or stale, unresolved or legacy receipts.
+        Absence of a local receipt is not an assurance of validity.
         """
         if type(verify_local_reviews) is not bool:
             raise ValueError("verify_local_reviews must be boolean")
@@ -1596,7 +1625,7 @@ class CognitiveStore:
             if asset is None:
                 return None
             if verify_local_reviews:
-                self._require_current_local_review(conn, project_id, asset, index)
+                self._require_review_dependency_closure(conn, project_id, [asset], index)
             dependencies = _direct_dependencies(asset, index, latest)
             return {"asset": {**asset,
                               "revision_lineage": _lineage(asset, index),
@@ -1646,7 +1675,7 @@ class CognitiveStore:
 
     def recall(self, project_id, task, limit=10, *, include_dependencies=False, network_depth=None,
                include_review=False, formal_refs=None, verify_local_reviews=False):
-        """Optionally reject candidates with unverifiable existing local review receipts.
+        """Optionally check candidates and their exact declared dependency closure.
 
         This is a local integrity guard, not semantic validation or a claim
         that every candidate has a local receipt. No receipt data is projected.
@@ -1689,8 +1718,7 @@ class CognitiveStore:
             optional = [asset for _, asset in ranked[:max(0, min(100, limit))]]
             selected = required + optional
             if verify_local_reviews:
-                for asset in selected:
-                    self._require_current_local_review(conn, project_id, asset, revision_index)
+                self._require_review_dependency_closure(conn, project_id, selected, revision_index)
             formal_report = None
             if formal_refs is not None:
                 # No hidden premises or cross-project lookup: the caller's
