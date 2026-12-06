@@ -6,6 +6,7 @@ import re
 from .cognitive_store import CognitiveStore, CognitiveIntegrityError, canonical, _validate_asset_payload, _verified_history, _span_reference, _resolve_evidence
 
 from .steelprint import _LOCATION_FIELDS, _validate_location
+from .cognitive_store import _receipt_current_evidence
 
 CHARTER = (
     ("love", "Respect life and human dignity; avoid harm."),
@@ -277,8 +278,14 @@ def _export_archived_receipts(conn, project_id, assets, receipt_digests):
     return items
 
 
-def recall_imported_receipt(store, project_id, receipt_digest):
-    """Local host-only recall of an imported record, never a local review."""
+def recall_imported_receipt(store, project_id, receipt_digest, *, verify_current_evidence=False):
+    """Recall an archived record; optionally compare evidence in the destination.
+
+    A matching commitment is not a local review, authenticated provenance,
+    semantic validation, or permission to disclose additional evidence.
+    """
+    if type(verify_current_evidence) is not bool:
+        raise ValueError("verify_current_evidence must be boolean")
     if not isinstance(receipt_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", receipt_digest):
         return None
     conn = _local_connection(store)
@@ -294,7 +301,11 @@ def recall_imported_receipt(store, project_id, receipt_digest):
         index = {}
         _verified_history(conn, project_id, revision_index=index)
         item = _load_archived_receipt(conn, project_id, receipt_digest, index)
-        return {"scope": "imported_history_not_local_review", **item}
+        result = {"scope": "imported_history_not_local_review", **item}
+        if verify_current_evidence:
+            result["current_evidence"] = _receipt_current_evidence(
+                conn, project_id, item["receipt"], scope="entire_imported_joint_receipt")
+        return result
 
 
 def validate_passport(bundle):
