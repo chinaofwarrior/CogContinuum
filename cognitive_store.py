@@ -1625,6 +1625,7 @@ class CognitiveStore:
                 report["current_evidence"]["status"] != "verified_full_provenance"
                 or not report["current_evidence"]["counts"]["verified_full_provenance"]):
             raise CognitiveIntegrityError("Current local review evidence cannot be fully verified")
+        return report
 
     def _require_review_dependency_closure(self, conn, project_id, roots, index):
         """Check exact declared premises in the existing project read snapshot.
@@ -1645,7 +1646,15 @@ class CognitiveStore:
         for root in roots:
             enqueue(root)
         for asset in pending:
-            self._require_current_local_review(conn, project_id, asset, index)
+            report = self._require_current_local_review(conn, project_id, asset, index)
+            # A bound formal preview is an explicit historical premise scope,
+            # even when its references were not copied into successor evidence.
+            # The receipt verifier has already checked these exact identities.
+            if report is not None:
+                preview = report["receipt"]["formal_preview"]
+                if preview is not None:
+                    for identity in preview["assessment"]["selected"]:
+                        enqueue(index[(identity["asset_id"], identity["revision"])])
             for ref in asset["evidence"]:
                 if not ref.startswith("cognitive:"):
                     continue
