@@ -153,24 +153,25 @@ def _claim_evidence_ids(claim: dict) -> list[str]:
     return [str(item) for item in raw if str(item).strip()]
 
 
+def _strict_sentence_key(text: str) -> str:
+    return " ".join(text.split())
+
+
 def _strict_sentence_claims(sentences: list[str], claims) -> list[dict]:
     """Project caller citations onto actual answer sentences, not extra claims."""
     # Keep case-sensitive text (e.g. unit symbols and identifiers); ignore
     # only incidental whitespace. Caller sentence indices confer no authority.
-    def key(text):
-        return " ".join(text.split())
-
-    by_text = {key(sentence): {} for sentence in sentences}
+    by_text = {_strict_sentence_key(sentence): {} for sentence in sentences}
     for claim in claims or []:
         if not isinstance(claim, dict) or not isinstance(claim.get("text"), str):
             continue
-        target = by_text.get(key(claim["text"]))
+        target = by_text.get(_strict_sentence_key(claim["text"]))
         if target is not None:
             for evidence_id in _claim_evidence_ids(claim):
                 target[evidence_id] = None
     return [
         {"text": sentence, "sentence_index": index, "factual": True,
-         "evidence_ids": list(by_text[key(sentence)])}
+         "evidence_ids": list(by_text[_strict_sentence_key(sentence)])}
         for index, sentence in enumerate(sentences)
     ]
 
@@ -741,6 +742,7 @@ class MemorySteelprint:
         cited_count = 0
         support_scores = []
         contradiction_scores = []
+        strict_scores = {}
         for index, claim in enumerate(claims):
             text = str(claim.get("text", "")).strip()
             if not text:
@@ -775,6 +777,13 @@ class MemorySteelprint:
                 cited_count += int(bool(valid_ids))
                 support_scores.append(verification["support_score"])
                 contradiction_scores.append(verification["contradiction_score"])
+                if policy == "strict":
+                    key = _strict_sentence_key(text)
+                    cited, support = strict_scores.get(key, (True, 1.0))
+                    strict_scores[key] = (
+                        cited and bool(valid_ids),
+                        min(support, verification["support_score"]),
+                    )
             try:
                 sentence_index = int(claim.get("sentence_index", index))
             except (TypeError, ValueError, OverflowError):
@@ -807,7 +816,17 @@ class MemorySteelprint:
                 "evidence_ids": valid_ids,
                 **{key: value for key, value in verification.items() if key != "evidence"},
             })
-        coverage = cited_count / factual_count if factual_count else 1.0
+        # Preserve each sentence occurrence and citation in the audit trail,
+        # but score each distinct strict sentence only once. Repetition must
+        # not dilute a weaker or uncited assertion. Keep the worst observation
+        # if repeated occurrences ever yield different verification results.
+        score_factual_count = factual_count
+        score_cited_count = cited_count
+        if policy == "strict":
+            score_factual_count = len(strict_scores)
+            score_cited_count = sum(cited for cited, _ in strict_scores.values())
+            support_scores = [support for _, support in strict_scores.values()]
+        coverage = score_cited_count / score_factual_count if score_factual_count else 1.0
         mean_support = sum(support_scores) / len(support_scores) if support_scores else 1.0
         max_contradiction = max(contradiction_scores, default=0.0)
         confidence = max(0.0, min(1.0, coverage * 0.45 + mean_support * 0.55 - max_contradiction * 0.5))
@@ -834,6 +853,11 @@ class MemorySteelprint:
             "contradiction_score": round(max_contradiction, 4),
             "mean_support": round(mean_support, 4),
         }
+        if policy == "strict":
+            verification_summary.update(
+                score_factual_claims=score_factual_count,
+                score_cited_claims=score_cited_count,
+            )
         self.db.conn.execute(
             """UPDATE grounded_answers
                SET status=?, confidence=?, citation_coverage=?, verification=?
