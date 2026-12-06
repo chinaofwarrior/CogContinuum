@@ -965,7 +965,7 @@ def _formal_report_bindings(report):
     selected = {_identity(item) for item in report["selected"]}
     literals = report["derived_literals"]
     if (not all(isinstance(item, str)
-                and re.fullmatch(r"!?[A-Za-z][A-Za-z0-9_.-]{0,63}", item)
+                and re.fullmatch(r"!?[A-Za-z][A-Za-z0-9_.-]{0,63}(?:\([A-Za-z0-9_][A-Za-z0-9_.-]{0,63}(?:,[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}){0,2}\))?", item)
                 for item in literals)
             or literals != sorted(set(literals))):
         return False
