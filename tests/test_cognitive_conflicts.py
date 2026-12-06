@@ -860,8 +860,10 @@ def test_strict_review_traverses_exact_hidden_dependencies(projects):
         p, target, challenge, statement="Corrected claim",
         rationale="Synthetic review", reviewed_evidence=approved)
     middle = put(store, p, "middle", "Intermediate premise", refs=[reference(reviewed)])
+    second = put(store, p, "second-middle", "Another intermediate premise",
+                 refs=[reference(reviewed)])
     root = put(store, p, "root", "Derived conclusion",
-               refs=[reference(middle), reference(reviewed), reference(middle)])
+               refs=[reference(middle), reference(second), reference(middle)])
     independent = put(store, p, "independent", "Independent conclusion")
     # A newer unreviewed revision must not substitute for the exact premise.
     latest = put(store, p, "target", "Later independent claim", rev=2)
