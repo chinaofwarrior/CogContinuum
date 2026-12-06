@@ -1074,7 +1074,7 @@ class CognitiveStore:
                     or not all(isinstance(v, str) for v in item.values())
                     or _span_reference(item["reference"])[0] is None
                     or not all(re.fullmatch(r"[0-9a-f]{64}", item[k])
-                               for k in set(item) - {"reference"}))):
+                               for k in set(item) - {"reference"})):
                 raise ValueError("Exact reviewed evidence identity required")
             refs.append(item["reference"])
         if len({_span_reference(r)[0] for r in refs}) != len(refs):
