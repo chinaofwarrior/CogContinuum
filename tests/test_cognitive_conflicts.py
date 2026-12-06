@@ -1760,3 +1760,50 @@ def test_v4_later_evidence_matches_destination_archived_receipt(projects, tmp_pa
         )["current_evidence"]["status"] == "unresolved"
     finally:
         separate.close()
+
+
+def test_first_passport_import_rolls_back_schema_and_rows(projects, tmp_path):
+    store, p, q = projects
+    _, _, _, span = reviewed_fixture(store, p, q)
+    bundle = passport(store, p, asset_ids=["target", "challenge"],
+                      evidence_ids=[span["id"]], include_locations=True)
+    item = bundle["payload"]["evidence"][0]
+
+    other = MemoryDB(str(tmp_path / "first-import-atomic.db"))
+    try:
+        dest = other.create_project("synthetic-destination")["id"]
+        foreign = other.create_project("synthetic-foreign")["id"]
+        remote = CognitiveStore(other)
+        # Reserve the incoming source ID in a different project, provoking
+        # a late failure after the cognitive revisions have been inserted.
+        with other.conn:
+            other.conn.execute(
+                """INSERT INTO provenance_sources
+                   (id,project_id,uri,version,content_hash,trust_score,source_type)
+                   VALUES (?,?,?,?,?,0.0,'passport')""",
+                (item["source_id"], foreign, item["uri"], item["version"],
+                 item["source_digest"]))
+        before = tuple(other.conn.iterdump())
+        assert not other.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='cognitive_revisions'").fetchone()
+        with pytest.raises(ValueError, match="Unknown destination or source project"):
+            import_passport(remote, "missing-project", bundle,
+                            expected_digest=bundle["digest"])
+        assert not other.conn.in_transaction
+        assert tuple(other.conn.iterdump()) == before
+        with pytest.raises(ValueError, match="Passport source identity conflict"):
+            import_passport(remote, dest, bundle, expected_digest=bundle["digest"])
+        assert not other.conn.in_transaction
+        assert tuple(other.conn.iterdump()) == before
+
+        with other.conn:
+            other.conn.execute("DELETE FROM provenance_sources WHERE id=?",
+                               (item["source_id"],))
+        result = import_passport(remote, dest, bundle, expected_digest=bundle["digest"])
+        assert result["inserted"] == 2
+        assert result["evidence_inserted"] == 1
+        assert passport(remote, dest, asset_ids=["target", "challenge"],
+                        evidence_ids=[span["id"]], include_locations=True) == bundle
+        assert not other.conn.in_transaction
+    finally:
+        other.close()

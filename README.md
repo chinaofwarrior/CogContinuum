@@ -1214,7 +1214,9 @@ revision in the preview, the operation, database, project and destination
 file. Type the displayed action and exact digest to approve; anything
 else cancels. No permanent authorization or automatic transfer is created.
 The approved in-memory snapshot is used even if the source file changes.
-Imports are transactional; existing export files are never overwritten.
+Imports are transactional, including first-use cognitive table creation;
+a rejected import leaves the previous database schema and records intact.
+Existing export files are never overwritten.
 Exports use owner-only permissions on POSIX; use an appropriately private
 directory and ACL on all platforms. The transfer file is not encrypted.
 Do not export to a repository, shared or synchronized directory, and do

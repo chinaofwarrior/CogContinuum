@@ -731,6 +731,12 @@ class CognitiveStore:
         conn = self.db.conn
         if conn.in_transaction:
             raise ValueError("Cognitive operation requires its own transaction")
+        self._init_schema(conn)
+        conn.commit()
+
+    @staticmethod
+    def _init_schema(conn):
+        """Create cognitive tables within the caller's transaction."""
         conn.execute("""CREATE TABLE IF NOT EXISTS cognitive_revisions (
             project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
             asset_id TEXT NOT NULL, revision INTEGER NOT NULL,
@@ -741,7 +747,6 @@ class CognitiveStore:
             asset_id TEXT NOT NULL, revision INTEGER NOT NULL,
             payload TEXT NOT NULL, digest TEXT NOT NULL,
             PRIMARY KEY(project_id, asset_id, revision))""")
-        conn.commit()
 
     def put(self, project_id, asset_id, kind, statement, rationale, evidence, expected_revision=0):
         if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", asset_id) or kind not in KINDS:
