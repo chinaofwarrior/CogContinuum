@@ -176,7 +176,8 @@ def compile_context(store, project_id, task, *, max_bytes=16384,
     consent. The byte limit applies to the serialized context itself, not
     the MCP response wrapper, provider framing, or a model token count.
     Opt-in verification rejects unverifiable existing local review receipts
-    for all recalled roots before budgeting; no receipt content is exported.
+    or unresolved cognitive links in all recalled roots' exact dependency
+    closures before budgeting; no receipt content is exported.
     """
     if type(max_bytes) is not int or not 1 <= max_bytes <= 1048576:
         raise ValueError("max_bytes must be an integer from 1 to 1048576")
