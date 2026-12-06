@@ -787,23 +787,31 @@ class CognitiveStore:
             report = self._assess_joint_logic_snapshot(
                 conn, project_id, pairs, proposals, revisions, current, context_refs)
             if verify_local_reviews and report is not None:
-                roots = [_resolve_cognitive_reference(
-                    "cognitive:{asset_id}@{revision}:{digest}".format(**identity), revisions)
-                    for identity in report["selected"]]
-                if any(root is None for root in roots):
-                    raise CognitiveIntegrityError("Formal scope could not be verified")
-                self._require_review_dependency_closure(conn, project_id, roots, revisions)
+                self._require_formal_scope_reviews(conn, project_id, report, revisions)
             return report
 
+    def _require_formal_scope_reviews(self, conn, project_id, report, revisions):
+        """Verify the selected formal scope in the caller's read snapshot."""
+        roots = [_resolve_cognitive_reference(
+            "cognitive:{asset_id}@{revision}:{digest}".format(**identity), revisions)
+            for identity in report["selected"]]
+        if any(root is None for root in roots):
+            raise CognitiveIntegrityError("Formal scope could not be verified")
+        self._require_review_dependency_closure(conn, project_id, roots, revisions)
+
     def compare_formal_revision_candidates(self, project_id, pairs, candidates, *,
-                                           context_refs=()):
+                                           context_refs=(), verify_local_reviews=False):
         """Compare explicitly supplied alternatives in one verified snapshot.
 
         No automatic generation, ranking, selection, semantic adjudication or
         authorization. Each candidate retains the existing single-preview
         contract, including its exact write-time revalidation digest if
         available. A candidate never changes another candidate's baseline.
+        Strict review validates the baseline's exact dependency closure
+        before evaluating alternatives; it does not authorize a write.
         """
+        if type(verify_local_reviews) is not bool:
+            raise ValueError("verify_local_reviews must be boolean")
         pairs = _joint_review_pairs(pairs)
         context_refs = _formal_context_refs(context_refs, pairs)
         if not isinstance(candidates, (list, tuple)) or not 1 <= len(candidates) <= 8:
@@ -822,6 +830,8 @@ class CognitiveStore:
                 conn, project_id, pairs, None, revisions, current, context_refs)
             if baseline is None:
                 return None
+            if verify_local_reviews:
+                self._require_formal_scope_reviews(conn, project_id, baseline, revisions)
             alternatives = self._compare_formal_candidates_snapshot(
                 conn, project_id, pairs, proposals, revisions, current, context_refs, baseline)
             return {"scope": "local_formal_revision_candidates_only",
@@ -840,7 +850,7 @@ class CognitiveStore:
         return alternatives
 
     def generate_formal_revision_candidates(self, project_id, pairs, *, context_refs=(),
-                                             include_joint=False):
+                                             include_joint=False, verify_local_reviews=False):
         """Generate bounded counterexample-adoption hypotheses, not truth claims.
 
         Only explicit, current, evidence-eligible review pairs are considered.
@@ -848,8 +858,11 @@ class CognitiveStore:
         never invent facts or infer a rule from prose. Each alternative changes
         one target by default. Explicit opt-in also enumerates compatible
         multi-target combinations within the same total candidate bound.
-        No selection, mutation or authorization is performed.
+        No selection, mutation or authorization is performed. Opt-in strict
+        review verifies the exact baseline dependency closure first.
         """
+        if type(verify_local_reviews) is not bool:
+            raise ValueError("verify_local_reviews must be boolean")
         if type(include_joint) is not bool:
             raise ValueError("include_joint must be a boolean")
         pairs = _joint_review_pairs(pairs)
@@ -864,6 +877,8 @@ class CognitiveStore:
                 conn, project_id, pairs, None, revisions, current, context_refs)
             if baseline is None:
                 return None
+            if verify_local_reviews:
+                self._require_formal_scope_reviews(conn, project_id, baseline, revisions)
             result = {"scope": "local_formal_candidate_generation_only",
                       "baseline": baseline, "candidates": []}
             if include_joint:

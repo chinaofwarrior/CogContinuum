@@ -825,6 +825,13 @@ digests when available. Unsupported replacements remain unassessed rather
 than being omitted. Missing or stale selected identities return null.
 Each eligible digest is compatible with the existing explicitly approved
 joint writer, which independently revalidates it before mutation.
+Both candidate comparison and generation (including joint hypotheses)
+accept `verify_local_reviews=True` for trusted local hosts. The same
+strict formal dependency closure is checked before evaluating any
+alternative. Invalid or unresolved reviewed evidence raises an integrity
+error rather than returning candidate reports; valid and default outputs
+are unchanged. This opt-in does not certify unreviewed premises, authorize
+a writer, or transfer any additional evidence.
 No candidate is automatically generated, ranked, selected or applied;
 formal consistency is not evidence truth or semantic quality. No new MCP
 endpoint, permissions, storage, or network operation is introduced.
