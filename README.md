@@ -405,6 +405,30 @@ text. Both identities must contain exactly `asset_id`, `revision` and
 At least one selected span must be explicitly referenced by the current
 counterexample, which must challenge the exact current target revision.
 
+For an opt-in full-provenance approval, call
+`prepare_counterexample_review(..., bind_evidence_identity=True)` or
+`prepare_joint_review(..., bind_evidence_identity=True)` on the trusted local
+host. Review the actual evidence independently and retain the returned
+`identity_digest` alongside the existing three fields for every selected
+span. This private, domain-separated SHA-256 commitment binds the span ID
+and quote digest, source ID, URI, version and source digest, locator and all
+structured coordinates. The write transaction recomputes it and rejects
+stale approval even when the old quote/source digests have not changed.
+A reviewed batch must use one consistent contract (all bound or all legacy).
+The default preflight and legacy review path remain unchanged.
+
+Bound reviews produce a version 2 revision receipt containing the exact
+approved commitments. Explicit receipt selection in Passport can archive
+and re-export that historical receipt; ordinary history export does not
+include the commitments. Older readers that only understand receipt v1
+cannot validate a v2 receipt. Keep the new commitments private unless
+explicitly authorized; hashes of small location spaces may be guessable.
+The successor's existing evidence references still pin the quote and source
+digests only. A v2 receipt records what was approved at write time; it does
+not establish continued validity of current coordinates, semantic support,
+source authenticity or consent. There is no new remote interface or
+automatic disclosure.
+
 The reviewed writer takes detached snapshots of both revision identities
 and all selected evidence digest records before validation. Subsequent
 caller mutations cannot change the authorization inputs or shorten the
