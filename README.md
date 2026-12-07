@@ -892,6 +892,20 @@ and must not tune on a failed holdout and then reuse it as independent
 evidence. The returned metrics do not disclose evidence bodies or issue
 a new write authorization.
 
+For stricter local separation, opt in with
+`verify_disjoint_dependencies=True`. Both partitions traverse exact declared
+cognitive references and verified local review receipt dependencies in the
+same read snapshot. The shared target and dependencies reached only through
+it are training background; an independently reached dependency is still
+checked. Reject shared asset IDs (including different revisions), span/source
+IDs, span/source content digests or exact source URIs. Unresolved or opaque
+non-cognitive evidence references fail closed in this mode. The report adds
+only `dependency_separation: verified_declared_dependencies_only`, not source
+identities, locations or evidence bodies. The default selected-instance
+contract is unchanged. This conservative check can reject independently
+collected repeated content; it does not establish chronological independence,
+semantic equivalence, or absence of undisclosed common sources.
+
 The deterministic forward closure derives only consequences of selected
 rules. If both a symbol and its explicit negation are derived, the result
 is `formal_conflict` with the symbol and exact revision identities of one
