@@ -546,7 +546,34 @@ its text is persisted by these APIs; a host that saves or transfers it
 must obtain separate authorization. The unkeyed digest and project ID at
 export do not authenticate origin or historical project membership, and
 semantic validity remains unassessed. This is a local-host building block,
-not a Passport import, a public HTTP endpoint, or an active stamp.
+not itself a Passport import, a public HTTP endpoint, or an active stamp.
+
+Passport V5 can explicitly carry one or more of these detached snapshots:
+`passport(store, project_id, asset_ids=[], historical_snapshots=[snapshot])`.
+The trusted host must authorize every supplied snapshot (including its
+historical body and quotation) and separately authorize retention in the
+destination before calling `import_passport(..., expected_digest=confirmed_digest)`.
+An empty asset selection is allowed only when explicitly supplying historical
+snapshots; ordinary exports never enumerate the historical archive. V5 may
+also carry selected cognitive assets and receipts, and any separately selected
+live evidence must use `include_locations=True` as in V4.
+
+Import verifies the original full-provenance stamp and each snapshot envelope
+and stores the exact snapshot in a destination-project-scoped archive, within
+the same transaction as all other Passport records. Repeating the same
+snapshot is idempotent; conflicting records for the same claimed export
+project and stamp ID are rejected. Historical evidence is kept detached:
+it neither creates live evidence nor activates stamps or grants review authority.
+The archive does not authenticate the claimed export project or stamp ID.
+
+Trusted local hosts may explicitly retrieve a single verified archived bundle
+with `recall_imported_historical_snapshot(store, project_id, digest, disclose=True)`
+for authorized reuse or re-export. They may revoke local retention using
+`delete_imported_historical_snapshot(store, project_id, digest, confirm=True)`;
+project deletion cascades to the archive. This is logical deletion, not
+guaranteed physical erasure from SQLite pages, WAL, backups, or already
+exported bundles. There is no automatic retention, remote upload, public
+endpoint, or automatic disclosure during recall/context compilation.
 Passport versions that omit coordinates still do not export them. Local coordinates are
 validated for every explicitly selected evidence export and on reuse of an
 existing span during import, even for older envelopes. A damaged local
