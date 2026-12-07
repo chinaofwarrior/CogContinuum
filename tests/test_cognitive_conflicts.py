@@ -2540,6 +2540,29 @@ def test_relational_narrowing_and_frozen_holdout(projects):
                     if indirect else f"Assert not trusted({x},{y}).")
         contradiction = put(store, p, label + "-opposite", stmt(opposite), refs=[span])
         conflicted.append((cp, cr + [reference(contradiction)], cg))
+
+    # A contradicted ORIGINAL premise is just as unreliable as a new guard.
+    span = evidence("rel-original-premise-conflict")
+    cp, cr, cg = partition("rel-original", "k", "l", span)
+    contradiction = put(store, p, "rel-original-opposite",
+                        stmt("Assert not edge(k,l)."), refs=[span])
+    conflicted.append((cp, cr + [reference(contradiction)], cg))
+
+    # A guard can be consistent as a literal yet have only contradictory
+    # upstream support. Removing the direct trusted fact from the selection
+    # forces inference through the contradicted auxiliary premise.
+    span = evidence("rel-recursive-premise-conflict")
+    rp, rr, rg = partition("rel-recursive", "m", "n", span)
+    upstream = [
+        put(store, p, "rel-recursive-" + str(i), stmt(text), refs=[span])
+        for i, text in enumerate(("Assert gate(m).", "Assert not gate(m).",
+                                  "If gate(m), then trusted(m,n)."))
+    ]
+    upstream_refs = [reference(a) for a in upstream]
+    conflicted.append((rp, rr[:-1] + upstream_refs, rg))
+    # An independent clean proof must still count despite an unrelated
+    # or bypassable contradiction. Do not reject the entire partition.
+    alternative = (rp, rr + upstream_refs, rg)
     before = tuple(store.db.conn.iterdump())
 
     def evaluate(vpairs, vrefs, vgood):
@@ -2560,6 +2583,7 @@ def test_relational_narrowing_and_frozen_holdout(projects):
     assert failure["validation"] == {
         "preserved": 0, "preserve_total": 1, "corrected": 0,
         "counterexample_total": 1, "introduced_conflicts": 0, "passed": False}
+    assert evaluate(*alternative)["validation"] == success["validation"]
     for cp, cr, cg in conflicted:
         result = evaluate(cp, cr, cg)
         assert result["training"]["passed"]

@@ -885,12 +885,16 @@ The same transaction rechecks the original training preview and strict
 local review dependencies, then evaluates the fixed rule without searching
 or ranking on the validation partition. The report counts corrected
 counterexamples (the challenged conclusion disappears and its opposite
-remains), preserved direct target proofs with consistent support for every
-new guard at the preserved binding, and introduced conflicts. A pre-existing
-contradiction of a newly learned guard (including an indirectly derived
-opposite) invalidates that preserved instance even if the paraconsistent
-closure still derives the target and introduces no new conflicts. This
-tightens the evaluation metric without changing the underlying logic engine.
+remains), preserved finite direct target proofs with consistent premises
+throughout the proof, and introduced conflicts. Both signs of every
+contradicted literal in the complete post-revision closure are excluded
+from a separate direct-witness search. This rejects proofs depending on
+contradicted original premises, new guards or recursively derived support,
+even if no new conflict was introduced. An alternative finite proof avoiding
+all such literals can still count; unrelated contradictions do not by
+themselves invalidate an instance. This conservative evaluation checks
+only the explicitly selected network, not semantic truth or undeclared
+evidence, and does not change ordinary paraconsistent inference.
 A failed validation is reported as such; no candidate is automatically
 adopted and no validation preview authorizes a write.
 

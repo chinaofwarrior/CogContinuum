@@ -667,12 +667,15 @@ def _variable_instances(premises, conclusion, derived, fact_index, charge):
 
 
 def _formal_closure(rules, *, include_literals=False, include_witnesses=False,
-                    direct_origins=None, direct_probe=None):
+                    direct_origins=None, direct_probe=None, excluded_literals=()):
     """Forward chaining over explicitly signed literals; no explosion.
 
     A direct probe returns one finite witness for (rule identity, literal),
     withholding that literal from the closure to exclude self-support.
+    Optional excluded literals cannot enter or be returned by that closure.
+    This supports conservative evaluation without changing normal inference.
     """
+    excluded_literals = frozenset(excluded_literals)
     derived = {}
     variable_rules = any(any("?" in p for p in premises) for _, premises, _ in rules)
     # Index by signed predicate and arity; unrelated facts cannot consume
@@ -700,6 +703,8 @@ def _formal_closure(rules, *, include_literals=False, include_witnesses=False,
                     witness.update(derived[premise])
                 instances = [(conclusion, witness)]
             for literal, proof in instances:
+                if literal in excluded_literals:
+                    continue
                 if direct_probe is not None and literal == direct_probe[1]:
                     if identity == direct_probe[0]:
                         return [dict(zip(("asset_id", "revision", "digest"), key))
@@ -1492,24 +1497,15 @@ class CognitiveStore:
                                for key, ps, h in rules]
                 after = set(proposed["derived_literals"])
 
-                def retains_consistent_guard_proof(literal):
-                    # A paraconsistent closure can prove the target even
-                    # when a newly learned guard is explicitly contradicted.
-                    # Such a binding is not a successful held-out instance.
-                    _, head_terms = _literal_parts(head)
-                    _, values = _literal_parts(literal)
-                    env = dict(zip(head_terms, values))
-                    for guard in added:
-                        predicate, terms = _literal_parts(guard)
-                        args = ",".join(env[term] for term in terms)
-                        opposite = predicate[1:] if predicate.startswith("!") else "!" + predicate
-                        if (f"{predicate}({args})" not in after
-                                or f"{opposite}({args})" in after):
-                            return False
-                    return _formal_closure(
-                        replacement, direct_probe=(target_key, literal)) is not None
-
-                retained = sum(retains_consistent_guard_proof(lit) for lit in preserve)
+                # Freeze both signs of every contradiction in the full
+                # post-revision closure. Search for an alternative finite
+                # target witness that never consumes a contradicted literal,
+                # including original and recursively derived premises.
+                excluded = {lit for lit in after
+                            if (lit[1:] if lit.startswith("!") else "!" + lit) in after}
+                retained = sum(_formal_closure(
+                    replacement, direct_probe=(target_key, lit),
+                    excluded_literals=excluded) is not None for lit in preserve)
                 corrected = sum(lit not in after and
                                 (lit[1:] if lit.startswith("!") else "!" + lit) in after
                                 for lit in bad)
