@@ -2528,6 +2528,18 @@ def test_relational_narrowing_and_frozen_holdout(projects):
 
     vp, vr, vg = partition("rel-pass", "c", "d", evidence("relational-validation"))
     fp, fr, fg = partition("rel-fail", "e", "f", evidence("relational-failure"), inverted=True)
+    # Existing contradictions on a learned guard must not be treated as
+    # successful preservation just because paraconsistent inference can
+    # still derive the target. Check asserted and indirectly derived opposites.
+    conflicted = []
+    for label, x, y, indirect in (("rel-conflict", "g", "h", False),
+                                  ("rel-indirect-conflict", "i", "j", True)):
+        span = evidence(label)
+        cp, cr, cg = partition(label, x, y, span)
+        opposite = (f"If edge({x},{y}), then not trusted({x},{y})."
+                    if indirect else f"Assert not trusted({x},{y}).")
+        contradiction = put(store, p, label + "-opposite", stmt(opposite), refs=[span])
+        conflicted.append((cp, cr + [reference(contradiction)], cg))
     before = tuple(store.db.conn.iterdump())
 
     def evaluate(vpairs, vrefs, vgood):
@@ -2548,5 +2560,11 @@ def test_relational_narrowing_and_frozen_holdout(projects):
     assert failure["validation"] == {
         "preserved": 0, "preserve_total": 1, "corrected": 0,
         "counterexample_total": 1, "introduced_conflicts": 0, "passed": False}
+    for cp, cr, cg in conflicted:
+        result = evaluate(cp, cr, cg)
+        assert result["training"]["passed"]
+        assert result["validation"] == {
+            "preserved": 0, "preserve_total": 1, "corrected": 1,
+            "counterexample_total": 1, "introduced_conflicts": 0, "passed": False}
     assert tuple(store.db.conn.iterdump()) == before
     assert not store.db.conn.in_transaction
