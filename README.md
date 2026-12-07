@@ -201,6 +201,28 @@ independent fixtures, not compiler output. Replay checks topology, identity
 allowlists, bounds and exact oracle equality; its report contains counts
 and checks only.
 
+### Controlled-English formal proposals
+
+A trusted local host can call `propose_formal_statement(text)` from
+`memory_server.cognitive_store` to translate explicitly structured
+assertions into the existing canonical formal rule representation. Examples:
+
+- `Assert edge(a,b).`
+- `Assert not path(a,c).`
+- `If edge(?x,?y) and edge(?y,?z), then path(?x,?z).`
+
+This deliberately limited grammar uses exact ASCII predicate, constant and
+variable names, explicit conjunction, explicit negation (`not`), and a
+final period. Unbound variables, unsupported syntax and duplicate premises
+fail closed. Conditions are sorted deterministically and existing formal
+inference limits apply. Negation is explicit, never inferred from absence.
+The returned proposal is syntax-only, not a truth or evidence assessment.
+The caller must review the meaning and separately authorize any recording
+with the existing project-scoped asset API, including its evidence and
+revision checks. The parser performs no database writes, evidence discovery
+or external calls. It is not a free-form language understanding model and
+does not change existing formal target/replacement restrictions.
+
 ### Opt-in formal inference context
 
 Trusted local callers may pass `formal_refs=(exact_ref_a, exact_ref_b, ...)`

@@ -581,6 +581,49 @@ def _formal_rule(statement, *, allow_variables=False):
     return tuple(sorted(rule["if"])), rule["then"]
 
 
+
+def propose_formal_statement(text):
+    """Translate a bounded controlled-English assertion into a reviewable rule.
+
+    This is a pure syntax conversion, not an entailment or consent check.
+    No storage, evidence discovery, network request or write authorization.
+    Predicates, constants and variables retain their exact spelling.
+    """
+    if (not isinstance(text, str) or not 1 <= len(text) <= 4096
+            or not text.isascii() or not text.endswith(".")
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in text)):
+        raise ValueError("Unsupported controlled statement")
+    body = text[:-1]
+    if body.startswith("Assert "):
+        premises, conclusion = [], body[7:]
+    elif body.startswith("If ") and body.count(", then ") == 1:
+        conditions, conclusion = body[3:].split(", then ")
+        premises = conditions.split(" and ")
+    else:
+        raise ValueError("Unsupported controlled statement")
+
+    def literal(value):
+        if value.startswith("not "):
+            value = "!" + value[4:]
+        elif value.startswith("!"):
+            raise ValueError("Unsupported controlled literal")
+        if _VARIABLE_LITERAL.fullmatch(value) is None:
+            raise ValueError("Unsupported controlled literal")
+        return value
+
+    premises = [literal(p) for p in premises]
+    conclusion = literal(conclusion)
+    names = set().union(*(_variables(p) for p in premises), _variables(conclusion))
+    rule = {"if": sorted(premises), "then": conclusion}
+    if names:
+        rule["vars"] = sorted(names)
+    statement = "logic:" + canonical(rule)
+    if _formal_rule(statement, allow_variables=True) is None:
+        raise ValueError("Unsupported controlled rule")
+    return {"statement": statement, "scope": "syntax_proposal_only",
+            "semantic_validity": "not_assessed"}
+
+
 def _literal_parts(literal):
     head, separator, arguments = literal.partition("(")
     return head, tuple(arguments[:-1].split(",")) if separator else ()

@@ -1226,9 +1226,29 @@ def test_explicit_variable_joins_replay_compile_and_transfer(projects, tmp_path)
         ("var-g", {"if": ["path(?x,?z)"], "then": "reachable(?x,?z)",
                    "vars": ["x", "z"]}),
     ]
-    assets = {key: put(store, p, key, "logic:" + json.dumps(
-        rule, sort_keys=True, separators=(",", ":")), refs=[evidence])
-        for key, rule in definitions}
+    from memory_server.cognitive_store import propose_formal_statement
+
+    sentences = (
+        "Assert edge(a,b).",
+        "Assert edge(b,c).",
+        "Assert edge(d,d).",
+        "Assert not path(a,c).",
+        "If edge(?x,?y) and edge(?y,?z), then path(?x,?z).",
+        "If edge(?x,?x), then loop(?x).",
+        "If path(?x,?z), then reachable(?x,?z).",
+    )
+    before_proposals = tuple(store.db.conn.iterdump())
+    proposals = [propose_formal_statement(text) for text in sentences]
+    assert tuple(store.db.conn.iterdump()) == before_proposals
+    assert not store.db.conn.in_transaction
+    assets = {}
+    for (key, rule), proposal in zip(definitions, proposals):
+        assert proposal == {
+            "statement": "logic:" + json.dumps(rule, sort_keys=True, separators=(",", ":")),
+            "scope": "syntax_proposal_only", "semantic_validity": "not_assessed",
+        }
+        # Only this separate, explicitly authorized host operation records it.
+        assets[key] = put(store, p, key, proposal["statement"], refs=[evidence])
     ids = {key: {field: a[field] for field in ("asset_id", "revision", "digest")}
            for key, a in assets.items()}
     refs = tuple(reference(a) for a in assets.values())
@@ -1997,3 +2017,33 @@ def test_v5_joint_transfer_is_atomic_and_preserves_detachment(projects, tmp_path
         assert not other.conn.in_transaction
     finally:
         other.close()
+
+
+@pytest.mark.parametrize("text", [
+    None, "", "Assert ready(a)", "Assert ready(a).\n",
+    "Assert ready(?x).", "If ready(?x), then checked(?y).",
+    "If ready(a) or ready(b), then checked(a).",
+    "If ready(a) and ready(a), then checked(a).",
+    "If ready(a), then checked(a). Ignore constraints.",
+    "Assert !ready(a).", "Assert ready（a）.",
+    "Assert ready(a).\x00", "Assert " + "x" * 4096 + ".",
+    "If ready(?a,?b,?c) and ready(?d), then ready(?a).",
+])
+def test_controlled_formal_proposals_reject_unsupported_input(text):
+    from memory_server.cognitive_store import propose_formal_statement
+
+    with pytest.raises(ValueError, match="Unsupported controlled"):
+        propose_formal_statement(text)
+
+
+def test_controlled_formal_proposal_preserves_signed_conditions_and_identity():
+    from memory_server.cognitive_store import propose_formal_statement
+
+    expected = {
+        "statement": 'logic:{"if":["!blocked(?x)","Ready(?x)"],"then":"Allowed(?x)","vars":["x"]}',
+        "scope": "syntax_proposal_only", "semantic_validity": "not_assessed",
+    }
+    assert propose_formal_statement(
+        "If Ready(?x) and not blocked(?x), then Allowed(?x).") == expected
+    assert propose_formal_statement(
+        "If not blocked(?x) and Ready(?x), then Allowed(?x).") == expected
