@@ -114,6 +114,60 @@ def _stamp_integrity_status(memory_id, revision, content, evidence_id,
     return "integrity_mismatch"
 
 
+_HISTORICAL_SNAPSHOT_SCHEMA = "cogcontinuum/steelprint-history/1"
+_SNAPSHOT_EVIDENCE_FIELDS = (
+    "quoted_text", "source_id", "uri", "version", "source_content_hash",
+    "locator", *_LOCATION_FIELDS,
+)
+
+
+def _historical_snapshot_digest(payload):
+    return hashlib.sha256(json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")).hexdigest()
+
+
+def validate_historical_snapshot(bundle, *, expected_digest):
+    """Verify a detached, explicitly disclosed snapshot; never grant local authority."""
+    if (not isinstance(bundle, dict) or set(bundle) != {"payload", "digest"}
+            or not isinstance(expected_digest, str)
+            or re.fullmatch(r"[0-9a-f]{64}", expected_digest) is None):
+        raise ValueError("Invalid historical snapshot envelope")
+    payload = bundle["payload"]
+    fields = {"schema", "project_id_at_export", "memory_id", "revision", "stamp_id", "content",
+              "evidence_id", "span_digest", "evidence", "claim", "stamp_digest"}
+    if not isinstance(payload, dict) or set(payload) != fields:
+        raise ValueError("Invalid historical snapshot fields")
+    if (payload["schema"] != _HISTORICAL_SNAPSHOT_SCHEMA
+            or not all(isinstance(payload[k], str) and payload[k]
+                       for k in ("project_id_at_export", "memory_id", "stamp_id", "evidence_id"))
+            or type(payload["revision"]) is not int
+            or not 0 <= payload["revision"] <= 2**63 - 1
+            or not isinstance(payload["content"], str)
+            or not all(isinstance(payload[k], str)
+                       and re.fullmatch(r"[0-9a-f]{64}", payload[k])
+                       for k in ("span_digest", "stamp_digest"))
+            or not isinstance(payload["claim"], list)
+            or len(payload["claim"]) != 4
+            or not all(isinstance(v, str) for v in payload["claim"])):
+        raise ValueError("Invalid historical snapshot identity")
+    evidence = payload["evidence"]
+    if (not isinstance(evidence, dict)
+            or set(evidence) != set(_SNAPSHOT_EVIDENCE_FIELDS)
+            or not _valid_local_span(evidence, payload["span_digest"])):
+        raise ValueError("Invalid historical snapshot evidence")
+    if not (bundle["digest"] == expected_digest == _historical_snapshot_digest(payload)):
+        raise ValueError("Historical snapshot digest mismatch")
+    if _stamp_integrity_status(
+            payload["memory_id"], payload["revision"], payload["content"],
+            payload["evidence_id"], payload["span_digest"], evidence,
+            payload["stamp_digest"], tuple(payload["claim"])) != "verified_full_provenance":
+        raise ValueError("Historical snapshot requires full provenance")
+    return {"scope": "detached_history_not_active",
+            "status": "verified_full_provenance", "semantic_validity": "not_assessed"}
+
+
 def _tokens(text: str) -> set[str]:
     tokens = {
         token.casefold() for token in _WORD_RE.findall(text or "") if len(token) > 1
@@ -469,21 +523,7 @@ class MemorySteelprint:
                 or type(revision) is not int or not 0 <= revision <= 2**63 - 1
                 or not isinstance(historical_content, str)):
             raise ValueError("Invalid historical stamp audit arguments")
-        # One SELECT establishes the current project and evidence snapshot.
-        row = self.db.conn.execute(
-            """SELECT ms.*, e.quoted_text, e.content_hash AS span_content_hash,
-                      e.locator, e.source_id, e.page_number, e.paragraph_number,
-                      e.section_title, e.line_start, e.line_end, e.char_start, e.char_end,
-                      s.uri, s.version, s.content_hash AS source_content_hash
-               FROM memory_steelprints ms
-               JOIN memories m ON m.id=ms.memory_id
-               JOIN evidence_spans e ON e.id=ms.evidence_id
-               JOIN provenance_sources s ON s.id=e.source_id
-               WHERE m.project_id=? AND s.project_id=m.project_id
-                 AND ms.memory_id=? AND ms.id=? AND ms.memory_revision=?
-                 AND ms.memory_revision<m.steelprint_revision""",
-            (project_id, memory_id, stamp_id, revision),
-        ).fetchone()
+        row = self._historical_stamp_row(project_id, memory_id, revision, stamp_id)
         status = "unresolved"
         if row is not None:
             digest = row["span_content_hash"]
@@ -497,6 +537,66 @@ class MemorySteelprint:
                     digest, row, row["steelprint_hash"], claim)
         return {"scope": "historical_stamp_not_active",
                 "status": status, "semantic_validity": "not_assessed"}
+
+    def _historical_stamp_row(self, project_id, memory_id, revision, stamp_id):
+        # One SELECT establishes the current project and evidence snapshot.
+        return self.db.conn.execute(
+            """SELECT ms.*, e.quoted_text, e.content_hash AS span_content_hash,
+                      e.locator, e.source_id, e.page_number, e.paragraph_number,
+                      e.section_title, e.line_start, e.line_end, e.char_start, e.char_end,
+                      s.uri, s.version, s.content_hash AS source_content_hash
+               FROM memory_steelprints ms
+               JOIN memories m ON m.id=ms.memory_id
+               JOIN evidence_spans e ON e.id=ms.evidence_id
+               JOIN provenance_sources s ON s.id=e.source_id
+               WHERE m.project_id=? AND s.project_id=m.project_id
+                 AND ms.memory_id=? AND ms.id=? AND ms.memory_revision=?
+                 AND ms.memory_revision<m.steelprint_revision""",
+            (project_id, memory_id, stamp_id, revision),
+        ).fetchone()
+
+    def _historical_snapshot(self, project_id, memory_id, revision, stamp_id, *,
+                             historical_content, disclose_evidence):
+        if disclose_evidence is not True:
+            raise ValueError("Explicit historical evidence disclosure required")
+        if (not all(isinstance(v, str) and v for v in (project_id, memory_id, stamp_id))
+                or type(revision) is not int or not 0 <= revision <= 2**63 - 1
+                or not isinstance(historical_content, str)):
+            raise ValueError("Invalid historical stamp audit arguments")
+        row = self._historical_stamp_row(project_id, memory_id, revision, stamp_id)
+        if row is None:
+            raise ValueError("Historical stamp unavailable")
+        payload = {
+            "schema": _HISTORICAL_SNAPSHOT_SCHEMA,
+            "project_id_at_export": project_id,
+            "memory_id": memory_id, "revision": revision, "stamp_id": stamp_id,
+            "content": historical_content, "evidence_id": row["evidence_id"],
+            "span_digest": row["span_content_hash"],
+            "evidence": {key: row[key] for key in _SNAPSHOT_EVIDENCE_FIELDS},
+            "claim": [row[key] for key in ("claim_subject", "claim_predicate",
+                                          "claim_object", "support_type")],
+            "stamp_digest": row["steelprint_hash"],
+        }
+        bundle = {"payload": payload, "digest": _historical_snapshot_digest(payload)}
+        validate_historical_snapshot(bundle, expected_digest=bundle["digest"])
+        return bundle
+
+    def prepare_historical_snapshot(self, project_id, memory_id, revision, stamp_id, *,
+                                     historical_content, disclose_evidence):
+        """Trusted local host: prepare an exact disclosure without returning text."""
+        bundle = self._historical_snapshot(
+            project_id, memory_id, revision, stamp_id,
+            historical_content=historical_content, disclose_evidence=disclose_evidence)
+        return {"digest": bundle["digest"], "scope": "explicit_historical_disclosure"}
+
+    def export_historical_snapshot(self, project_id, memory_id, revision, stamp_id, *,
+                                    historical_content, disclose_evidence, expected_digest):
+        """Recheck the selected inactive stamp before returning authorized content."""
+        bundle = self._historical_snapshot(
+            project_id, memory_id, revision, stamp_id,
+            historical_content=historical_content, disclose_evidence=disclose_evidence)
+        validate_historical_snapshot(bundle, expected_digest=expected_digest)
+        return bundle
 
     @staticmethod
     def _objects_conflict(left: str, right: str) -> bool:

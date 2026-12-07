@@ -69,3 +69,88 @@ def test_historical_stamp_audit_without_retention(tmp_path, mode):
         assert db.get_memory(mid)["content"] == "Revised synthetic content."
     finally:
         db.close()
+
+
+def test_authorized_detached_historical_snapshot(tmp_path):
+    from copy import deepcopy
+    from memory_server.steelprint import (
+        validate_historical_snapshot, _historical_snapshot_digest,
+    )
+
+    db = MemoryDB(str(tmp_path / "snapshot.db"))
+    try:
+        p = db.create_project("synthetic-origin")["id"]
+        q = db.create_project("synthetic-foreign")["id"]
+        steel = MemorySteelprint(db)
+        memory = db.write_memory(p, "fact", "Synthetic fact", "Original synthetic content.")
+        mid, body, rev = memory["id"], memory["content"], memory["steelprint_revision"]
+        source = steel.register_source(p, "synthetic://source", content="Synthetic source")
+        span = steel.add_evidence(source["id"], "Synthetic quotation", page_number=3)
+        item = steel.stamp_memory(mid, [span["id"]], "subject", "relation", "object")["evidence"][0]
+        sid = item["id"]
+        args = dict(historical_content=body, disclose_evidence=True)
+
+        with pytest.raises(ValueError, match="unavailable"):
+            steel.prepare_historical_snapshot(p, mid, rev, sid, **args)
+        db.update_memory(mid, content="Revised synthetic content.")
+        before = tuple(db.conn.iterdump())
+        with pytest.raises(ValueError, match="disclosure"):
+            steel.prepare_historical_snapshot(
+                p, mid, rev, sid, historical_content=body, disclose_evidence=False)
+        with pytest.raises(ValueError, match="unavailable"):
+            steel.prepare_historical_snapshot(q, mid, rev, sid, **args)
+        with pytest.raises(ValueError, match="full provenance"):
+            steel.prepare_historical_snapshot(
+                p, mid, rev, sid, historical_content="Wrong body", disclose_evidence=True)
+
+        preview = steel.prepare_historical_snapshot(p, mid, rev, sid, **args)
+        assert set(preview) == {"digest", "scope"}
+        with pytest.raises(ValueError, match="digest mismatch"):
+            steel.export_historical_snapshot(p, mid, rev, sid, expected_digest="0"*64, **args)
+        bundle = steel.export_historical_snapshot(
+            p, mid, rev, sid, expected_digest=preview["digest"], **args)
+        assert bundle["payload"]["content"] == body
+        assert bundle["payload"]["evidence"]["quoted_text"] == "Synthetic quotation"
+        assert bundle["payload"]["evidence"]["page_number"] == 3
+        assert bundle["payload"]["stamp_digest"] == item["steelprint_hash"]
+        assert validate_historical_snapshot(bundle, expected_digest=preview["digest"]) == {
+            "scope": "detached_history_not_active",
+            "status": "verified_full_provenance",
+            "semantic_validity": "not_assessed",
+        }
+        assert tuple(db.conn.iterdump()) == before
+        assert not db.conn.in_transaction
+        assert steel.get_memory_steelprint(mid)["evidence"] == []
+
+        changed = deepcopy(bundle)
+        changed["payload"]["evidence"]["page_number"] = 4
+        changed["digest"] = _historical_snapshot_digest(changed["payload"])
+        with pytest.raises(ValueError, match="digest mismatch"):
+            validate_historical_snapshot(changed, expected_digest=preview["digest"])
+        with pytest.raises(ValueError, match="full provenance"):
+            validate_historical_snapshot(changed, expected_digest=changed["digest"])
+        malformed = deepcopy(bundle)
+        malformed["payload"]["revision"] = True
+        with pytest.raises(ValueError, match="identity"):
+            validate_historical_snapshot(malformed, expected_digest=preview["digest"])
+
+        with db.conn:
+            db.conn.execute("UPDATE evidence_spans SET page_number=4 WHERE id=?", (span["id"],))
+        with pytest.raises(ValueError, match="full provenance"):
+            steel.export_historical_snapshot(
+                p, mid, rev, sid, expected_digest=preview["digest"], **args)
+        with db.conn:
+            db.conn.execute("UPDATE evidence_spans SET page_number=3 WHERE id=?", (span["id"],))
+            db.conn.execute("UPDATE memory_steelprints SET steelprint_hash=? WHERE id=?", (
+                _stamp_digest(mid, rev, body, span["id"], span["content_hash"],
+                              "subject", "relation", "object", "supports"), sid))
+        with pytest.raises(ValueError, match="full provenance"):
+            steel.prepare_historical_snapshot(p, mid, rev, sid, **args)
+        assert steel.audit_historical_stamp(
+            p, mid, rev, sid, historical_content=body)["status"] == "legacy_digests_only"
+    finally:
+        db.close()
+
+    # Verification needs neither the originating database nor an active stamp.
+    assert validate_historical_snapshot(
+        bundle, expected_digest=preview["digest"])["status"] == "verified_full_provenance"
