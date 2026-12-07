@@ -81,8 +81,16 @@ def test_authenticated_streams_are_non_storable(status):
     denied = client.get("/mcp")
     assert denied.status_code == 401
     assert denied.headers["cache-control"] == "no-store"
-    with TestClient(protect_http_app(app, None)) as unprotected:
-        assert unprotected.get("/mcp").headers["cache-control"] == "no-cache, no-transform"
+    # This fixture implements HTTP only, not ASGI lifespan. Use the same
+    # request-only TestClient mode as above and close it explicitly.
+    unprotected = TestClient(protect_http_app(app, None))
+    try:
+        with unprotected.stream("GET", "/mcp") as response:
+            assert response.status_code == status
+            assert response.headers["cache-control"] == "no-cache, no-transform"
+            assert response.read() == b"synthetic stream"
+    finally:
+        unprotected.close()
 
 
 def test_production_http_startup_and_real_sdk_tool(tmp_path):
