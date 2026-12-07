@@ -815,9 +815,15 @@ references and both closures remain bound by the existing preview digest.
 A variable rule may also be an explicitly selected review target when
 it has eligible full-identity local evidence and a ground challenger
 produces the opposite of a concrete literal directly derived by that rule.
-The first deterministic proof's direct rule identity must match on both
-sides; redundant alternative proofs may therefore cause conservative
-abstention. An unrelated contradiction does not qualify. Only explicitly
+When the first deterministic proof uses another rule, a bounded direct
+probe withholds the challenged literal from its premise closure and looks
+for a finite proof ending in the selected rule. The preview records the
+alternate witness separately; the normal conflict witnesses are unchanged.
+A circular self-supporting derivation or an unrelated contradiction does
+not qualify. A redundant proof may still leave the conflict unresolved
+after revision; the counterfactual report shows that residual conflict.
+Each probe uses the existing formal inference budget and no new evidence
+or authorization scope. Only explicitly
 supplied replacements of such general-rule targets may contain variables;
 challengers and replacements of ground targets remain ground-only.
 The preview reports the witnessed signed instance, the removed and
