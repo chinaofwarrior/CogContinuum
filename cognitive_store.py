@@ -1292,6 +1292,133 @@ class CognitiveStore:
                 for (guard, proposal), report in zip(hypotheses, alternatives)]
             return result
 
+    def evaluate_formal_narrowing_holdout(
+            self, project_id, training_pairs, proposed_statements, *,
+            training_preview_digest, training_context_refs, training_preserve_literals,
+            validation_pairs, validation_context_refs, validation_preserve_literals):
+        """Evaluate one frozen narrowing hypothesis on disjoint selected examples.
+
+        Recheck the exact training preview in the same read snapshot. Never
+        search, rank or revise using validation data. This verifies selected
+        asset/statement/example separation, not the chronology, provenance
+        independence or completeness of the host's dataset.
+        """
+        training_pairs = _joint_review_pairs(training_pairs)
+        validation_pairs = _joint_review_pairs(validation_pairs)
+        training_context_refs = _formal_context_refs(training_context_refs, training_pairs)
+        validation_context_refs = _formal_context_refs(validation_context_refs, validation_pairs)
+        proposals = _formal_proposals(training_pairs, proposed_statements)
+        targets = {t for t, _ in (*training_pairs, *validation_pairs)}
+        if len(targets) != 1 or set(proposals) != targets:
+            raise ValueError("Holdout requires one shared exact target")
+        target_ref = next(iter(targets))
+        _formal_proposals(validation_pairs, proposals)
+        if not isinstance(training_preview_digest, str) or not re.fullmatch(
+                r"[0-9a-f]{64}", training_preview_digest):
+            raise ValueError("Exact training preview digest required")
+
+        def examples(preserve):
+            if (not isinstance(preserve, (list, tuple)) or not 1 <= len(preserve) <= 16
+                    or not all(isinstance(x, str) and _LOGIC_LITERAL.fullmatch(x)
+                               for x in preserve)
+                    or len(set(preserve)) != len(preserve)):
+                raise ValueError("Explicit distinct preserved ground literals required (1–16)")
+            return tuple(sorted(preserve))
+
+        training_preserve = examples(training_preserve_literals)
+        validation_preserve = examples(validation_preserve_literals)
+
+        def scope(pairs, refs):
+            return {r for pair in pairs for r in pair} | set(refs)
+
+        train_refs = scope(training_pairs, training_context_refs) - targets
+        valid_refs = scope(validation_pairs, validation_context_refs) - targets
+        if ({_COGNITIVE_REF.fullmatch(r)[1] for r in train_refs}
+                & {_COGNITIVE_REF.fullmatch(r)[1] for r in valid_refs}):
+            raise ValueError("Training and validation assets must be disjoint")
+        self._init()
+        conn = self.db.conn
+        with conn:
+            conn.execute("BEGIN")
+            revisions = {}
+            current = _verified_history(conn, project_id, revision_index=revisions)
+            target = _resolve_cognitive_reference(target_ref, revisions)
+            if target is None or target != current.get(target["asset_id"]):
+                return None
+            original = _formal_rule(target["statement"], allow_variables=True)
+            candidate = _formal_rule(proposals[target_ref], allow_variables=True)
+            if original is None or candidate is None:
+                raise ValueError("Formal narrowing statements required")
+            premises, head = original
+            names = set().union(*(_variables(p) for p in premises))
+            added = set(candidate[0]) - set(premises)
+            if (len(names) != 1 or _variables(head) != names or candidate[1] != head
+                    or not set(premises) <= set(candidate[0]) or not 1 <= len(added) <= 2
+                    or any(_literal_parts(g)[1] != ("?" + next(iter(names)),)
+                           or _literal_parts(g)[0].lstrip("!") == _literal_parts(head)[0].lstrip("!")
+                           for g in added)):
+                raise ValueError("Candidate must preserve the rule and add one or two unary guards")
+            target_key = tuple(target[k] for k in ("asset_id", "revision", "digest"))
+
+            def read_partition(pairs, refs, preserve, *, training):
+                report = self._assess_joint_logic_snapshot(
+                    conn, project_id, pairs, proposals, revisions, current, refs)
+                if report is None:
+                    return None
+                self._require_formal_scope_reviews(conn, project_id, report, revisions)
+                proposed = report["proposal"]
+                if training and not hmac.compare_digest(
+                        proposed.get("preview_digest", ""), training_preview_digest):
+                    raise ValueError("Training preview digest mismatch")
+                witnessed = report.get("variable_counterexamples", [])
+                if (len(witnessed) != len(pairs)
+                        or proposed["status"] == "not_assessed"):
+                    return None
+                bad = {w["target_literal"] for w in witnessed}
+                conflicts = {c["symbol"] for c in report["conflicts"]}
+                rules = []
+                statements = set()
+                for identity in report["selected"]:
+                    key = tuple(identity[k] for k in ("asset_id", "revision", "digest"))
+                    rule = _formal_rule(revisions[key[:2]]["statement"], allow_variables=True)
+                    rules.append((key, *rule))
+                    if key != target_key:
+                        statements.add(rule)
+                if any(lit.lstrip("!") in conflicts or _formal_closure(
+                        rules, direct_probe=(target_key, lit)) is None for lit in preserve):
+                    raise ValueError("Preserved literals require nonconflicting direct target witnesses")
+                replacement = [(key, *candidate) if key == target_key else (key, ps, h)
+                               for key, ps, h in rules]
+                retained = sum(_formal_closure(replacement, direct_probe=(target_key, lit))
+                               is not None for lit in preserve)
+                after = set(proposed["derived_literals"])
+                corrected = sum(lit not in after and
+                                (lit[1:] if lit.startswith("!") else "!" + lit) in after
+                                for lit in bad)
+                metrics = {"preserved": retained, "preserve_total": len(preserve),
+                           "corrected": corrected, "counterexample_total": len(bad),
+                           "introduced_conflicts": len(proposed["introduced_conflicts"])}
+                metrics["passed"] = (retained == len(preserve) and corrected == len(bad)
+                                     and not metrics["introduced_conflicts"])
+                return metrics, {x.lstrip("!") for x in bad | set(preserve)}, statements
+
+            train = read_partition(training_pairs, training_context_refs, training_preserve,
+                                   training=True)
+            if train is None:
+                return None
+            if not train[0]["passed"]:
+                raise ValueError("Training hypothesis did not satisfy its observed instances")
+            valid = read_partition(validation_pairs, validation_context_refs, validation_preserve,
+                                   training=False)
+            if valid is None:
+                return None
+            if train[1] & valid[1] or train[2] & valid[2]:
+                raise ValueError("Training and validation examples and statements must be disjoint")
+            return {"scope": "local_selected_holdout_only", "training": train[0],
+                    "validation": valid[0], "training_preview_digest": training_preview_digest,
+                    "semantic_validity": "not_assessed",
+                    "temporal_independence": "not_assessed"}
+
     @staticmethod
     def _assess_joint_logic_snapshot(conn, project_id, pairs, proposals, revisions, current,
                                      context_refs=()):
