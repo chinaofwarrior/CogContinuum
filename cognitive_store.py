@@ -987,14 +987,16 @@ class CognitiveStore:
                 self._require_formal_scope_reviews(conn, project_id, report, revisions)
             return report
 
-    def _require_formal_scope_reviews(self, conn, project_id, report, revisions):
+    def _require_formal_scope_reviews(self, conn, project_id, report, revisions, *,
+                                      visit=None, stop_at=None):
         """Verify the selected formal scope in the caller's read snapshot."""
         roots = [_resolve_cognitive_reference(
             "cognitive:{asset_id}@{revision}:{digest}".format(**identity), revisions)
             for identity in report["selected"]]
         if any(root is None for root in roots):
             raise CognitiveIntegrityError("Formal scope could not be verified")
-        self._require_review_dependency_closure(conn, project_id, roots, revisions)
+        self._require_review_dependency_closure(
+            conn, project_id, roots, revisions, visit=visit, stop_at=stop_at)
 
     def compare_formal_revision_candidates(self, project_id, pairs, candidates, *,
                                            context_refs=(), verify_local_reviews=False):
@@ -1295,7 +1297,8 @@ class CognitiveStore:
     def evaluate_formal_narrowing_holdout(
             self, project_id, training_pairs, proposed_statements, *,
             training_preview_digest, training_context_refs, training_preserve_literals,
-            validation_pairs, validation_context_refs, validation_preserve_literals):
+            validation_pairs, validation_context_refs, validation_preserve_literals,
+            verify_disjoint_dependencies=False):
         """Evaluate one frozen narrowing hypothesis on disjoint selected examples.
 
         Recheck the exact training preview in the same read snapshot. Never
@@ -1303,6 +1306,8 @@ class CognitiveStore:
         asset/statement/example separation, not the chronology, provenance
         independence or completeness of the host's dataset.
         """
+        if type(verify_disjoint_dependencies) is not bool:
+            raise ValueError("verify_disjoint_dependencies must be boolean")
         training_pairs = _joint_review_pairs(training_pairs)
         validation_pairs = _joint_review_pairs(validation_pairs)
         training_context_refs = _formal_context_refs(training_context_refs, training_pairs)
@@ -1365,7 +1370,32 @@ class CognitiveStore:
                     conn, project_id, pairs, proposals, revisions, current, refs)
                 if report is None:
                     return None
-                self._require_formal_scope_reviews(conn, project_id, report, revisions)
+                dependency_keys = set()
+
+                def collect(asset, receipt_report):
+                    dependency_keys.add(("asset", asset["asset_id"]))
+                    refs = {r for r in asset["evidence"] if not r.startswith("cognitive:")}
+                    if receipt_report is not None:
+                        for review in receipt_report["receipt"]["reviews"]:
+                            for challenge in review["challenges"]:
+                                refs.update(e["reference"] for e in challenge["reviewed_evidence"])
+                    for evidence in _resolve_evidence(conn, project_id, sorted(refs)):
+                        if (evidence["status"] != "registered_local_span"
+                                or not all(isinstance(evidence[k], str)
+                                           and re.fullmatch(r"[0-9a-f]{64}", evidence[k])
+                                           for k in ("span_digest", "source_digest"))):
+                            raise CognitiveIntegrityError("Holdout dependency evidence cannot be verified")
+                        for field in ("span_id", "source_id", "span_digest", "source_digest", "uri"):
+                            if evidence[field]:
+                                dependency_keys.add((field, evidence[field]))
+
+                # Treat the exact shared target (and dependencies reached only
+                # through it) as training background, not validation evidence.
+                # Both traversals use the same verified transaction snapshot.
+                self._require_formal_scope_reviews(
+                    conn, project_id, report, revisions,
+                    visit=collect if verify_disjoint_dependencies else None,
+                    stop_at=target_key[:2] if verify_disjoint_dependencies and not training else None)
                 proposed = report["proposal"]
                 if training and not hmac.compare_digest(
                         proposed.get("preview_digest", ""), training_preview_digest):
@@ -1400,7 +1430,7 @@ class CognitiveStore:
                            "introduced_conflicts": len(proposed["introduced_conflicts"])}
                 metrics["passed"] = (retained == len(preserve) and corrected == len(bad)
                                      and not metrics["introduced_conflicts"])
-                return metrics, {x.lstrip("!") for x in bad | set(preserve)}, statements
+                return metrics, {x.lstrip("!") for x in bad | set(preserve)}, statements, dependency_keys
 
             train = read_partition(training_pairs, training_context_refs, training_preserve,
                                    training=True)
@@ -1414,10 +1444,15 @@ class CognitiveStore:
                 return None
             if train[1] & valid[1] or train[2] & valid[2]:
                 raise ValueError("Training and validation examples and statements must be disjoint")
-            return {"scope": "local_selected_holdout_only", "training": train[0],
-                    "validation": valid[0], "training_preview_digest": training_preview_digest,
-                    "semantic_validity": "not_assessed",
-                    "temporal_independence": "not_assessed"}
+            if verify_disjoint_dependencies and train[3] & valid[3]:
+                raise ValueError("Training and validation dependencies must be disjoint")
+            result = {"scope": "local_selected_holdout_only", "training": train[0],
+                      "validation": valid[0], "training_preview_digest": training_preview_digest,
+                      "semantic_validity": "not_assessed",
+                      "temporal_independence": "not_assessed"}
+            if verify_disjoint_dependencies:
+                result["dependency_separation"] = "verified_declared_dependencies_only"
+            return result
 
     @staticmethod
     def _assess_joint_logic_snapshot(conn, project_id, pairs, proposals, revisions, current,
@@ -2030,7 +2065,8 @@ class CognitiveStore:
             raise CognitiveIntegrityError("Current local review evidence cannot be fully verified")
         return report
 
-    def _require_review_dependency_closure(self, conn, project_id, roots, index):
+    def _require_review_dependency_closure(self, conn, project_id, roots, index, *,
+                                           visit=None, stop_at=None):
         """Check exact declared premises in the existing project read snapshot.
 
         No projection depth or compiler budget may hide a linked receipt.
@@ -2042,7 +2078,7 @@ class CognitiveStore:
 
         def enqueue(asset):
             key = (asset["asset_id"], asset["revision"])
-            if key not in seen:
+            if key != stop_at and key not in seen:
                 seen.add(key)
                 pending.append(asset)
 
@@ -2050,6 +2086,15 @@ class CognitiveStore:
             enqueue(root)
         for asset in pending:
             report = self._require_current_local_review(conn, project_id, asset, index)
+            if visit is not None:
+                visit(asset, report)
+                # A joint receipt also binds every reviewed predecessor and
+                # challenger, even for a write without a formal preview.
+                if report is not None:
+                    for review in report["receipt"]["reviews"]:
+                        for identity in (review["target"],
+                                         *(c["challenger"] for c in review["challenges"])):
+                            enqueue(index[(identity["asset_id"], identity["revision"])])
             # A bound formal preview is an explicit historical premise scope,
             # even when its references were not copied into successor evidence.
             # The receipt verifier has already checked these exact identities.
