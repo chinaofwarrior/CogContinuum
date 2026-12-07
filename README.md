@@ -462,6 +462,11 @@ establish the provenance or authorization of a caller-supplied context.
 The oracle is not passed to the adapter. Adapter exceptions are counted as
 missing observations, without retries or exception text in the report;
 invalid returned responses still fail the existing scoring contract.
+During dispatch scoring, the offered labels are derived from the verified
+request itself, even for a legacy oracle with no explicit `offered_choices`.
+An unoffered response is invalid rather than an observed semantic error;
+missing/invalid answer uncertainty is retained for either arm. The original
+plan digest and standalone offline scoring behavior are unchanged.
 Only aggregate results and adapter counts are returned.
 
 There is no default adapter, network transport, credential discovery,

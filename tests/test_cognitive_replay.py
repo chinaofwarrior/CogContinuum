@@ -1066,3 +1066,58 @@ def test_replay_execution_checks_question_and_context_contract(migrated, output_
     report = run(pair)
     assert calls == [pair[arm]["serialized_messages"] for arm in ("baseline", "inherited")]
     assert report["overall"]["cases"] == 1
+
+
+@pytest.mark.parametrize("explicit_scope", [False, True])
+def test_executed_replay_scores_actual_offered_choices(migrated, explicit_scope):
+    from memory_server.cognitive_replay import (
+        BehaviorCase, evaluate_behavior, pin_behavior_plan,
+        prepare_behavior_pair, run_pinned_behavior,
+    )
+    from memory_server.context_compiler import compile_context
+
+    store, project, rule, _, current, conflict = migrated
+    compiled = compile_context(store, project, "target")
+    case = BehaviorCase("wire-scope", "application", "A", "apply", (current,),
+                        offered_choices=("A", "B") if explicit_scope else None)
+    structural = ReplayCase(case.case_id, "target", (rule,), (current,), (conflict,))
+    pair = prepare_behavior_pair(
+        case, "Which claim applies?", (("A", "Corrected"), ("B", "Old")),
+        structural, compiled, expected_context_digest=compiled["digest"])
+    pins = {case.case_id: {arm: pair[arm]["digest"]
+                           for arm in ("baseline", "inherited")}}
+    approved = pin_behavior_plan([case], pins)
+    calls = []
+
+    def run(baseline_choice, inherited_choice):
+        def adapter(wire):
+            calls.append(wire)
+            inherited = len(json.loads(wire)) == 2
+            return _behavior_wire(
+                case.case_id, inherited_choice if inherited else baseline_choice,
+                "apply", (current,))
+        return run_pinned_behavior(
+            [case], pins, {case.case_id: pair},
+            expected_plan_digest=approved, execute=adapter)
+
+    for baseline_choice, inherited_choice, bounds, valid in (
+        ("C", "A", (0, 1), (0, 1)),
+        ("B", "A", (1, 1), (1, 1)),
+        ("A", "C", (-1, 0), (1, 0)),
+        ("C", "C", (-1, 1), (0, 0)),
+    ):
+        report = run(baseline_choice, inherited_choice)
+        uncertainty = report["overall"]["answer_decision_uncertainty"]
+        assert (uncertainty["lower_delta_rate"], uncertainty["upper_delta_rate"]) == bounds
+        assert uncertainty["valid_pairs"] == int(all(valid))
+        counts = report["overall"]["metrics"]["response_valid"]
+        assert (counts["baseline_passed"], counts["inherited_passed"]) == valid
+        assert report["request_bindings"]["baseline"]["bound"] == 1
+        assert report["request_bindings"]["inherited"]["bound"] == 1
+    assert calls == [pair[arm]["serialized_messages"]
+                     for _ in range(4) for arm in ("baseline", "inherited")]
+    assert pin_behavior_plan([case], pins) == approved
+    # Offline scoring without the wire retains the explicitly chosen legacy semantics.
+    outside = _behavior_wire(case.case_id, "C", "apply", (current,))
+    offline = evaluate_behavior([case], {case.case_id: outside})
+    assert offline["results"][0]["checks"]["response_valid"] is (not explicit_scope)
