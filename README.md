@@ -1458,6 +1458,13 @@ session request, must supply `Authorization: Bearer <token>`. Missing,
 malformed, duplicate or wrong credentials are rejected before SDK
 dispatch. Invalid explicit configuration refuses startup. The server
 does not generate credentials or grant any model the ability to set one.
+Every authenticated HTTP response (including streaming, health, and SDK
+errors) adds `Cache-Control: no-store` without removing existing response
+cache/stream directives. This protects both owner and project-scoped
+responses against compliant HTTP caches. It cannot prevent a client or
+misconfigured gateway from retaining data; the trusted gateway must also
+avoid logging or caching private bodies. Unconfigured local HTTP and stdio
+remain unchanged.
 Restart with a replacement token to revoke the previous token for new
 requests (restart also terminates existing streams).
 
