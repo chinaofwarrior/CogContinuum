@@ -2331,13 +2331,13 @@ def test_frozen_narrowing_holdout_evaluation(projects):
                  stmt("If edge(?x,b), then path(?x,b)."), refs=[train_evidence])
     target_ref = reference(target)
 
-    def partition(label, bad, good, span, *, trusted):
+    def partition(label, bad, good, span, *, trusted, dependencies=()):
         challenge = put(store, p, label + "-challenge",
                         stmt(f"Assert not path({bad},b)."), kind="counterexample",
                         refs=[target_ref, span])
         literals = [f"edge({bad},b)", f"edge({good},b)", f"trusted({trusted})"]
         facts = [put(store, p, f"{label}-fact-{i}", stmt("Assert " + lit + "."),
-                     refs=[span]) for i, lit in enumerate(literals)]
+                     refs=[span, *dependencies]) for i, lit in enumerate(literals)]
         return [(target_ref, reference(challenge))], [reference(x) for x in facts], [
             f"path({good},b)"]
 
@@ -2374,6 +2374,11 @@ def test_frozen_narrowing_holdout_evaluation(projects):
     assert result["semantic_validity"] == "not_assessed"
     assert result["training_preview_digest"] == digest
     assert evaluate(vp, vr[::-1], vg) == result
+    strict = evaluate(vp, vr, vg, verify_disjoint_dependencies=True)
+    assert strict == {**result, "dependency_separation": "verified_declared_dependencies_only"}
+    assert evaluate(vp, vr[::-1], vg, verify_disjoint_dependencies=True) == strict
+    with pytest.raises(ValueError, match="must be boolean"):
+        evaluate(vp, vr, vg, verify_disjoint_dependencies=1)
     failed = evaluate(fp, fr, fg)
     assert failed["training"] == expected
     assert failed["validation"] == {**expected, "preserved": 0, "corrected": 0,
@@ -2387,6 +2392,32 @@ def test_frozen_narrowing_holdout_evaluation(projects):
     assert store.evaluate_formal_narrowing_holdout(
         q, pairs, proposal, validation_pairs=vp, validation_context_refs=vr,
         validation_preserve_literals=vg, **options) is None
+    # Disjoint selected identities are insufficient when the source is shared.
+    sp, sr, sg = partition("shared-source", "h", "i", train_evidence, trusted="i")
+    assert evaluate(sp, sr, sg)["validation"]["passed"]
+    with pytest.raises(ValueError, match="dependencies must be disjoint"):
+        evaluate(sp, sr, sg, verify_disjoint_dependencies=True)
+
+    # A distinct source URI with identical source bytes is also not independent.
+    copied = steel.register_source(p, "synthetic://training-copy", content="training")
+    copied_span = "steelprint:" + steel.add_evidence(copied["id"], "training")["id"]
+    cp, cr, cg = partition("copied-source", "j", "k", copied_span, trusted="k")
+    with pytest.raises(ValueError, match="dependencies must be disjoint"):
+        evaluate(cp, cr, cg, verify_disjoint_dependencies=True)
+
+    # Indirect cognitive evidence is checked beyond the selected rule scope.
+    bridge = put(store, p, "holdout-bridge", stmt("Assert bridge(z)."),
+                 refs=[evidence("bridge"), refs[0]])
+    ip, ir, ig = partition("indirect", "l", "m", evidence("indirect"), trusted="m",
+                           dependencies=[reference(bridge)])
+    assert evaluate(ip, ir, ig)["validation"]["passed"]
+    with pytest.raises(ValueError, match="dependencies must be disjoint"):
+        evaluate(ip, ir, ig, verify_disjoint_dependencies=True)
+
+    assert store.evaluate_formal_narrowing_holdout(
+        q, pairs, proposal, validation_pairs=vp, validation_context_refs=vr,
+        validation_preserve_literals=vg, verify_disjoint_dependencies=True,
+        **options) is None
     # Exact duplicates under new asset identities are not a separate sample.
     dp, dr, dg = partition("duplicate", "a", "c", evidence("duplicate"), trusted="c")
     with pytest.raises(ValueError, match="examples and statements must be disjoint"):
