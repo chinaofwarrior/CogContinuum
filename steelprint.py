@@ -135,13 +135,13 @@ def validate_historical_snapshot(bundle, *, expected_digest):
             or re.fullmatch(r"[0-9a-f]{64}", expected_digest) is None):
         raise ValueError("Invalid historical snapshot envelope")
     payload = bundle["payload"]
-    fields = {"schema", "memory_id", "revision", "stamp_id", "content",
+    fields = {"schema", "project_id_at_export", "memory_id", "revision", "stamp_id", "content",
               "evidence_id", "span_digest", "evidence", "claim", "stamp_digest"}
     if not isinstance(payload, dict) or set(payload) != fields:
         raise ValueError("Invalid historical snapshot fields")
     if (payload["schema"] != _HISTORICAL_SNAPSHOT_SCHEMA
             or not all(isinstance(payload[k], str) and payload[k]
-                       for k in ("memory_id", "stamp_id", "evidence_id"))
+                       for k in ("project_id_at_export", "memory_id", "stamp_id", "evidence_id"))
             or type(payload["revision"]) is not int
             or not 0 <= payload["revision"] <= 2**63 - 1
             or not isinstance(payload["content"], str)
@@ -568,6 +568,7 @@ class MemorySteelprint:
             raise ValueError("Historical stamp unavailable")
         payload = {
             "schema": _HISTORICAL_SNAPSHOT_SCHEMA,
+            "project_id_at_export": project_id,
             "memory_id": memory_id, "revision": revision, "stamp_id": stamp_id,
             "content": historical_content, "evidence_id": row["evidence_id"],
             "span_digest": row["span_content_hash"],
