@@ -994,7 +994,25 @@ def compare_bound_behavior(cases, approved_request_digests,
     return report
 
 
-def _behavior_plan_digest(cases, pins):
+def _behavior_execution_order(pins, execution_order):
+    """Freeze an explicit permutation of every approved case/arm."""
+    if execution_order is None:
+        return None
+    if (not isinstance(execution_order, (tuple, list))
+            or len(execution_order) != len(pins)):
+        raise ValueError("Invalid behavior execution order")
+    order = []
+    for item in execution_order:
+        if (not isinstance(item, (tuple, list)) or len(item) != 2
+                or not all(isinstance(part, str) for part in item)):
+            raise ValueError("Invalid behavior execution order")
+        order.append(tuple(item))
+    if set(order) != set(pins):
+        raise ValueError("Invalid behavior execution order")
+    return tuple(order)
+
+
+def _behavior_plan_digest(cases, pins, execution_order=None):
     # Canonicalize case and citation order: neither affects paired scoring.
     entries = [{
         "case_id": case.case_id,
@@ -1010,12 +1028,14 @@ def _behavior_plan_digest(cases, pins):
         "baseline": pins[case.case_id, "baseline"],
         "inherited": pins[case.case_id, "inherited"],
     } for case in sorted(cases, key=lambda item: item.case_id)]
-    wire = json.dumps(["cogcontinuum/behavior-plan/1", entries],
-                      sort_keys=True, separators=(",", ":"), allow_nan=False)
+    order = _behavior_execution_order(pins, execution_order)
+    payload = (["cogcontinuum/behavior-plan/1", entries] if order is None
+               else ["cogcontinuum/behavior-plan/2", entries, order])
+    wire = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(wire.encode("utf-8")).hexdigest()
 
 
-def pin_behavior_plan(cases, approved_request_digests):
+def pin_behavior_plan(cases, approved_request_digests, *, execution_order=None):
     """Commit to the local oracle, scheduled scope and both request arms.
 
     Keep this digest in trusted private storage before model execution.
@@ -1024,22 +1044,23 @@ def pin_behavior_plan(cases, approved_request_digests):
     No persistence, transmission or model invocation occurs.
     """
     cases, pins = _approved_behavior_pins(cases, approved_request_digests)
-    return _behavior_plan_digest(cases, pins)
+    return _behavior_plan_digest(cases, pins, execution_order)
 
 
-def _verify_behavior_plan(cases, approved_request_digests, expected_plan_digest):
+def _verify_behavior_plan(cases, approved_request_digests, expected_plan_digest,
+                          execution_order=None):
     if (not isinstance(expected_plan_digest, str)
             or re.fullmatch(r"[0-9a-f]{64}", expected_plan_digest) is None):
         raise ValueError("Invalid approved behavior plan digest")
     cases, pins = _approved_behavior_pins(cases, approved_request_digests)
-    if _behavior_plan_digest(cases, pins) != expected_plan_digest:
+    if _behavior_plan_digest(cases, pins, execution_order) != expected_plan_digest:
         raise ValueError("Behavior plan does not match approved digest")
     return cases, pins
 
 
 def compare_pinned_behavior(cases, approved_request_digests,
                             baseline_observations, inherited_observations, *,
-                            expected_plan_digest):
+                            expected_plan_digest, execution_order=None):
     """Require a previously pinned experimental plan before scoring.
 
     Reject changes to the oracle or scheduled scope, even when the request
@@ -1047,7 +1068,7 @@ def compare_pinned_behavior(cases, approved_request_digests,
     independently of the observations. Return only aggregate diagnostics.
     """
     cases, pins = _verify_behavior_plan(cases, approved_request_digests,
-                                        expected_plan_digest)
+                                        expected_plan_digest, execution_order)
     # Reuse the validated, detached request pins rather than the caller's
     # mutable mapping when collecting responses.
     frozen_pins = {
@@ -1062,7 +1083,7 @@ def compare_pinned_behavior(cases, approved_request_digests,
 
 
 def run_pinned_behavior(cases, approved_request_digests, prepared_pairs, *,
-                        expected_plan_digest, execute):
+                        expected_plan_digest, execute, execution_order=None):
     """Run a frozen paired plan through an explicitly supplied host adapter.
 
     The host must approve every exact request for disclosure and ensure
@@ -1071,8 +1092,14 @@ def run_pinned_behavior(cases, approved_request_digests, prepared_pairs, *,
     No default adapter, credentials, network client, retry or persistence
     is provided. Adapter failures are counted without exposing exceptions.
     """
-    cases, pins = _verify_behavior_plan(cases, approved_request_digests,
-                                        expected_plan_digest)
+    # Detach the order before verifying the digest or invoking the adapter.
+    cases, pins = _approved_behavior_pins(cases, approved_request_digests)
+    order = _behavior_execution_order(pins, execution_order)
+    frozen_approval = {case.case_id: {arm: pins[case.case_id, arm]
+                                      for arm in ("baseline", "inherited")}
+                       for case in cases}
+    cases, pins = _verify_behavior_plan(cases, frozen_approval,
+                                        expected_plan_digest, order)
     ids = {case.case_id for case in cases}
     if (not callable(execute) or not isinstance(prepared_pairs, dict)
             or set(prepared_pairs) != ids):
@@ -1138,6 +1165,10 @@ def run_pinned_behavior(cases, approved_request_digests, prepared_pairs, *,
     except (KeyError, TypeError, ValueError, RecursionError, OverflowError):
         raise ValueError("Prepared behavior request failed preflight") from None
 
+    if order is not None:
+        by_identity = {(item[0], item[1]): item for item in scheduled}
+        scheduled = [by_identity[key] for key in order]
+
     observations = {"baseline": {}, "inherited": {}}
     counts = {arm: {"returned": 0, "adapter_failed": 0}
               for arm in observations}
@@ -1159,6 +1190,8 @@ def run_pinned_behavior(cases, approved_request_digests, prepared_pairs, *,
         observations["baseline"], observations["inherited"])
     report["scope"] = "local_host_adapter_paired_behavior_only"
     report["adapter_calls"] = counts
+    if order is not None:
+        report["execution_order"] = "explicit_plan_pinned"
     return report
 
 

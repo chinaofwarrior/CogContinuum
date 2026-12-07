@@ -1121,3 +1121,69 @@ def test_executed_replay_scores_actual_offered_choices(migrated, explicit_scope)
     outside = _behavior_wire(case.case_id, "C", "apply", (current,))
     offline = evaluate_behavior([case], {case.case_id: outside})
     assert offline["results"][0]["checks"]["response_valid"] is (not explicit_scope)
+
+
+def test_explicit_replay_order_is_pinned_and_detached(migrated):
+    from memory_server.cognitive_replay import (
+        BehaviorCase, compare_pinned_behavior, pin_behavior_plan,
+        prepare_behavior_pair, run_pinned_behavior,
+    )
+    from memory_server.context_compiler import compile_context
+
+    store, project, rule, _, current, conflict = migrated
+    compiled = compile_context(store, project, "target")
+    cases, pairs = [], {}
+    for key in ("first", "second"):
+        case = BehaviorCase(key, "application", "A", "apply", (current,))
+        structural = ReplayCase(key, "target", (rule,), (current,), (conflict,))
+        pairs[key] = prepare_behavior_pair(
+            case, "Which claim applies?", (("A", "Corrected"), ("B", "Old")),
+            structural, compiled, expected_context_digest=compiled["digest"])
+        cases.append(case)
+    pins = {key: {arm: pair[arm]["digest"] for arm in ("baseline", "inherited")}
+            for key, pair in pairs.items()}
+    order = [("second", "inherited"), ("second", "baseline"),
+             ("first", "baseline"), ("first", "inherited")]
+    approved = pin_behavior_plan(cases, pins, execution_order=order)
+    assert approved != pin_behavior_plan(cases, pins)
+    assert approved == pin_behavior_plan(cases[::-1], pins, execution_order=tuple(order))
+    assert approved != pin_behavior_plan(cases, pins, execution_order=order[::-1])
+    calls = []
+
+    def run(candidate_order, adapter=calls.append):
+        return run_pinned_behavior(cases, pins, pairs, expected_plan_digest=approved,
+                                   execute=adapter, execution_order=candidate_order)
+
+    for bad in (order[:-1], order[:-1] + [order[0]],
+                order[:-1] + [("foreign", "inherited")],
+                order[:-1] + [("first", "other")], "invalid"):
+        with pytest.raises(ValueError, match="Invalid behavior execution order"):
+            run(bad)
+    for changed in (None, order[::-1]):
+        with pytest.raises(ValueError, match="plan does not match"):
+            run(changed)
+    assert calls == []
+    with pytest.raises(ValueError, match="plan does not match"):
+        compare_pinned_behavior(cases, pins, {}, {}, expected_plan_digest=approved)
+    assert compare_pinned_behavior(
+        cases, pins, {}, {}, expected_plan_digest=approved,
+        execution_order=order)["overall"]["cases"] == 2
+
+    expected = [pairs[key][arm]["serialized_messages"] for key, arm in order]
+
+    def adapter(wire):
+        calls.append(wire)
+        order.clear()
+        messages = json.loads(wire)
+        key = json.loads(messages[-1]["content"])["case_id"]
+        inherited = len(messages) == 2
+        return _behavior_wire(key, "A" if inherited else "B", "apply",
+                              (current,) if inherited else ())
+
+    report = run(order, adapter)
+    assert calls == expected
+    assert report["execution_order"] == "explicit_plan_pinned"
+    assert report["overall"]["answer_decision_uncertainty"]["lower_delta_rate"] == 1
+    assert report["overall"]["answer_decision_uncertainty"]["upper_delta_rate"] == 1
+    assert report["request_bindings"]["baseline"]["bound"] == 2
+    assert report["request_bindings"]["inherited"]["bound"] == 2
