@@ -4,7 +4,7 @@ This evaluates the actual context compiler, not model reasoning or behavior.
 It makes no model calls, grants no permissions and performs no transfers.
 The trusted caller must already be authorized to read the selected project.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import re
@@ -1081,6 +1081,7 @@ def run_pinned_behavior(cases, approved_request_digests, prepared_pairs, *,
     # Validate and detach every request before the first adapter invocation.
     # A malformed later pair must never cause partial disclosure of an earlier one.
     scheduled = []
+    scoring_cases = {}
     try:
         for case in sorted(cases, key=lambda item: item.case_id):
             key = case.case_id
@@ -1121,6 +1122,10 @@ def run_pinned_behavior(cases, approved_request_digests, prepared_pairs, *,
                     or prompt != _behavior_question_prompt(
                         case, prompt.get("question"), prompt.get("options"))):
                 raise ValueError("Invalid question contract")
+            # Even legacy oracles without explicit offered_choices have an
+            # exact option set in the approved request. Use it for dispatch
+            # scoring, without changing the original plan digest or offline API.
+            scoring_cases[key] = replace(case, offered_choices=tuple(sorted(prompt["options"])))
             context_message = messages["inherited"][0]
             # The compiler supports either raw JSON or a canonical one-message
             # envelope. Bind the claimed context digest to the actual wire.
@@ -1147,9 +1152,11 @@ def run_pinned_behavior(cases, approved_request_digests, prepared_pairs, *,
         observations[arm][key] = {"request_digest": request_digest, "response": raw}
 
     frozen_pins = {key: {arm: pins[key, arm] for arm in observations} for key in ids}
-    report = compare_pinned_behavior(cases, frozen_pins,
-                                    observations["baseline"], observations["inherited"],
-                                    expected_plan_digest=expected_plan_digest)
+    # The original oracle and request pins were verified before dispatch.
+    # The effective choice scope is derived solely from those pinned wires.
+    report = compare_bound_behavior(
+        tuple(scoring_cases[case.case_id] for case in cases), frozen_pins,
+        observations["baseline"], observations["inherited"])
     report["scope"] = "local_host_adapter_paired_behavior_only"
     report["adapter_calls"] = counts
     return report
