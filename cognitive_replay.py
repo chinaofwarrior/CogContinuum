@@ -1016,6 +1016,16 @@ def pin_behavior_plan(cases, approved_request_digests):
     return _behavior_plan_digest(cases, pins)
 
 
+def _verify_behavior_plan(cases, approved_request_digests, expected_plan_digest):
+    if (not isinstance(expected_plan_digest, str)
+            or re.fullmatch(r"[0-9a-f]{64}", expected_plan_digest) is None):
+        raise ValueError("Invalid approved behavior plan digest")
+    cases, pins = _approved_behavior_pins(cases, approved_request_digests)
+    if _behavior_plan_digest(cases, pins) != expected_plan_digest:
+        raise ValueError("Behavior plan does not match approved digest")
+    return cases, pins
+
+
 def compare_pinned_behavior(cases, approved_request_digests,
                             baseline_observations, inherited_observations, *,
                             expected_plan_digest):
@@ -1025,12 +1035,8 @@ def compare_pinned_behavior(cases, approved_request_digests,
     digests still match. The caller must retain the original plan digest
     independently of the observations. Return only aggregate diagnostics.
     """
-    if (not isinstance(expected_plan_digest, str)
-            or re.fullmatch(r"[0-9a-f]{64}", expected_plan_digest) is None):
-        raise ValueError("Invalid approved behavior plan digest")
-    cases, pins = _approved_behavior_pins(cases, approved_request_digests)
-    if _behavior_plan_digest(cases, pins) != expected_plan_digest:
-        raise ValueError("Behavior plan does not match approved digest")
+    cases, pins = _verify_behavior_plan(cases, approved_request_digests,
+                                        expected_plan_digest)
     # Reuse the validated, detached request pins rather than the caller's
     # mutable mapping when collecting responses.
     frozen_pins = {
@@ -1041,6 +1047,86 @@ def compare_pinned_behavior(cases, approved_request_digests,
     report = compare_bound_behavior(cases, frozen_pins,
                                     baseline_observations, inherited_observations)
     report["scope"] = "local_plan_pinned_paired_behavior_only"
+    return report
+
+
+def run_pinned_behavior(cases, approved_request_digests, prepared_pairs, *,
+                        expected_plan_digest, execute):
+    """Run a frozen paired plan through an explicitly supplied host adapter.
+
+    The host must approve every exact request for disclosure and ensure
+    equivalent independent sessions. The adapter receives only the frozen
+    serialized messages, not the oracle, and returns raw response text.
+    No default adapter, credentials, network client, retry or persistence
+    is provided. Adapter failures are counted without exposing exceptions.
+    """
+    cases, pins = _verify_behavior_plan(cases, approved_request_digests,
+                                        expected_plan_digest)
+    ids = {case.case_id for case in cases}
+    if (not callable(execute) or not isinstance(prepared_pairs, dict)
+            or set(prepared_pairs) != ids):
+        raise ValueError("Invalid prepared behavior execution scope")
+
+    # Validate and detach every request before the first adapter invocation.
+    # A malformed later pair must never cause partial disclosure of an earlier one.
+    scheduled = []
+    try:
+        for case in sorted(cases, key=lambda item: item.case_id):
+            key = case.case_id
+            pair = prepared_pairs[key]
+            if (not isinstance(pair, dict)
+                    or set(pair) != {"scope", "case_id", "context_digest", "baseline", "inherited"}
+                    or pair["scope"] != "local_prepared_paired_behavior_only"
+                    or pair["case_id"] != key
+                    or not isinstance(pair["context_digest"], str)
+                    or re.fullmatch(r"[0-9a-f]{64}", pair["context_digest"]) is None):
+                raise ValueError("Invalid pair")
+            messages = {}
+            for arm, length in (("baseline", 1), ("inherited", 2)):
+                request = pair[arm]
+                if not isinstance(request, dict) or set(request) != {"serialized_messages", "digest"}:
+                    raise ValueError("Invalid request")
+                wire = request["serialized_messages"]
+                digest = pins[key, arm]
+                if (not isinstance(wire, str) or request["digest"] != digest
+                        or hashlib.sha256(wire.encode("utf-8")).hexdigest() != digest):
+                    raise ValueError("Unapproved request")
+                decoded = _strict_json(wire)
+                if (not isinstance(decoded, list) or len(decoded) != length
+                        or not all(isinstance(msg, dict)
+                                   and set(msg) == {"role", "content"}
+                                   and msg["role"] == "user"
+                                   and isinstance(msg["content"], str) for msg in decoded)):
+                    raise ValueError("Invalid message envelope")
+                messages[arm] = decoded
+                scheduled.append((key, arm, digest, wire))
+            if messages["baseline"] != messages["inherited"][-1:]:
+                raise ValueError("Unequal paired questions")
+            prompt = _strict_json(messages["baseline"][0]["content"])
+            if not isinstance(prompt, dict) or prompt.get("case_id") != key:
+                raise ValueError("Incorrect case")
+    except (KeyError, TypeError, ValueError, RecursionError, OverflowError):
+        raise ValueError("Prepared behavior request failed preflight") from None
+
+    observations = {"baseline": {}, "inherited": {}}
+    counts = {arm: {"returned": 0, "adapter_failed": 0}
+              for arm in observations}
+    for key, arm, digest, wire in scheduled:
+        try:
+            raw = execute(wire)
+        except Exception:
+            # Never echo provider errors, which may include private requests.
+            counts[arm]["adapter_failed"] += 1
+            continue
+        counts[arm]["returned"] += 1
+        observations[arm][key] = {"request_digest": digest, "response": raw}
+
+    frozen_pins = {key: {arm: pins[key, arm] for arm in observations} for key in ids}
+    report = compare_pinned_behavior(cases, frozen_pins,
+                                    observations["baseline"], observations["inherited"],
+                                    expected_plan_digest=expected_plan_digest)
+    report["scope"] = "local_host_adapter_paired_behavior_only"
+    report["adapter_calls"] = counts
     return report
 
 
