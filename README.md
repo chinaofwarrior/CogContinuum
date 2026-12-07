@@ -526,6 +526,27 @@ verify full provenance; earlier hash formats report legacy digests only.
 Missing, foreign or active stamps are unresolved. This is a prerequisite for
 future explicitly authorized history migration, not a Passport history export.
 Historical bodies are not automatically retained.
+A trusted local host can explicitly prepare and export a single detached
+historical Steelprint snapshot using
+`prepare_historical_snapshot(project_id, memory_id, revision, stamp_id,
+historical_content=body, disclose_evidence=True)` and then
+`export_historical_snapshot(..., expected_digest=preview["digest"])`
+with the same selection and disclosure arguments. Preparation returns only
+a digest and scope. Export rechecks the inactive stamp, exact historical
+body and current evidence in one selected row; the host must explicitly
+approve the digest. The exported bundle includes the current project ID,
+memory/stamp identity, supplied historical body, claim, and the selected
+evidence quotation and exact location/source identity. It excludes other
+memory versions, source text, trust scores and unrelated evidence.
+`validate_historical_snapshot(bundle, expected_digest=trusted_digest)`
+checks the detached envelope and original full-provenance stamp without
+accessing the originating database. Legacy stamps remain auditable but
+cannot be promoted to full-provenance snapshots. Neither the envelope nor
+its text is persisted by these APIs; a host that saves or transfers it
+must obtain separate authorization. The unkeyed digest and project ID at
+export do not authenticate origin or historical project membership, and
+semantic validity remains unassessed. This is a local-host building block,
+not a Passport import, a public HTTP endpoint, or an active stamp.
 Passport versions that omit coordinates still do not export them. Local coordinates are
 validated for every explicitly selected evidence export and on reuse of an
 existing span during import, even for older envelopes. A damaged local
