@@ -1258,10 +1258,18 @@ Export and import reject that contradictory envelope; omitted evidence remains
 allowed and legacy receipts cannot authenticate locations. If a destination already holds an archived receipt, a later V4 import of
 explicitly selected evidence also checks that receipt's commitments before
 committing the transaction. This check is confined to the destination project,
-and a contradictory import rolls back. The reverse order (receipt after local
-evidence) and older evidence envelopes remain subject to the explicit
-current-evidence diagnostic: absence of a location may mean it was not
-disclosed. Subsequent local evidence drift is also diagnostic. None of these
+and a contradictory import rolls back. New V4 imports also record a local
+digest-only commitment to each explicitly disclosed full evidence identity,
+in the same transaction as the evidence. A later receipt import checks
+these commitments against the current evidence and the receipt; it rejects
+contradictions without granting local review authority. Existing evidence
+without a recorded V4 commitment (including older envelopes and V4 imports
+before this change) remains subject to the explicit current-evidence
+diagnostic; full disclosure is never inferred. A matching explicit V4
+reimport can establish the commitment. Commitments follow project/span
+deletion through foreign keys and do not store another copy of evidence
+text or locations. Subsequent local evidence drift remains diagnostic
+outside the import transaction. None of these
 checks conveys local review authorization.
 
 ### Optional referenced evidence (Passport v2)
