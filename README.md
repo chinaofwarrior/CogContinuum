@@ -865,6 +865,33 @@ transactional reviewed writer with a fresh preview. The legacy automatic
 ground-counterexample adoption API is unchanged. No network calls, new
 storage, evidence discovery or remote tool endpoint are introduced.
 
+For a separate selected-instance evaluation, the local host can freeze one
+candidate's `proposed_statements` and `proposal.preview_digest` before
+collecting validation examples. Call `evaluate_formal_narrowing_holdout`
+with the original training pairs, context references and preserved literals,
+the frozen proposal and training preview digest, and explicit validation
+pairs, context references and preserved literals. Both partitions share
+one exact current target and otherwise must have disjoint selected asset
+identities, formal statements and challenged/preserved example symbols.
+The same transaction rechecks the original training preview and strict
+local review dependencies, then evaluates the fixed rule without searching
+or ranking on the validation partition. The report counts corrected
+counterexamples (the challenged conclusion disappears and its opposite
+remains), preserved direct target proofs and introduced conflicts. A
+failed validation is reported as such; no candidate is automatically
+adopted and no validation preview authorizes a write.
+
+This is a bounded local holdout check for single-variable rules with one
+or two added unary guards. The training preview digest commits to the
+formal preview, not the time of candidate selection or the host's positive
+example labels. Disjoint selected assets and statements do not establish
+independent data collection, source independence, absence of indirect
+information leakage, representative sampling or semantic correctness.
+The host must keep validation material withheld during hypothesis selection,
+and must not tune on a failed holdout and then reuse it as independent
+evidence. The returned metrics do not disclose evidence bodies or issue
+a new write authorization.
+
 The deterministic forward closure derives only consequences of selected
 rules. If both a symbol and its explicit negation are derived, the result
 is `formal_conflict` with the symbol and exact revision identities of one
