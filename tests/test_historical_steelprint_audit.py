@@ -223,6 +223,60 @@ def test_passport_detached_history_archive(tmp_path):
         assert dest.conn.execute("SELECT COUNT(*) FROM memory_steelprints").fetchone()[0] == 0
         assert dest.conn.execute("SELECT COUNT(*) FROM evidence_spans").fetchone()[0] == 0
 
+        # History enters model context only by exact, explicit selection.
+        import json
+        from memory_server.context_compiler import compile_context, ContextBudgetError
+        from memory_server.cognitive_replay import ReplayCase, evaluate_replay
+        expected = {
+            "snapshot_digest": key, "revision": rev, "content": body,
+            "claim": ["subject", "relation", "object", "supports"],
+            "scope": "detached_history_not_active",
+            "integrity": "verified_full_provenance", "semantic_validity": "not_assessed",
+        }
+        plain = compile_context(store, q, "synthetic", candidate_limit=0)
+        assert body not in plain["serialized_context"]
+        before_context = tuple(dest.conn.iterdump())
+        with pytest.raises(ValueError, match="disclosure"):
+            compile_context(store, q, "synthetic", historical_digests=[key])
+        with pytest.raises(ValueError, match="duplicate"):
+            compile_context(store, q, "synthetic", historical_digests=[key, key],
+                            disclose_history=True)
+        with pytest.raises(ValueError, match="unavailable"):
+            compile_context(store, other, "synthetic", historical_digests=[key],
+                            disclose_history=True)
+        for fmt in ("json", "chat_messages"):
+            kwargs = dict(candidate_limit=0, historical_digests=[key],
+                          disclose_history=True, output_format=fmt)
+            compiled = compile_context(store, q, "synthetic", **kwargs)
+            data = json.loads(compiled["serialized_context"])
+            if fmt == "chat_messages":
+                assert data[0]["role"] == "user"
+                data = json.loads(data[0]["content"])
+            assert data["historical_snapshots"] == [expected]
+            assert not data["context"] and not data["constraints"]
+            assert data["history_base_schema"] == "cogcontinuum/context/1"
+            assert data["schema"] == "cogcontinuum/context/6"
+            assert "Synthetic quotation" not in compiled["serialized_context"]
+            assert "synthetic://history" not in compiled["serialized_context"]
+            assert compile_context(store, q, "synthetic", max_bytes=compiled["bytes"],
+                                   **kwargs) == compiled
+            with pytest.raises(ContextBudgetError):
+                compile_context(store, q, "synthetic", max_bytes=compiled["bytes"] - 1,
+                                **kwargs)
+            case = ReplayCase("historical-" + fmt, "synthetic", (), (), (),
+                              candidate_limit=0, output_format=fmt,
+                              historical_digests=(key,), historical_snapshots=(expected,))
+            report = evaluate_replay(store, q, [case])
+            assert report["passed"] == 1 and report["results"][0]["checks"]["historical_projection_exact"]
+            wrong = dict(expected, content="Wrong synthetic content.")
+            wrong_case = ReplayCase("wrong-" + fmt, "synthetic", (), (), (),
+                                    candidate_limit=0, output_format=fmt,
+                                    historical_digests=(key,), historical_snapshots=(wrong,))
+            assert evaluate_replay(store, q, [wrong_case])["failed"] == 1
+            assert body not in str(report)
+        assert tuple(dest.conn.iterdump()) == before_context
+        assert not dest.conn.in_transaction
+
         # An existing damaged archive cannot be overwritten by an import.
         with dest.conn:
             dest.conn.execute("UPDATE cognitive_imported_steelprints SET payload='{}' "
@@ -230,6 +284,9 @@ def test_passport_detached_history_archive(tmp_path):
         before = tuple(dest.conn.iterdump())
         with pytest.raises(CognitiveIntegrityError, match="archive integrity"):
             recall_imported_historical_snapshot(store, q, key, disclose=True)
+        with pytest.raises(CognitiveIntegrityError, match="archive integrity"):
+            compile_context(store, q, "synthetic", historical_digests=[key],
+                            disclose_history=True)
         with pytest.raises(ValueError, match="historical snapshot conflict"):
             import_passport(store, q, bundle, expected_digest=bundle["digest"])
         assert tuple(dest.conn.iterdump()) == before  # includes rollback of new cognitive asset
