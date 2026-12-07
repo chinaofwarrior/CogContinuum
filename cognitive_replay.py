@@ -42,6 +42,9 @@ class ReplayCase:
     # Opt-in context/5: explicit premise references and independent report.
     formal_refs: tuple | None = None
     formal_report: dict | None = None
+    # Explicit history selection and independently authored wire projection.
+    historical_digests: tuple | None = None
+    historical_snapshots: tuple | None = None
 
 
 def _identity(asset):
@@ -285,6 +288,8 @@ def _projection_checks(data, result, case, assets, notices):
     # Independent allowlists: valid digests cannot authorize extra fields.
     keys = _CONTEXT_KEYS | ({"base_schema", "formal_assessment"}
                             if case.formal_refs is not None else set())
+    if case.historical_digests is not None:
+        keys |= {"history_base_schema", "historical_snapshots"}
     envelope = (
         set(data) == keys
         and set(result) == {"format", "serialized_context", "bytes", "digest",
@@ -347,6 +352,23 @@ def _projection_checks(data, result, case, assets, notices):
         checks.update(_network_checks(assets, case))
     if case.formal_refs is not None:
         checks.update(_formal_projection_checks(data, case))
+    if case.historical_digests is not None:
+        history = data["historical_snapshots"]
+        checks["historical_projection_exact"] = (
+            isinstance(history, list)
+            and all(isinstance(h, dict) for h in history)
+            and tuple(h.get("snapshot_digest") for h in history) == case.historical_digests
+            and all(set(h) == {"snapshot_digest", "revision", "content", "claim",
+                               "scope", "integrity", "semantic_validity"}
+                    and type(h["revision"]) is int and h["revision"] >= 0
+                    and isinstance(h["content"], str)
+                    and isinstance(h["claim"], list) and len(h["claim"]) == 4
+                    and all(isinstance(v, str) for v in h["claim"])
+                    and h["scope"] == "detached_history_not_active"
+                    and h["integrity"] == "verified_full_provenance"
+                    and h["semantic_validity"] == "not_assessed" for h in history)
+            and json.dumps(history, sort_keys=True, allow_nan=False)
+            == json.dumps(case.historical_snapshots, sort_keys=True, allow_nan=False))
     return checks
 
 
@@ -395,6 +417,8 @@ def _evaluate_case(store, project_id, case):
         kwargs["include_review"] = True
     if case.formal_refs is not None:
         kwargs["formal_refs"] = case.formal_refs
+    if case.historical_digests is not None:
+        kwargs.update(historical_digests=case.historical_digests, disclose_history=True)
     try:
         result = compile_context(store, project_id, case.task, **kwargs)
     except (ContextBudgetError, CognitiveIntegrityError) as exc:
@@ -473,9 +497,14 @@ def _evaluate_compiled(result, case):
                    "cogcontinuum/context/3" if case.network_depth is not None else
                    "cogcontinuum/context/2" if case.dependencies is not None else
                    "cogcontinuum/context/1")
-    schema_valid = (data["schema"] == base_schema if case.formal_refs is None else
-                    data["schema"] == "cogcontinuum/context/5"
-                    and data["base_schema"] == base_schema)
+    schema = data["schema"]
+    history_schema_valid = True
+    if case.historical_digests is not None:
+        history_schema_valid = schema == "cogcontinuum/context/6"
+        schema = data["history_base_schema"]
+    schema_valid = history_schema_valid and (
+        schema == base_schema if case.formal_refs is None else
+        schema == "cogcontinuum/context/5" and data["base_schema"] == base_schema)
     checks = {
         "constraints_exact": observed_required == expected_required,
         "context_exact": observed_optional == expected_optional,
@@ -519,6 +548,15 @@ def evaluate_replay(store, project_id, cases):
            or (c.dependencies is not None and not isinstance(c.dependencies, tuple))
            or type(c.include_review) is not bool
            or ((c.formal_refs is None) != (c.formal_report is None))
+           or ((c.historical_digests is None) != (c.historical_snapshots is None))
+           or (c.historical_digests is not None and (
+               not isinstance(c.historical_digests, tuple)
+               or not 1 <= len(c.historical_digests) <= 16
+               or any(not isinstance(d, str) or re.fullmatch(r"[0-9a-f]{64}", d) is None
+                      for d in c.historical_digests)
+               or len(set(c.historical_digests)) != len(c.historical_digests)
+               or not isinstance(c.historical_snapshots, tuple)
+               or len(c.historical_snapshots) != len(c.historical_digests)))
            or (c.include_review and c.network_depth is None)
            or (c.network_depth is None and c.networks is not None)
            or (c.network_depth is not None and (type(c.network_depth) is not int
