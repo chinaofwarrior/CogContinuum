@@ -2377,6 +2377,51 @@ def test_frozen_narrowing_holdout_evaluation(projects):
     strict = evaluate(vp, vr, vg, verify_disjoint_dependencies=True)
     assert strict == {**result, "dependency_separation": "verified_declared_dependencies_only"}
     assert evaluate(vp, vr[::-1], vg, verify_disjoint_dependencies=True) == strict
+
+    # The host-retained plan binds labels, exact partitions and strict policy,
+    # not just the original formal preview. Canonical ordering is immaterial.
+    from memory_server.cognitive_store import formal_narrowing_holdout_commitment
+
+    def commitment(**overrides):
+        plan = dict(project_id=p, training_pairs=pairs, proposed_statements=proposal,
+                    validation_pairs=vp, validation_context_refs=vr,
+                    validation_preserve_literals=vg,
+                    verify_disjoint_dependencies=True, **options)
+        return formal_narrowing_holdout_commitment(**{**plan, **overrides})
+
+    frozen = commitment()
+    assert len(frozen) == 64
+    assert frozen == commitment(training_context_refs=refs[::-1],
+                                validation_context_refs=vr[::-1])
+    assert frozen != commitment(project_id=q)
+    assert frozen != commitment(training_preserve_literals=["path(z,b)"])
+    assert frozen != commitment(validation_preserve_literals=["path(z,b)"])
+    assert frozen != commitment(verify_disjoint_dependencies=False)
+    assert frozen != commitment(proposed_statements={
+        target_ref: stmt("If edge(?x,b) and safe(?x), then path(?x,b).")})
+    committed = evaluate(vp, vr[::-1], vg, verify_disjoint_dependencies=True,
+                         expected_plan_digest=frozen)
+    assert committed == {**strict, "plan_commitment": "matched_host_supplied_digest"}
+    for changed in (
+            {"training_preserve_literals": ["path(z,b)"]},
+            {"verify_disjoint_dependencies": False},
+            {"training_preview_digest": "0" * 64}):
+        with pytest.raises(ValueError, match="Holdout plan digest mismatch"):
+            evaluate(vp, vr, vg, **{"verify_disjoint_dependencies": True,
+                                   "expected_plan_digest": frozen, **changed})
+    with pytest.raises(ValueError, match="Holdout plan digest mismatch"):
+        evaluate(fp, fr, fg, verify_disjoint_dependencies=True, expected_plan_digest=frozen)
+    with pytest.raises(ValueError, match="Holdout plan digest mismatch"):
+        evaluate(vp, vr, ["path(z,b)"], verify_disjoint_dependencies=True,
+                 expected_plan_digest=frozen)
+    with pytest.raises(ValueError, match="Exact holdout plan digest required"):
+        evaluate(vp, vr, vg, expected_plan_digest="invalid")
+    with pytest.raises(ValueError, match="Holdout plan digest mismatch"):
+        store.evaluate_formal_narrowing_holdout(
+            q, pairs, proposal, validation_pairs=vp, validation_context_refs=vr,
+            validation_preserve_literals=vg, verify_disjoint_dependencies=True,
+            expected_plan_digest=frozen, **options)
+
     with pytest.raises(ValueError, match="must be boolean"):
         evaluate(vp, vr, vg, verify_disjoint_dependencies=1)
     failed = evaluate(fp, fr, fg)
