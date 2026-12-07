@@ -847,8 +847,19 @@ derive its opposite. Missing guard support does not mean explicit negation.
 The original head and all original premises are kept. At most eight
 distinct guard hypotheses are compared through the existing counterfactual
 preview engine, including all residual conflicts and lost consequences.
-Overflow is rejected, not silently truncated. The result is an unranked
-research report, not proof of a general law or a write authorization. The
+Overflow is rejected, not silently truncated. With explicit `max_guards=2`,
+the same API also evaluates pairs of signed unary guards. Both guards must
+be asserted for every preserved binding; neither may have its opposite
+derived there. Each guard alone must still cover at least one challenged
+binding, but their challenged coverage sets must have empty intersection.
+Indirect support counts as coverage. This excludes redundant pairs, keeps
+all original premises, respects the sixteen-premise and eight-candidate
+limits, and uses the same full selected-network comparison. The `guard`
+label joins the two literals with ` and `; the canonical proposed statement
+is authoritative. Default `max_guards=1` retains the previous behavior.
+The result is an unranked research report, not proof of a general law or a
+write authorization. These are observed-instance hypotheses, not held-out
+validation; absent guard support is not a negative fact. The
 host must independently review any selected candidate and use the existing
 transactional reviewed writer with a fresh preview. The legacy automatic
 ground-counterexample adoption API is unchanged. No network calls, new

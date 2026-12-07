@@ -1144,14 +1144,19 @@ class CognitiveStore:
             return result
 
     def generate_formal_narrowing_candidates(self, project_id, pairs, *, context_refs=(),
-                                             preserve_literals, verify_local_reviews=False):
-        """Hypothesize unary guards from explicitly selected ground context.
+                                             preserve_literals, verify_local_reviews=False,
+                                             max_guards=1):
+        """Hypothesize minimal unary guard conjunctions from selected ground context.
 
         One single-variable target and its witnessed counterexamples are
         compared against caller-selected nonconflicting observed conclusions.
         Absence of a guard is not negation. No semantic truth, selection,
         approval, persistence or new evidence disclosure is implied.
+        The default retains single guards; explicit max_guards=2 also tests
+        irreducible pairs that jointly exclude all witnessed counterexamples.
         """
+        if type(max_guards) is not int or max_guards not in (1, 2):
+            raise ValueError("max_guards must be 1 or 2")
         if type(verify_local_reviews) is not bool:
             raise ValueError("verify_local_reviews must be boolean")
         pairs = _joint_review_pairs(pairs)
@@ -1241,21 +1246,42 @@ class CognitiveStore:
                 predicate, args = _literal_parts(fact[1])
                 if len(args) == 1 and predicate.lstrip("!") != head.lstrip("!"):
                     observations.setdefault(predicate, set()).add(args[0])
-            hypotheses = []
+            eligible = []
             for predicate, values in sorted(observations.items()):
                 guard = f"{predicate}({variable})"
-                if guard in premises or not good <= values or bad & values:
-                    continue
-                # Also reject guards derived indirectly for a counterexample.
-                if any(f"{predicate}({value})" in derived for value in bad):
+                if guard in premises or not good <= values:
                     continue
                 opposite = predicate[1:] if predicate.startswith("!") else "!" + predicate
                 if any(f"{opposite}({value})" in derived for value in good):
                     continue
+                # Count indirect support as well as asserted facts. A
+                # conflicted bad binding still supports the signed guard.
+                covered_bad = {value for value in bad
+                               if f"{predicate}({value})" in derived}
+                eligible.append((guard, covered_bad))
+
+            hypotheses = []
+
+            def add_hypothesis(guards):
                 statement = "logic:" + canonical({
-                    "if": sorted((*premises, guard)), "then": conclusion, "vars": [name]})
+                    "if": sorted((*premises, *guards)), "then": conclusion, "vars": [name]})
                 if _formal_rule(statement, allow_variables=True) is not None:
-                    hypotheses.append((guard, {target_ref: statement}))
+                    hypotheses.append((" and ".join(guards), {target_ref: statement}))
+
+            for guard, covered_bad in eligible:
+                if not covered_bad:
+                    add_hypothesis((guard,))
+            if max_guards == 2 and len(premises) <= 14:
+                # Each member must be insufficient alone. Their intersection
+                # must be empty, so neither condition is redundant for the
+                # observed counterexamples. All preserve bindings support both.
+                for i, (left, left_bad) in enumerate(eligible):
+                    if not left_bad:
+                        continue
+                    for right, right_bad in eligible[i + 1:]:
+                        if right_bad and not left_bad & right_bad:
+                            add_hypothesis((left, right))
+            hypotheses.sort(key=lambda item: item[0])
             if len(hypotheses) > 8:
                 raise ValueError("More than eight narrowing candidates; narrow explicit context")
             alternatives = self._compare_formal_candidates_snapshot(

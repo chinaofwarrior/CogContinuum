@@ -2235,3 +2235,79 @@ def test_generate_witnessed_unary_narrowing_candidates(projects):
             p, pairs, context_refs=refs, preserve_literals=["path(?x,b)"])
     assert passport(store, p, asset_ids=ids) == before
     assert not store.db.conn.in_transaction
+
+
+def test_generate_irreducible_guard_conjunctions(projects):
+    from memory_server.cognitive_store import propose_formal_statement
+    from memory_server.steelprint import MemorySteelprint
+
+    store, p, q = projects
+    steel = MemorySteelprint(store.db)
+    source = steel.register_source(p, "synthetic://conjunction", content="Synthetic")
+    evidence = "steelprint:" + steel.add_evidence(source["id"], "Synthetic")["id"]
+
+    def stmt(text):
+        return propose_formal_statement(text)["statement"]
+
+    target = put(store, p, "rule", stmt("If edge(?x,b), then path(?x,b)."),
+                 refs=[evidence])
+    counters = [
+        put(store, p, "counter-" + value, stmt(f"Assert not path({value},b)."),
+            kind="counterexample", refs=[reference(target), evidence])
+        for value in ("a", "d")]
+    facts = [
+        put(store, p, f"fact-{i:02d}", stmt("Assert " + literal + "."),
+            refs=[evidence])
+        for i, literal in enumerate([
+            "edge(a,b)", "edge(d,b)", "edge(c,b)", "edge(e,b)",
+            "trusted(a)", "trusted(c)", "trusted(e)",
+            "not blocked(d)", "not blocked(c)", "not blocked(e)",
+            "trusted(z)", "safe(a)", "safe(d)", "safe(c)", "safe(e)"])]
+    pairs = [(reference(target), reference(c)) for c in counters]
+    refs = [reference(f) for f in facts]
+    preserve = ["path(c,b)", "path(e,b)"]
+    ids = [item["asset_id"] for item in [target, *counters, *facts]]
+    before = passport(store, p, asset_ids=ids)
+    options = dict(context_refs=refs, preserve_literals=preserve,
+                   verify_local_reviews=True)
+    default = store.generate_formal_narrowing_candidates(p, pairs, **options)
+    assert default["candidates"] == []
+    assert store.generate_formal_narrowing_candidates(
+        p, pairs, max_guards=1, **options) == default
+    result = store.generate_formal_narrowing_candidates(
+        p, pairs, max_guards=2, **options)
+    assert [c["guard"] for c in result["candidates"]] == [
+        "!blocked(?x) and trusted(?x)"]
+    candidate = result["candidates"][0]
+    assert candidate["proposed_statements"] == {
+        reference(target): stmt(
+            "If edge(?x,b) and not blocked(?x) and trusted(?x), then path(?x,b).")}
+    report = candidate["proposal"]
+    assert report["removed_conflicts"] == ["path(a,b)", "path(d,b)"]
+    assert report["removed_literals"] == ["path(a,b)", "path(d,b)"]
+    assert set(preserve) <= set(report["remaining_literals"])
+    assert report["introduced_conflicts"] == []
+    assert report["introduced_literals"] == []
+    assert store.compare_formal_revision_candidates(
+        p, pairs, [candidate["proposed_statements"]], context_refs=refs,
+        verify_local_reviews=True)["alternatives"] == [report]
+    assert store.generate_formal_narrowing_candidates(
+        p, pairs[::-1], context_refs=refs[::-1], preserve_literals=preserve[::-1],
+        verify_local_reviews=True, max_guards=2) == result
+    assert store.generate_formal_narrowing_candidates(
+        q, pairs, max_guards=2, **options) is None
+    for invalid in (True, 0, 3, 2.0, "2", None):
+        with pytest.raises(ValueError, match="max_guards"):
+            store.generate_formal_narrowing_candidates(
+                p, pairs, max_guards=invalid, **options)
+
+    # An indirectly supported guard also covers a counterexample. The new
+    # rule is insufficiently discriminating, so no conjunction is returned.
+    extra = put(store, p, "indirect",
+                stmt("If trusted(a), then not blocked(a)."), refs=[evidence])
+    assert store.generate_formal_narrowing_candidates(
+        p, pairs, context_refs=[*refs, reference(extra)],
+        preserve_literals=preserve, max_guards=2,
+        verify_local_reviews=True)["candidates"] == []
+    assert passport(store, p, asset_ids=ids) == before
+    assert not store.db.conn.in_transaction
