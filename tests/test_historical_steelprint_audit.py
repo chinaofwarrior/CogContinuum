@@ -245,9 +245,18 @@ def test_passport_detached_history_archive(tmp_path):
         assert import_passport(store, q, bundle,
                                expected_digest=bundle["digest"])["historical_snapshots_inserted"] == 1
         assert passport(store, q, asset_ids=["method"]) == ordinary
+        # Independently authorized copy must survive deletion of the first project.
+        assert import_passport(store, other, only_history,
+                               expected_digest=only_history["digest"])["historical_snapshots_inserted"] == 1
+        assert dest.conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
         with dest.conn:
-            dest.conn.execute("DELETE FROM projects WHERE id=?", (q,))
+            # create_project creates an empty default wing with a restrictive FK.
+            # Remove only that fixture's wing before deleting its parent.
+            assert dest.conn.execute("DELETE FROM wings WHERE project_id=?", (q,)).rowcount == 1
+            assert dest.conn.execute("DELETE FROM projects WHERE id=?", (q,)).rowcount == 1
         assert dest.conn.execute("SELECT COUNT(*) FROM cognitive_imported_steelprints "
                                  "WHERE project_id=?", (q,)).fetchone()[0] == 0
+        assert recall_imported_historical_snapshot(store, other, key, disclose=True) == snapshot
+        assert not dest.conn.execute("PRAGMA foreign_key_check").fetchall()
     finally:
         dest.close()
