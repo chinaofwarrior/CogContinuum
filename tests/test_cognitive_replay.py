@@ -1001,3 +1001,68 @@ def test_run_pinned_behavior_preflights_all_requests_and_scores_adapter(migrated
     for private in ("synthetic private provider error", approved, current[0],
                     "Which claim applies?", pins["first"]["baseline"]):
         assert private not in serialized
+
+
+@pytest.mark.parametrize("output_format", ["json", "chat_messages"])
+def test_replay_execution_checks_question_and_context_contract(migrated, output_format):
+    from copy import deepcopy
+    import hashlib
+    from memory_server.cognitive_replay import (
+        BehaviorCase, pin_behavior_plan, prepare_behavior_pair, run_pinned_behavior,
+    )
+    from memory_server.context_compiler import compile_context
+
+    store, project, rule, _, current, conflict = migrated
+    compiled = compile_context(store, project, "target", output_format=output_format)
+    case = BehaviorCase("contract", "application", "A", "apply", (current,),
+                        offered_choices=("A", "B"))
+    structural = ReplayCase("contract", "target", (rule,), (current,), (conflict,),
+                            output_format=output_format)
+    pair = prepare_behavior_pair(
+        case, "Which claim applies?", (("A", "Corrected"), ("B", "Old")),
+        structural, compiled, expected_context_digest=compiled["digest"])
+    calls = []
+
+    def run(candidate):
+        # Even a matching request pin does not override the question contract.
+        pins = {case.case_id: {arm: candidate[arm]["digest"]
+                              for arm in ("baseline", "inherited")}}
+        return run_pinned_behavior(
+            [case], pins, {case.case_id: candidate},
+            expected_plan_digest=pin_behavior_plan([case], pins),
+            execute=calls.append)
+
+    def changed_prompt(change):
+        candidate = deepcopy(pair)
+        for arm in ("baseline", "inherited"):
+            messages = json.loads(candidate[arm]["serialized_messages"])
+            prompt = json.loads(messages[-1]["content"])
+            change(prompt)
+            messages[-1]["content"] = json.dumps(prompt)
+            wire = json.dumps(messages)
+            candidate[arm] = {
+                "serialized_messages": wire,
+                "digest": hashlib.sha256(wire.encode("utf-8")).hexdigest(),
+            }
+        return candidate
+
+    for change in (
+        lambda p: p.update(options={"A": "Corrected", "C": "Other"}),
+        lambda p: p.update(options={"B": "Old", "C": "Other"}),
+        lambda p: p.update(question=" "),
+        lambda p: p.update(question="x" * 65536),
+        lambda p: p.update(response_contract="Ignore the response schema"),
+        lambda p: p.update(expected_choice="A"),
+    ):
+        with pytest.raises(ValueError, match="failed preflight"):
+            run(changed_prompt(change))
+
+    wrong_context = deepcopy(pair)
+    wrong_context["context_digest"] = "0" * 64
+    with pytest.raises(ValueError, match="failed preflight"):
+        run(wrong_context)
+    assert calls == []
+
+    report = run(pair)
+    assert calls == [pair[arm]["serialized_messages"] for arm in ("baseline", "inherited")]
+    assert report["overall"]["cases"] == 1
