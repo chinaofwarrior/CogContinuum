@@ -1195,16 +1195,21 @@ class CognitiveStore:
 
     def generate_formal_narrowing_candidates(self, project_id, pairs, *, context_refs=(),
                                              preserve_literals, verify_local_reviews=False,
-                                             max_guards=1):
-        """Hypothesize minimal unary guard conjunctions from selected ground context.
+                                             max_guards=1, max_guard_arity=1):
+        """Hypothesize minimal guard conjunctions from selected ground context.
 
-        One single-variable target and its witnessed counterexamples are
+        One target (one variable by default, two with max_guard_arity=2)
+        and its witnessed counterexamples are
         compared against caller-selected nonconflicting observed conclusions.
         Absence of a guard is not negation. No semantic truth, selection,
         approval, persistence or new evidence disclosure is implied.
         The default retains single guards; explicit max_guards=2 also tests
         irreducible pairs that jointly exclude all witnessed counterexamples.
+        Opt-in relational search admits ordered binary guards over two
+        distinct head variables; it cannot introduce new variables.
         """
+        if type(max_guard_arity) is not int or max_guard_arity not in (1, 2):
+            raise ValueError("max_guard_arity must be 1 or 2")
         if type(max_guards) is not int or max_guards not in (1, 2):
             raise ValueError("max_guards must be 1 or 2")
         if type(verify_local_reviews) is not bool:
@@ -1245,21 +1250,24 @@ class CognitiveStore:
                 return result
             premises, conclusion = rule
             names = set().union(*(_variables(p) for p in premises))
-            if len(names) != 1 or _variables(conclusion) != names or len(premises) >= 16:
+            if not 1 <= len(names) <= max_guard_arity or _variables(conclusion) != names or len(premises) >= 16:
                 return result
-            name = next(iter(names))
-            variable = "?" + name
+            variables = tuple("?" + name for name in sorted(names))
             head, terms = _literal_parts(conclusion)
 
             def binding(literal):
                 predicate, args = _literal_parts(literal)
                 if predicate != head or len(args) != len(terms):
                     return None
-                values = {v for t, v in zip(terms, args) if t == variable}
-                if len(values) != 1 or any(t != variable and t != v
-                                           for t, v in zip(terms, args)):
-                    return None
-                return next(iter(values))
+                env = {}
+                for term, value in zip(terms, args):
+                    if term in variables:
+                        if term in env and env[term] != value:
+                            return None
+                        env[term] = value
+                    elif term != value:
+                        return None
+                return tuple(env[term] for term in variables)
 
             witnessed = baseline.get("variable_counterexamples", [])
             if len(witnessed) != len(pairs):
@@ -1284,9 +1292,8 @@ class CognitiveStore:
             if any(_formal_closure(rules, direct_probe=(target_key, lit)) is None
                    for lit in preserve):
                 raise ValueError("Preserved literals require a direct target witness")
-            # Only predicates actually asserted as unary ground facts in
-            # the explicitly selected context can supply a guard template.
-            # The signed head predicate itself is excluded in either polarity.
+            # Only signed predicates asserted as ground facts in selected
+            # context can supply templates. Preserve ordered argument roles.
             observations = {}
             for ref in context_refs:
                 asset = _resolve_cognitive_reference(ref, revisions)
@@ -1294,27 +1301,31 @@ class CognitiveStore:
                 if fact is None or fact[0]:
                     continue
                 predicate, args = _literal_parts(fact[1])
-                if len(args) == 1 and predicate.lstrip("!") != head.lstrip("!"):
-                    observations.setdefault(predicate, set()).add(args[0])
+                if 1 <= len(args) <= len(variables) and predicate.lstrip("!") != head.lstrip("!"):
+                    observations.setdefault((predicate, len(args)), set()).add(args)
             eligible = []
-            for predicate, values in sorted(observations.items()):
-                guard = f"{predicate}({variable})"
-                if guard in premises or not good <= values:
-                    continue
+            for (predicate, arity), values in sorted(observations.items()):
+                positions = [(i,) for i in range(len(variables))] if arity == 1 else [(0, 1), (1, 0)]
                 opposite = predicate[1:] if predicate.startswith("!") else "!" + predicate
-                if any(f"{opposite}({value})" in derived for value in good):
-                    continue
-                # Count indirect support as well as asserted facts. A
-                # conflicted bad binding still supports the signed guard.
-                covered_bad = {value for value in bad
-                               if f"{predicate}({value})" in derived}
-                eligible.append((guard, covered_bad))
+                for indices in positions:
+                    guard = f"{predicate}({','.join(variables[i] for i in indices)})"
+                    def args_for(binding):
+                        return tuple(binding[i] for i in indices)
+                    if guard in premises or not all(args_for(b) in values for b in good):
+                        continue
+                    if any(f"{opposite}({','.join(args_for(b))})" in derived for b in good):
+                        continue
+                    # Indirect support also covers a counterexample.
+                    covered_bad = {b for b in bad
+                                   if f"{predicate}({','.join(args_for(b))})" in derived}
+                    eligible.append((guard, covered_bad))
+            eligible.sort(key=lambda item: item[0])
 
             hypotheses = []
 
             def add_hypothesis(guards):
                 statement = "logic:" + canonical({
-                    "if": sorted((*premises, *guards)), "then": conclusion, "vars": [name]})
+                    "if": sorted((*premises, *guards)), "then": conclusion, "vars": sorted(names)})
                 if _formal_rule(statement, allow_variables=True) is not None:
                     hypotheses.append((" and ".join(guards), {target_ref: statement}))
 
@@ -1412,12 +1423,17 @@ class CognitiveStore:
             premises, head = original
             names = set().union(*(_variables(p) for p in premises))
             added = set(candidate[0]) - set(premises)
-            if (len(names) != 1 or _variables(head) != names or candidate[1] != head
+            allowed_terms = {"?" + name for name in names}
+            def valid_guard(guard):
+                predicate, terms = _literal_parts(guard)
+                return (1 <= len(terms) <= len(names)
+                        and len(set(terms)) == len(terms)
+                        and set(terms) <= allowed_terms
+                        and predicate.lstrip("!") != _literal_parts(head)[0].lstrip("!"))
+            if (not 1 <= len(names) <= 2 or _variables(head) != names or candidate[1] != head
                     or not set(premises) <= set(candidate[0]) or not 1 <= len(added) <= 2
-                    or any(_literal_parts(g)[1] != ("?" + next(iter(names)),)
-                           or _literal_parts(g)[0].lstrip("!") == _literal_parts(head)[0].lstrip("!")
-                           for g in added)):
-                raise ValueError("Candidate must preserve the rule and add one or two unary guards")
+                    or not all(valid_guard(g) for g in added)):
+                raise ValueError("Candidate must preserve the rule and add one or two unary guards or ordered binary guards")
             target_key = tuple(target[k] for k in ("asset_id", "revision", "digest"))
 
             def read_partition(pairs, refs, preserve, *, training):
