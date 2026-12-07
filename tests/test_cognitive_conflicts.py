@@ -2311,3 +2311,85 @@ def test_generate_irreducible_guard_conjunctions(projects):
         verify_local_reviews=True)["candidates"] == []
     assert passport(store, p, asset_ids=ids) == before
     assert not store.db.conn.in_transaction
+
+def test_frozen_narrowing_holdout_evaluation(projects):
+    from memory_server.cognitive_store import propose_formal_statement
+    from memory_server.steelprint import MemorySteelprint
+
+    store, p, q = projects
+    steel = MemorySteelprint(store.db)
+
+    def evidence(label):
+        source = steel.register_source(p, "synthetic://" + label, content=label)
+        return "steelprint:" + steel.add_evidence(source["id"], label)["id"]
+
+    def stmt(text):
+        return propose_formal_statement(text)["statement"]
+
+    train_evidence = evidence("training")
+    target = put(store, p, "holdout-rule",
+                 stmt("If edge(?x,b), then path(?x,b)."), refs=[train_evidence])
+    target_ref = reference(target)
+
+    def partition(label, bad, good, span, *, trusted):
+        challenge = put(store, p, label + "-challenge",
+                        stmt(f"Assert not path({bad},b)."), kind="counterexample",
+                        refs=[target_ref, span])
+        literals = [f"edge({bad},b)", f"edge({good},b)", f"trusted({trusted})"]
+        facts = [put(store, p, f"{label}-fact-{i}", stmt("Assert " + lit + "."),
+                     refs=[span]) for i, lit in enumerate(literals)]
+        return [(target_ref, reference(challenge))], [reference(x) for x in facts], [
+            f"path({good},b)"]
+
+    pairs, refs, preserve = partition("train", "a", "c", train_evidence, trusted="c")
+    research = store.generate_formal_narrowing_candidates(
+        p, pairs, context_refs=refs, preserve_literals=preserve, verify_local_reviews=True)
+    assert len(research["candidates"]) == 1
+    selected = research["candidates"][0]
+    proposal = selected["proposed_statements"]
+    digest = selected["proposal"]["preview_digest"]
+    options = dict(training_preview_digest=digest, training_context_refs=refs,
+                   training_preserve_literals=preserve)
+
+    # Add the holdout only after selecting the frozen training hypothesis.
+    vp, vr, vg = partition("pass", "d", "e", evidence("heldout"), trusted="e")
+    fp, fr, fg = partition("fail", "f", "g", evidence("counter-holdout"), trusted="f")
+    ids = ["holdout-rule"] + [
+        f"{label}-{suffix}" for label in ("train", "pass", "fail")
+        for suffix in ("challenge", "fact-0", "fact-1", "fact-2")]
+    before = passport(store, p, asset_ids=ids)
+
+    def evaluate(vpairs, vrefs, vgood, **overrides):
+        return store.evaluate_formal_narrowing_holdout(
+            p, pairs, proposal, validation_pairs=vpairs,
+            validation_context_refs=vrefs, validation_preserve_literals=vgood,
+            **{**options, **overrides})
+
+    expected = {"preserved": 1, "preserve_total": 1, "corrected": 1,
+                "counterexample_total": 1, "introduced_conflicts": 0, "passed": True}
+    result = evaluate(vp, vr, vg)
+    assert result["training"] == result["validation"] == expected
+    assert result["scope"] == "local_selected_holdout_only"
+    assert result["temporal_independence"] == "not_assessed"
+    assert result["semantic_validity"] == "not_assessed"
+    assert result["training_preview_digest"] == digest
+    assert evaluate(vp, vr[::-1], vg) == result
+    failed = evaluate(fp, fr, fg)
+    assert failed["training"] == expected
+    assert failed["validation"] == {**expected, "preserved": 0, "corrected": 0,
+                                    "passed": False}
+    with pytest.raises(ValueError, match="assets must be disjoint"):
+        evaluate(pairs, refs, preserve)
+    with pytest.raises(ValueError, match="Training preview digest mismatch"):
+        evaluate(vp, vr, vg, training_preview_digest="0" * 64)
+    with pytest.raises(ValueError, match="direct target witnesses"):
+        evaluate(vp, vr, ["path(z,b)"])
+    assert store.evaluate_formal_narrowing_holdout(
+        q, pairs, proposal, validation_pairs=vp, validation_context_refs=vr,
+        validation_preserve_literals=vg, **options) is None
+    # Exact duplicates under new asset identities are not a separate sample.
+    dp, dr, dg = partition("duplicate", "a", "c", evidence("duplicate"), trusted="c")
+    with pytest.raises(ValueError, match="examples and statements must be disjoint"):
+        evaluate(dp, dr, dg)
+    assert passport(store, p, asset_ids=ids) == before
+    assert not store.db.conn.in_transaction
