@@ -274,6 +274,60 @@ def test_passport_detached_history_archive(tmp_path):
                                     historical_digests=(key,), historical_snapshots=(wrong,))
             assert evaluate_replay(store, q, [wrong_case])["failed"] == 1
             assert body not in str(report)
+
+            from dataclasses import replace
+            from memory_server.cognitive_replay import (
+                BehaviorCase, prepare_behavior_pair, evaluate_behavior,
+                pin_behavior_plan, compare_pinned_behavior,
+            )
+            behavior = BehaviorCase(case.case_id, "understanding", "a", "explain", (),
+                                    expected_historical_citations=(key,))
+            pair = prepare_behavior_pair(
+                behavior, "Which synthetic record is historical?",
+                (("a", "Historical record"), ("b", "Current record")), case, compiled,
+                expected_context_digest=compiled["digest"])
+            baseline = json.loads(pair["baseline"]["serialized_messages"])
+            inherited = json.loads(pair["inherited"]["serialized_messages"])
+            assert inherited[-1] == baseline[0]
+            assert key not in pair["baseline"]["serialized_messages"]
+            assert key in pair["inherited"]["serialized_messages"]
+            assert "historical_citations" in baseline[0]["content"]
+            assert "Synthetic quotation" not in pair["inherited"]["serialized_messages"]
+            with pytest.raises(ValueError, match="independent verification"):
+                prepare_behavior_pair(
+                    replace(behavior, expected_historical_citations=("f"*64,)),
+                    "Synthetic question", (("a", "One"), ("b", "Two")), case, compiled,
+                    expected_context_digest=compiled["digest"])
+            answer = dict(case_id=case.case_id, choice="a", decision="explain",
+                          citations=[], historical_citations=[key])
+            raw = json.dumps(answer)
+            checks = evaluate_behavior([behavior], {case.case_id: raw})
+            assert checks["passed"] == 1
+            assert checks["results"][0]["checks"]["historical_citations_exact"]
+            for bad in ([], ["f"*64], [key, key], [True]):
+                assert evaluate_behavior([behavior], {
+                    case.case_id: json.dumps(dict(answer, historical_citations=bad))
+                })["failed"] == 1
+            pins = {case.case_id: {arm: pair[arm]["digest"]
+                                   for arm in ("baseline", "inherited")}}
+            plan = pin_behavior_plan([behavior], pins)
+            observations = {
+                "baseline": {case.case_id: {"request_digest": pins[case.case_id]["baseline"],
+                                            "response": json.dumps(dict(answer, historical_citations=[]))}},
+                "inherited": {case.case_id: {"request_digest": pins[case.case_id]["inherited"],
+                                             "response": raw}},
+            }
+            comparison = compare_pinned_behavior(
+                [behavior], pins, observations["baseline"], observations["inherited"],
+                expected_plan_digest=plan)
+            assert comparison["overall"]["metrics"]["answer_decision"]["both_pass"] == 1
+            assert comparison["overall"]["metrics"]["citations_exact"]["inherited_only"] == 1
+            assert key not in str(comparison) and body not in str(comparison)
+            with pytest.raises(ValueError, match="approved digest"):
+                compare_pinned_behavior(
+                    [replace(behavior, expected_historical_citations=())], pins,
+                    observations["baseline"], observations["inherited"],
+                    expected_plan_digest=plan)
         assert tuple(dest.conn.iterdump()) == before_context
         assert not dest.conn.in_transaction
 
