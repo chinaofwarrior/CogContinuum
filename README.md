@@ -432,6 +432,39 @@ metadata against trusted pins, not provider authenticity, actual execution,
 session isolation, or consent. The host remains responsible for those
 controls and private storage; no transport or persistence is added.
 
+For an explicitly authorized host adapter, `run_pinned_behavior` connects
+prepared requests to the existing pinned scorer without a built-in model
+client. First independently approve every request for disclosure and pin
+the complete plan in private storage. Then call:
+
+```python
+from memory_server.cognitive_replay import run_pinned_behavior
+
+report = run_pinned_behavior(
+    cases, approved_request_digests, prepared_pairs,
+    expected_plan_digest=private_plan_digest,
+    execute=host_adapter,
+)
+```
+
+Here `prepared_pairs` maps case IDs to outputs from `prepare_behavior_pair`.
+The explicitly supplied callable `host_adapter(serialized_messages)` returns
+raw response text. It must use an independent, equivalently configured
+session for each call. The runner validates the entire schedule and hashes
+the exact serialized bytes before the first invocation, then dispatches
+the detached wires once each in case-ID order, baseline before inherited.
+The oracle is not passed to the adapter. Adapter exceptions are counted as
+missing observations, without retries or exception text in the report;
+invalid returned responses still fail the existing scoring contract.
+Only aggregate results and adapter counts are returned.
+
+There is no default adapter, network transport, credential discovery,
+storage or external provider integration. The host, not a digest match,
+is responsible for consent, destination, settings, session isolation,
+provenance and any private logging. A synthetic adapter tests the wiring,
+not a real model's cognitive improvement. The runner cannot undo a request
+already disclosed by an adapter, or constrain side effects of host code.
+
 For an experiment with an independently frozen scoring plan, use the
 opt-in `pin_behavior_plan(cases, approved_request_digests)` before execution.
 Store the returned digest privately and independently of the observations.
