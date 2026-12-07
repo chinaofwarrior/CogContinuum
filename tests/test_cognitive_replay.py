@@ -931,3 +931,73 @@ def test_offered_choices_bind_scoring_and_plan(migrated):
     for invalid in (("A",), ("A", "A"), ("B", "C"), ("A", ""), ["A", "B"]):
         with pytest.raises(ValueError, match="Invalid behavior offered choices"):
             evaluate_behavior([replace(case, offered_choices=invalid)], {})
+
+
+def test_run_pinned_behavior_preflights_all_requests_and_scores_adapter(migrated):
+    from copy import deepcopy
+    from memory_server.cognitive_replay import (
+        BehaviorCase, pin_behavior_plan, prepare_behavior_pair, run_pinned_behavior,
+    )
+    from memory_server.context_compiler import compile_context
+
+    store, project, rule, _, current, conflict = migrated
+    compiled = compile_context(store, project, "target")
+    cases, pairs = [], {}
+    for key in ("first", "second"):
+        case = BehaviorCase(key, "application", "A", "apply", (current,),
+                            offered_choices=("A", "B"))
+        structural = ReplayCase(key, "target", (rule,), (current,), (conflict,))
+        pairs[key] = prepare_behavior_pair(
+            case, "Which claim applies?", (("A", "Corrected"), ("B", "Old")),
+            structural, compiled, expected_context_digest=compiled["digest"])
+        cases.append(case)
+    pins = {key: {arm: pair[arm]["digest"] for arm in ("baseline", "inherited")}
+            for key, pair in pairs.items()}
+    approved = pin_behavior_plan(cases, pins)
+    calls = []
+
+    def run(prepared, adapter, digest=approved):
+        return run_pinned_behavior(cases, pins, prepared,
+                                   expected_plan_digest=digest, execute=adapter)
+
+    tampered = deepcopy(pairs)
+    tampered["second"]["inherited"]["serialized_messages"] += " "
+    with pytest.raises(ValueError, match="failed preflight"):
+        run(tampered, calls.append)
+    with pytest.raises(ValueError, match="plan does not match"):
+        run(pairs, calls.append, "0" * 64)
+    with pytest.raises(ValueError, match="execution scope"):
+        run({"first": pairs["first"]}, calls.append)
+    assert calls == []
+
+    expected_wires = [pairs[key][arm]["serialized_messages"]
+                      for key in ("first", "second")
+                      for arm in ("baseline", "inherited")]
+
+    def adapter(wire):
+        calls.append(wire)
+        messages = json.loads(wire)
+        key = json.loads(messages[-1]["content"])["case_id"]
+        # Mutating caller input after preflight cannot replace a pending wire.
+        pairs["second"]["inherited"]["serialized_messages"] = "not approved"
+        if key == "second" and len(messages) == 1:
+            raise RuntimeError("synthetic private provider error")
+        inherited = len(messages) == 2
+        return _behavior_wire(key, "A" if inherited else "B", "apply",
+                              (current,) if inherited else ())
+
+    report = run(pairs, adapter)
+    assert calls == expected_wires
+    assert report["scope"] == "local_host_adapter_paired_behavior_only"
+    assert report["adapter_calls"] == {
+        "baseline": {"returned": 1, "adapter_failed": 1},
+        "inherited": {"returned": 2, "adapter_failed": 0},
+    }
+    assert report["request_bindings"]["baseline"]["missing"] == 1
+    assert report["overall"]["cases"] == 2
+    assert report["overall"]["answer_decision_uncertainty"]["lower_delta_rate"] == .5
+    assert report["overall"]["answer_decision_uncertainty"]["upper_delta_rate"] == 1
+    serialized = json.dumps(report)
+    for private in ("synthetic private provider error", approved, current[0],
+                    "Which claim applies?", pins["first"]["baseline"]):
+        assert private not in serialized
