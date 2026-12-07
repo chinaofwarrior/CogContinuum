@@ -59,7 +59,17 @@ class OwnerBearerBoundary:
                 (k, v) for k, v in scope.get("headers", [])
                 if k.lower() != b"authorization"
             ])
-            await self.app(clean_scope, receive, send)
+            async def private_send(message):
+                if message["type"] == "http.response.start":
+                    # Keep existing stream/cache directives, but require all
+                    # authenticated responses to be non-storable by caches.
+                    message = dict(message, headers=[
+                        *message.get("headers", []),
+                        (b"cache-control", b"no-store"),
+                    ])
+                await send(message)
+
+            await self.app(clean_scope, receive, private_send)
             return
         await send({"type": "http.response.start", "status": 401, "headers": [
             (b"www-authenticate", b"Bearer"),
