@@ -154,3 +154,109 @@ def test_authorized_detached_historical_snapshot(tmp_path):
     # Verification needs neither the originating database nor an active stamp.
     assert validate_historical_snapshot(
         bundle, expected_digest=preview["digest"])["status"] == "verified_full_provenance"
+
+
+def test_passport_detached_history_archive(tmp_path):
+    from copy import deepcopy
+    from memory_server.cognitive_continuity import (
+        passport, import_passport, validate_passport, digest,
+        recall_imported_historical_snapshot, delete_imported_historical_snapshot,
+    )
+    from memory_server.cognitive_store import CognitiveStore, CognitiveIntegrityError
+    from memory_server.steelprint import _historical_snapshot_digest
+
+    origin = MemoryDB(str(tmp_path / "origin.db"))
+    try:
+        p = origin.create_project("synthetic-origin")["id"]
+        steel = MemorySteelprint(origin)
+        mem = origin.write_memory(p, "fact", "Synthetic history", "Original synthetic content.")
+        mid, body, rev = mem["id"], mem["content"], mem["steelprint_revision"]
+        source = steel.register_source(p, "synthetic://history", content="Synthetic source")
+        span = steel.add_evidence(source["id"], "Synthetic quotation", page_number=3)
+        stamp = steel.stamp_memory(mid, [span["id"]], "subject", "relation", "object")["evidence"][0]
+        origin.update_memory(mid, content="Revised synthetic content.")
+        args = dict(historical_content=body, disclose_evidence=True)
+        preview = steel.prepare_historical_snapshot(p, mid, rev, stamp["id"], **args)
+        snapshot = steel.export_historical_snapshot(
+            p, mid, rev, stamp["id"], expected_digest=preview["digest"], **args)
+        store = CognitiveStore(origin)
+        store.put(p, "method", "method", "Synthetic rule", "Synthetic rationale", ["synthetic-ref"])
+        ordinary = passport(store, p, asset_ids=["method"])
+        assert "historical_snapshots" not in ordinary["payload"]
+        bundle = passport(store, p, asset_ids=["method"], historical_snapshots=[snapshot])
+        assert validate_passport(bundle)["historical_snapshots"] == 1
+        with pytest.raises(ValueError, match="Duplicate historical snapshot"):
+            passport(store, p, asset_ids=[], historical_snapshots=[snapshot, snapshot])
+        only_history = passport(store, p, asset_ids=[], historical_snapshots=[snapshot])
+    finally:
+        origin.close()
+
+    dest = MemoryDB(str(tmp_path / "destination.db"))
+    try:
+        q = dest.create_project("synthetic-destination")["id"]
+        other = dest.create_project("synthetic-other")["id"]
+        store = CognitiveStore(dest)
+        key = snapshot["digest"]
+        before = tuple(dest.conn.iterdump())
+        with pytest.raises(ValueError, match="confirmed digest"):
+            import_passport(store, q, bundle, expected_digest="0"*64)
+        damaged = deepcopy(bundle)
+        inner = damaged["payload"]["historical_snapshots"][0]
+        inner["payload"]["evidence"]["page_number"] = 4
+        inner["digest"] = _historical_snapshot_digest(inner["payload"])
+        damaged["digest"] = digest(damaged["payload"])
+        with pytest.raises(ValueError, match="full provenance"):
+            import_passport(store, q, damaged, expected_digest=damaged["digest"])
+        assert tuple(dest.conn.iterdump()) == before
+        assert not dest.conn.in_transaction
+        result = import_passport(store, q, only_history, expected_digest=only_history["digest"])
+        assert result["historical_snapshots_inserted"] == 1 and result["inserted"] == 0
+        assert import_passport(store, q, only_history,
+                               expected_digest=only_history["digest"])["historical_snapshots_inserted"] == 0
+        with pytest.raises(ValueError, match="disclosure"):
+            recall_imported_historical_snapshot(store, q, key)
+        with pytest.raises(ValueError, match="unavailable"):
+            recall_imported_historical_snapshot(store, other, key, disclose=True)
+        assert recall_imported_historical_snapshot(store, q, key, disclose=True) == snapshot
+        assert passport(store, q, asset_ids=[], historical_snapshots=[
+            recall_imported_historical_snapshot(store, q, key, disclose=True)]) == only_history
+        assert dest.conn.execute("SELECT COUNT(*) FROM memory_steelprints").fetchone()[0] == 0
+        assert dest.conn.execute("SELECT COUNT(*) FROM evidence_spans").fetchone()[0] == 0
+
+        # An existing damaged archive cannot be overwritten by an import.
+        with dest.conn:
+            dest.conn.execute("UPDATE cognitive_imported_steelprints SET payload='{}' "
+                              "WHERE project_id=? AND digest=?", (q, key))
+        before = tuple(dest.conn.iterdump())
+        with pytest.raises(CognitiveIntegrityError, match="archive integrity"):
+            recall_imported_historical_snapshot(store, q, key, disclose=True)
+        with pytest.raises(ValueError, match="historical snapshot conflict"):
+            import_passport(store, q, bundle, expected_digest=bundle["digest"])
+        assert tuple(dest.conn.iterdump()) == before  # includes rollback of new cognitive asset
+        assert not dest.conn.in_transaction
+
+        with pytest.raises(ValueError, match="deletion"):
+            delete_imported_historical_snapshot(store, q, key)
+        assert not delete_imported_historical_snapshot(store, other, key, confirm=True)
+        assert delete_imported_historical_snapshot(store, q, key, confirm=True)
+        assert not delete_imported_historical_snapshot(store, q, key, confirm=True)
+        with pytest.raises(ValueError, match="unavailable"):
+            recall_imported_historical_snapshot(store, q, key, disclose=True)
+        assert import_passport(store, q, bundle,
+                               expected_digest=bundle["digest"])["historical_snapshots_inserted"] == 1
+        assert passport(store, q, asset_ids=["method"]) == ordinary
+        # Independently authorized copy must survive deletion of the first project.
+        assert import_passport(store, other, only_history,
+                               expected_digest=only_history["digest"])["historical_snapshots_inserted"] == 1
+        assert dest.conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        with dest.conn:
+            # create_project creates an empty default wing with a restrictive FK.
+            # Remove only that fixture's wing before deleting its parent.
+            assert dest.conn.execute("DELETE FROM wings WHERE project_id=?", (q,)).rowcount == 1
+            assert dest.conn.execute("DELETE FROM projects WHERE id=?", (q,)).rowcount == 1
+        assert dest.conn.execute("SELECT COUNT(*) FROM cognitive_imported_steelprints "
+                                 "WHERE project_id=?", (q,)).fetchone()[0] == 0
+        assert recall_imported_historical_snapshot(store, other, key, disclose=True) == snapshot
+        assert not dest.conn.execute("PRAGMA foreign_key_check").fetchall()
+    finally:
+        dest.close()

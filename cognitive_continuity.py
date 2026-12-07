@@ -5,7 +5,7 @@ import json
 import re
 from .cognitive_store import CognitiveStore, CognitiveIntegrityError, canonical, _validate_asset_payload, _verified_history, _span_reference, _resolve_evidence
 
-from .steelprint import _LOCATION_FIELDS, _validate_location
+from .steelprint import _LOCATION_FIELDS, _validate_location, validate_historical_snapshot
 from .cognitive_store import _receipt_current_evidence, _review_evidence_identity
 
 CHARTER = (
@@ -402,8 +402,101 @@ def _validate_receipt_evidence_consistency(receipts, evidence):
                         raise ValueError("Passport evidence conflicts with archived receipt")
 
 
+def _validate_historical_snapshots(items):
+    if not isinstance(items, list) or not 1 <= len(items) <= 128:
+        raise ValueError("Invalid Passport historical snapshot selection")
+    identities = set()
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("Invalid historical snapshot envelope")
+        validate_historical_snapshot(item, expected_digest=item.get("digest"))
+        p = item["payload"]
+        key = (p["project_id_at_export"], p["stamp_id"])
+        if key in identities:
+            raise ValueError("Duplicate historical snapshot identity")
+        identities.add(key)
+
+
+def _init_historical_archive(conn):
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS cognitive_imported_steelprints ("
+        "project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,"
+        "origin TEXT NOT NULL, stamp_id TEXT NOT NULL, digest TEXT NOT NULL,"
+        "payload TEXT NOT NULL, PRIMARY KEY(project_id, origin, stamp_id),"
+        "UNIQUE(project_id, digest))")
+
+
+def _archive_historical_snapshots(conn, project_id, items):
+    _init_historical_archive(conn)
+    count = 0
+    for item in items:
+        p = item["payload"]
+        key = (project_id, p["project_id_at_export"], p["stamp_id"])
+        raw = canonical(item)
+        old = conn.execute(
+            "SELECT digest,payload FROM cognitive_imported_steelprints "
+            "WHERE project_id=? AND origin=? AND stamp_id=?", key).fetchone()
+        if old is None:
+            conn.execute(
+                "INSERT INTO cognitive_imported_steelprints "
+                "(project_id,origin,stamp_id,digest,payload) VALUES (?,?,?,?,?)",
+                (*key, item["digest"], raw))
+            count += 1
+        elif old["digest"] != item["digest"] or old["payload"] != raw:
+            raise ValueError("Passport historical snapshot conflict")
+    return count
+
+
+def _historical_archive_exists(conn):
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                        "AND name='cognitive_imported_steelprints'").fetchone() is not None
+
+
+def recall_imported_historical_snapshot(store, project_id, snapshot_digest, *, disclose=False):
+    """Trusted host only: explicitly disclose one exact archived snapshot."""
+    if disclose is not True or not (
+            isinstance(snapshot_digest, str) and re.fullmatch(r"[0-9a-f]{64}", snapshot_digest)):
+        raise ValueError("Explicit historical snapshot disclosure required")
+    conn = _local_connection(store, initialize=False)
+    with conn:
+        conn.execute("BEGIN")
+        _require_project(conn, project_id)
+        row = (conn.execute(
+            "SELECT origin,stamp_id,payload FROM cognitive_imported_steelprints "
+            "WHERE project_id=? AND digest=?", (project_id, snapshot_digest)).fetchone()
+            if _historical_archive_exists(conn) else None)
+        if row is None:
+            raise ValueError("Historical snapshot unavailable")
+        try:
+            item = json.loads(row["payload"])
+            validate_historical_snapshot(item, expected_digest=snapshot_digest)
+            p = item["payload"]
+            if (canonical(item) != row["payload"] or p["project_id_at_export"] != row["origin"]
+                    or p["stamp_id"] != row["stamp_id"]):
+                raise ValueError("Historical archive identity mismatch")
+        except (ValueError, TypeError, UnicodeError, RecursionError):
+            raise CognitiveIntegrityError("Historical snapshot archive integrity check failed") from None
+        return item
+
+
+def delete_imported_historical_snapshot(store, project_id, snapshot_digest, *, confirm=False):
+    """Trusted host only: revoke local retention of the selected archive entry."""
+    if confirm is not True or not isinstance(snapshot_digest, str) or not re.fullmatch(
+            r"[0-9a-f]{64}", snapshot_digest):
+        raise ValueError("Explicit historical snapshot deletion required")
+    conn = _local_connection(store, initialize=False)
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _require_project(conn, project_id)
+        if not _historical_archive_exists(conn):
+            return False
+        return bool(conn.execute(
+            "DELETE FROM cognitive_imported_steelprints WHERE project_id=? AND digest=?",
+            (project_id, snapshot_digest)).rowcount)
+
+
 def validate_passport(bundle):
-    """Validate Passport v1-v4 structure and integrity; not authenticity."""
+    """Validate Passport v1-v5 structure and integrity; not authenticity."""
     if not isinstance(bundle, dict) or set(bundle) != {"payload", "digest"}:
         raise ValueError("Invalid passport")
     p = bundle["payload"]
@@ -416,6 +509,8 @@ def validate_passport(bundle):
         fields = {"schema", "assets", "evidence"}
     elif schema in ("cogcontinuum/passport/3", "cogcontinuum/passport/4"):
         fields = {"schema", "assets", "evidence", "receipts"}
+    elif schema == "cogcontinuum/passport/5":
+        fields = {"schema", "assets", "evidence", "receipts", "historical_snapshots"}
     else:
         raise ValueError("Unsupported passport schema")
     if set(p) != fields or not isinstance(p["assets"], list):
@@ -441,17 +536,22 @@ def validate_passport(bundle):
         revisions[key] = rev
     summary = {"valid": True, "assets": len(revisions), "revisions": len(p["assets"]),
                "authenticity": "not verified; hashes are not signatures"}
-    if schema in ("cogcontinuum/passport/2", "cogcontinuum/passport/3", "cogcontinuum/passport/4"):
-        _validate_evidence(p["evidence"], p["assets"], locations=schema == "cogcontinuum/passport/4")
+    if schema in ("cogcontinuum/passport/2", "cogcontinuum/passport/3", "cogcontinuum/passport/4",
+                  "cogcontinuum/passport/5"):
+        _validate_evidence(p["evidence"], p["assets"], locations=schema in (
+            "cogcontinuum/passport/4", "cogcontinuum/passport/5"))
         if schema == "cogcontinuum/passport/4" and not p["evidence"]:
             raise ValueError("Passport v4 requires explicit evidence")
         summary["evidence"] = len(p["evidence"])
-    if schema in ("cogcontinuum/passport/3", "cogcontinuum/passport/4"):
+    if schema in ("cogcontinuum/passport/3", "cogcontinuum/passport/4", "cogcontinuum/passport/5"):
         _validate_archived_receipts(p["receipts"], p["assets"],
-                                    allow_empty=schema == "cogcontinuum/passport/4")
+                                    allow_empty=schema != "cogcontinuum/passport/3")
         summary["receipts"] = len(p["receipts"])
-        if schema == "cogcontinuum/passport/4":
+        if schema in ("cogcontinuum/passport/4", "cogcontinuum/passport/5"):
             _validate_receipt_evidence_consistency(p["receipts"], p["evidence"])
+    if schema == "cogcontinuum/passport/5":
+        _validate_historical_snapshots(p["historical_snapshots"])
+        summary["historical_snapshots"] = len(p["historical_snapshots"])
     return summary
 
 
@@ -472,19 +572,25 @@ def _require_project(conn, project_id):
 
 
 def passport(store, project_id, *, asset_ids, evidence_ids=None, receipt_successors=None,
-             imported_receipt_digests=None, include_locations=False):
+             imported_receipt_digests=None, include_locations=False, historical_snapshots=None):
     """Local host-only export of explicitly selected complete histories.
 
     The calling host must establish user authorization for these IDs and all
     their revisions. Selection is not authentication. Do not expose this
     helper as an MCP tool without a trusted consent mechanism.
     """
-    if not isinstance(asset_ids, (list, tuple)) or not asset_ids or not all(
+    if not isinstance(asset_ids, (list, tuple)) or (not asset_ids and historical_snapshots is None) or not all(
         _asset_id(key) for key in asset_ids
     ) or len(set(asset_ids)) != len(asset_ids):
         raise ValueError("Explicit unique asset selection required")
     if type(include_locations) is not bool or (include_locations and not evidence_ids):
         raise ValueError("Explicit evidence selection required for structured locations")
+    if historical_snapshots is not None:
+        # Only explicitly supplied detached bundles, never implicit archive traversal.
+        historical_snapshots = json.loads(canonical(historical_snapshots))
+        _validate_historical_snapshots(historical_snapshots)
+        if evidence_ids is not None and not include_locations:
+            raise ValueError("Passport v5 evidence requires explicit location disclosure")
     conn = _local_connection(store)
     with conn:
         conn.execute("BEGIN")
@@ -523,6 +629,11 @@ def passport(store, project_id, *, asset_ids, evidence_ids=None, receipt_success
         if include_locations:
             payload["schema"] = "cogcontinuum/passport/4"
             payload.setdefault("receipts", [])
+        if historical_snapshots is not None:
+            payload["schema"] = "cogcontinuum/passport/5"
+            payload.setdefault("evidence", [])
+            payload.setdefault("receipts", [])
+            payload["historical_snapshots"] = sorted(historical_snapshots, key=lambda item: item["digest"])
         bundle = {"payload": payload, "digest": digest(payload)}
         validate_passport(bundle)
     return bundle
@@ -610,7 +721,7 @@ def import_passport(store, project_id, bundle, *, expected_digest):
         # V4 explicitly discloses complete location identity. Compare it
         # with previously imported receipts before inserting any spans. Do not
         # infer undisclosed locations from V2/V3 evidence or grant local trust.
-        if items and snapshot["payload"]["schema"] == "cogcontinuum/passport/4":
+        if items and snapshot["payload"]["schema"] in ("cogcontinuum/passport/4", "cogcontinuum/passport/5"):
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
                             "AND name='cognitive_imported_receipts'").fetchone():
                 for row in conn.execute(
@@ -623,7 +734,7 @@ def import_passport(store, project_id, bundle, *, expected_digest):
         if "evidence" in snapshot["payload"]:
             summary["evidence_inserted"] = _import_evidence(
                 conn, project_id, items)
-        if snapshot["payload"]["schema"] == "cogcontinuum/passport/4":
+        if items and snapshot["payload"]["schema"] in ("cogcontinuum/passport/4", "cogcontinuum/passport/5"):
             _record_v4_evidence_commitments(conn, project_id, items)
         if "receipts" in snapshot["payload"]:
             _validate_destination_receipt_evidence(
@@ -643,4 +754,7 @@ def import_passport(store, project_id, bundle, *, expected_digest):
                 elif old["payload"] != raw:
                     raise ValueError("Passport archived receipt conflict")
             summary["receipts_inserted"] = count
+        if "historical_snapshots" in snapshot["payload"]:
+            summary["historical_snapshots_inserted"] = _archive_historical_snapshots(
+                conn, project_id, snapshot["payload"]["historical_snapshots"])
     return {**summary, "inserted": inserted, "unchanged": unchanged}
