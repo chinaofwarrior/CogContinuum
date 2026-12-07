@@ -5,6 +5,7 @@ import os
 import sqlite3
 from pathlib import Path
 import sys
+import tempfile
 
 from .cognitive_continuity import import_passport, passport, validate_passport
 from .cognitive_store import CognitiveStore
@@ -53,13 +54,23 @@ def _approve(action, db_path, project, path, bundle):
 
 
 def _write_new(path, raw):
-    # Never follow an existing output symlink or overwrite an existing file.
-    # POSIX permissions are owner-only; other platforms use their filesystem ACL.
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "wb") as stream:
-        stream.write(raw)
-        stream.flush()
-        os.fsync(stream.fileno())
+    # Stage in a private sibling directory on the destination filesystem.
+    # Publish only complete bytes, without replacing even a dangling symlink.
+    # The caller must use a trusted local directory and filesystem.
+    with tempfile.TemporaryDirectory(prefix=".passport-", dir=path.parent) as staging:
+        staged = Path(staging) / "bundle"
+        fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if os.name == "nt":
+            # Windows rename refuses an existing destination.
+            os.rename(staged, path)
+        else:
+            # POSIX rename can overwrite; a hard link cannot.
+            # Unsupported filesystems fail closed without a partial export.
+            os.link(staged, path)
 
 
 def main(argv=None):
