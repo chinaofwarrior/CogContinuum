@@ -221,7 +221,7 @@ The caller must review the meaning and separately authorize any recording
 with the existing project-scoped asset API, including its evidence and
 revision checks. The parser performs no database writes, evidence discovery
 or external calls. It is not a free-form language understanding model and
-does not change existing formal target/replacement restrictions.
+does not authorize or perform a formal revision.
 
 ### Opt-in formal inference context
 
@@ -812,9 +812,19 @@ candidate order preserves deterministic witness selection. Explicit variable con
 pair-based conflict assessment, candidate generation, and the bound revision
 preview, including its transaction-time revalidation. The exact context
 references and both closures remain bound by the existing preview digest.
-Targets, challengers and replacement statements remain ground-only; no
-variable rule is automatically revised. Legacy two-field rule syntax and
-all existing authorization/approval boundaries remain unchanged.
+A variable rule may also be an explicitly selected review target when
+it has eligible full-identity local evidence and a ground challenger
+produces the opposite of a concrete literal directly derived by that rule.
+The first deterministic proof's direct rule identity must match on both
+sides; redundant alternative proofs may therefore cause conservative
+abstention. An unrelated contradiction does not qualify. Only explicitly
+supplied replacements of such general-rule targets may contain variables;
+challengers and replacements of ground targets remain ground-only.
+The preview reports the witnessed signed instance, the removed and
+retained consequences, and binds the target evidence to its digest.
+The existing reviewed writer revalidates the preview in its write
+transaction. No general rule is automatically revised or inferred from a
+single exception; legacy syntax and authorization boundaries are unchanged.
 
 The deterministic forward closure derives only consequences of selected
 rules. If both a symbol and its explicit negation are derived, the result
@@ -1008,7 +1018,9 @@ in a derived conflict, it proposes replacing the target's statement with
 the challenger's complete rule (including every condition). Each candidate
 changes only one target; targets also selected as challengers are excluded.
 Identical replacements are deduplicated while retaining all selected
-challenger references. The result contains the unchanged baseline and
+challenger references. General-rule targets are excluded from automatic
+counterexample-adoption candidates: a single ground exception is not a
+replacement for a general rule. The result contains the unchanged baseline and
 candidates with their proposed mappings, source references and existing
 counterfactual preview reports. The order is deterministic, not a ranking.
 A missing or stale identity returns null; an unassessed or conflict-free
