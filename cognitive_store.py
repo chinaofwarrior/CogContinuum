@@ -667,8 +667,12 @@ def _variable_instances(premises, conclusion, derived, fact_index, charge):
 
 
 def _formal_closure(rules, *, include_literals=False, include_witnesses=False,
-                    direct_origins=None):
-    """Forward chaining over explicitly signed literals; no explosion."""
+                    direct_origins=None, direct_probe=None):
+    """Forward chaining over explicitly signed literals; no explosion.
+
+    A direct probe returns one finite witness for (rule identity, literal),
+    withholding that literal from the closure to exclude self-support.
+    """
     derived = {}
     variable_rules = any(any("?" in p for p in premises) for _, premises, _ in rules)
     # Index by signed predicate and arity; unrelated facts cannot consume
@@ -696,6 +700,13 @@ def _formal_closure(rules, *, include_literals=False, include_witnesses=False,
                     witness.update(derived[premise])
                 instances = [(conclusion, witness)]
             for literal, proof in instances:
+                if direct_probe is not None and literal == direct_probe[1]:
+                    if identity == direct_probe[0]:
+                        return [dict(zip(("asset_id", "revision", "digest"), key))
+                                for key in sorted(proof | {identity})]
+                    # Neither the literal nor any derivation depending on
+                    # it can supply premises for the selected direct proof.
+                    continue
                 if literal in derived:
                     continue
                 if variable_rules and len(derived) >= _VARIABLE_FACT_LIMIT:
@@ -711,6 +722,9 @@ def _formal_closure(rules, *, include_literals=False, include_witnesses=False,
                 changed = True
         if not changed:
             break
+    if direct_probe is not None:
+        return None
+
     def identities(witness):
         return [dict(zip(("asset_id", "revision", "digest"), key))
                 for key in sorted(witness)]
@@ -1221,14 +1235,26 @@ class CognitiveStore:
                     report["target_eligible_evidence"] = evidence
                     challenged = conclusions[challenger_key]
                     opposite = challenged[1:] if challenged.startswith("!") else "!" + challenged
-                    if (origins.get(challenged) != challenger_key
-                            or origins.get(opposite) != target_key):
-                        result["reason"] = "variable_counterexample_not_witnessed"
-                        return result
-                    witnessed.append({"target": report["target"],
-                                      "challenger": report["challenger"],
-                                      "target_literal": opposite,
-                                      "challenger_literal": challenged})
+                    instance = {"target": report["target"],
+                                "challenger": report["challenger"],
+                                "target_literal": opposite,
+                                "challenger_literal": challenged}
+                    # Keep the first-proof report stable. If a redundant
+                    # proof won first, independently probe the selected
+                    # direct rule without using its own conclusion.
+                    for name, key, literal in (
+                            ("challenger", challenger_key, challenged),
+                            ("target", target_key, opposite)):
+                        if literal not in origins:
+                            result["reason"] = "variable_counterexample_not_witnessed"
+                            return result
+                        if origins[literal] != key:
+                            proof = _formal_closure(rules, direct_probe=(key, literal))
+                            if proof is None:
+                                result["reason"] = "variable_counterexample_not_witnessed"
+                                return result
+                            instance["alternate_" + name + "_witness"] = proof
+                    witnessed.append(instance)
                 result["variable_counterexamples"] = witnessed
         result["status"] = ("formal_conflict" if result["conflicts"]
                             else "no_derived_conflict")
