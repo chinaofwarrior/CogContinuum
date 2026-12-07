@@ -457,7 +457,21 @@ against the scoring oracle (including the expected choice), and matches the
 claimed context digest to the actual raw JSON or canonical chat envelope.
 A matching request pin alone does not bypass these checks. The runner then
 dispatches the detached wires once each in case-ID order, baseline before
-inherited. These checks do not repeat the independent structural replay or
+inherited by default. To counterbalance order effects, the host may choose
+a complete permutation of (case_id, arm) pairs before execution, for example
+`[("second", "inherited"), ("second", "baseline"),
+("first", "baseline"), ("first", "inherited")]`.
+Pass this same `execution_order` to `pin_behavior_plan`,
+`run_pinned_behavior` and (if used) `compare_pinned_behavior`. The explicit
+order is bound under plan domain /2; omitting it preserves /1 and its
+original dispatch order. Missing, duplicated or unknown entries are rejected
+before any invocation, and later host mutations cannot alter the detached
+schedule. The report indicates that an explicit order was pinned without
+exposing the schedule. The host remains responsible for generating a
+balanced or randomized order, recording it privately, and maintaining
+independent equivalent sessions. This is not proof of actual provider
+execution order and does not add repeated sampling.
+These checks do not repeat the independent structural replay or
 establish the provenance or authorization of a caller-supplied context.
 The oracle is not passed to the adapter. Adapter exceptions are counted as
 missing observations, without retries or exception text in the report;
