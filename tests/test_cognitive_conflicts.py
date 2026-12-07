@@ -1456,7 +1456,8 @@ def test_variable_challengers_and_ground_target_variable_replacements_remain_uns
     assert not store.db.conn.in_transaction
 
 
-@pytest.mark.parametrize("mode", ["commit", "stale", "unrelated", "redundant", "missing_target_evidence"])
+@pytest.mark.parametrize("mode", ["commit", "stale", "unrelated", "redundant",
+                                  "redundant_challenger", "circular", "missing_target_evidence"])
 def test_witnessed_variable_rule_revision_preserves_other_instances(projects, mode):
     from memory_server.cognitive_store import propose_formal_statement
     from memory_server.steelprint import MemorySteelprint
@@ -1472,7 +1473,9 @@ def test_witnessed_variable_rule_revision_preserves_other_instances(projects, mo
     def record(key, text, **kwargs):
         return put(store, p, key, stmt(text), refs=[evidence], **kwargs)
 
-    target = put(store, p, "rule", stmt("If edge(?x,b), then path(?x,b)."),
+    target_text = ("If path(?x,b), then path(?x,b)." if mode == "circular"
+                   else "If edge(?x,b), then path(?x,b).")
+    target = put(store, p, "rule", stmt(target_text),
                  refs=[evidence] if mode != "missing_target_evidence" else ["synthetic-evidence"])
     challenge_text = "Assert not other(a,b)." if mode == "unrelated" else "Assert not path(a,b)."
     counter = put(store, p, "counter", stmt(challenge_text), kind="counterexample",
@@ -1482,11 +1485,12 @@ def test_witnessed_variable_rule_revision_preserves_other_instances(projects, mo
     trusted = record("trusted", "Assert trusted(c).")
     refs = [reference(item) for item in (left, right, trusted)]
     ids = ["rule", "counter", "left", "right", "trusted"]
-    if mode in ("unrelated", "redundant"):
-        # An unrelated contradiction or an earlier independent proof of the
-        # same conclusion must not count as a witnessed instance of the rule.
-        extra = record("aaa", "Assert other(a,b)." if mode == "unrelated"
-                       else "Assert path(a,b).")
+    if mode in ("unrelated", "redundant", "redundant_challenger", "circular"):
+        # An earlier proof must not hide a genuine direct rule instance,
+        # but an unrelated or circular instance still cannot qualify.
+        extra = record("aaa", {"unrelated": "Assert other(a,b).",
+                               "redundant_challenger": "Assert not path(a,b)."
+                               }.get(mode, "Assert path(a,b)."))
         refs.append(reference(extra))
         ids.append("aaa")
     pair = (reference(target), reference(counter))
@@ -1502,7 +1506,7 @@ def test_witnessed_variable_rule_revision_preserves_other_instances(projects, mo
         p, [pair], context_refs=refs)["candidates"] == []
     assert passport(store, p, asset_ids=ids) == before
     assert not store.db.conn.in_transaction
-    if mode in ("unrelated", "redundant", "missing_target_evidence"):
+    if mode in ("unrelated", "circular", "missing_target_evidence"):
         assert report["status"] == "not_assessed"
         assert report["reason"] == (
             "variable_target_evidence_unavailable" if mode == "missing_target_evidence"
@@ -1511,14 +1515,27 @@ def test_witnessed_variable_rule_revision_preserves_other_instances(projects, mo
         return
 
     assert report["status"] == "formal_conflict"
-    assert report["variable_counterexamples"] == [{
+    witnessed = {
         "target": target, "challenger": counter,
         "target_literal": "path(a,b)", "challenger_literal": "!path(a,b)",
-    }]
+    }
+    if mode == "redundant":
+        witnessed["alternate_target_witness"] = [left, target]
+    if mode == "redundant_challenger":
+        witnessed["alternate_challenger_witness"] = [counter]
+    assert report["variable_counterexamples"] == [witnessed]
     assert report["conflicts"] == [{
-        "symbol": "path(a,b)", "positive_witness": [left, target],
-        "negative_witness": [counter],
+        "symbol": "path(a,b)",
+        "positive_witness": [extra] if mode == "redundant" else [left, target],
+        "negative_witness": [extra] if mode == "redundant_challenger" else [counter],
     }]
+    if mode == "redundant":
+        assert report["proposal"]["remaining_conflicts"] == ["path(a,b)"]
+        assert report["proposal"]["removed_conflicts"] == []
+        assert report["proposal"]["removed_literals"] == []
+        assert "path(c,b)" in report["proposal"]["remaining_literals"]
+        assert passport(store, p, asset_ids=ids) == before
+        return
     assert report["proposal"]["removed_conflicts"] == ["path(a,b)"]
     assert report["proposal"]["removed_literals"] == ["path(a,b)"]
     assert "path(c,b)" in report["proposal"]["remaining_literals"]
