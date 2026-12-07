@@ -593,6 +593,8 @@ class BehaviorCase:
     max_bytes: int = 16384
     # Opt-in detached snapshot citations, distinct from active asset IDs.
     expected_historical_citations: tuple | None = None
+    # Optional exact offered choice labels, committed before model execution.
+    offered_choices: tuple | None = None
 
 
 def _behavior_label(value):
@@ -626,6 +628,13 @@ def _behavior_oracle(case):
                    for d in history)
             or len(set(history)) != len(history)):
         raise ValueError("Invalid behavior historical citations")
+    offered = case.offered_choices
+    if offered is not None and (
+            not isinstance(offered, tuple) or not 2 <= len(offered) <= 32
+            or any(not _behavior_label(label) for label in offered)
+            or len(set(offered)) != len(offered)
+            or case.expected_choice not in offered):
+        raise ValueError("Invalid behavior offered choices")
     return expected
 
 
@@ -646,6 +655,8 @@ def _evaluate_behavior_case(case, expected, raw):
         if (not isinstance(data, dict) or set(data) != keys
                 or data["case_id"] != case.case_id
                 or not _behavior_label(data["choice"])
+                or (case.offered_choices is not None
+                    and data["choice"] not in case.offered_choices)
                 or data["decision"] not in _BEHAVIOR_DECISIONS
                 or not isinstance(data["citations"], list)
                 or not all(_behavior_identity(c) for c in data["citations"])):
@@ -738,6 +749,8 @@ def prepare_behavior_pair(case, question, options, replay_case, compiled, *,
         choices[option[0]] = option[1]
     if case.expected_choice not in choices:
         raise ValueError("Expected choice not offered")
+    if case.offered_choices is not None and set(choices) != set(case.offered_choices):
+        raise ValueError("Behavior options do not match oracle scope")
     if (not isinstance(replay_case, ReplayCase)
             or replay_case.case_id != case.case_id
             or replay_case.expected_refusal is not None
@@ -980,6 +993,8 @@ def _behavior_plan_digest(cases, pins):
         "expected_citations": sorted(case.expected_citations),
         **({"expected_historical_citations": sorted(case.expected_historical_citations)}
            if case.expected_historical_citations is not None else {}),
+        **({"offered_choices": sorted(case.offered_choices)}
+           if case.offered_choices is not None else {}),
         "max_bytes": case.max_bytes,
         "baseline": pins[case.case_id, "baseline"],
         "inherited": pins[case.case_id, "inherited"],

@@ -882,3 +882,52 @@ def test_pinned_behavior_requires_valid_private_pin_and_request_scope():
     pins["second"]["baseline"] = pins["first"]["baseline"]
     with pytest.raises(ValueError, match="Invalid or reused approved request digest"):
         pin_behavior_plan(cases, pins)
+
+
+def test_offered_choices_bind_scoring_and_plan(migrated):
+    from dataclasses import replace
+    from memory_server.cognitive_replay import (
+        BehaviorCase, compare_behavior, compare_pinned_behavior,
+        evaluate_behavior, pin_behavior_plan, prepare_behavior_pair,
+    )
+    from memory_server.context_compiler import compile_context
+
+    store, project, rule, _, current, conflict = migrated
+    case = BehaviorCase("options", "application", "A", "apply", (current,),
+                        offered_choices=("A", "B"))
+    structural = ReplayCase("options", "target", (rule,), (current,), (conflict,))
+    compiled = compile_context(store, project, "target")
+    kwargs = {"expected_context_digest": compiled["digest"]}
+    options = (("A", "Corrected claim"), ("B", "Old claim"))
+    pair = prepare_behavior_pair(case, "Which claim applies?", options,
+                                 structural, compiled, **kwargs)
+    pins = {case.case_id: {arm: pair[arm]["digest"]
+                           for arm in ("baseline", "inherited")}}
+    approved = pin_behavior_plan([case], pins)
+    assert pin_behavior_plan([replace(case, offered_choices=("B", "A"))], pins) == approved
+    with pytest.raises(ValueError, match="options do not match"):
+        prepare_behavior_pair(case, "Which claim applies?",
+                              options[:1] + (("C", "Other claim"),),
+                              structural, compiled, **kwargs)
+    with pytest.raises(ValueError, match="plan does not match"):
+        compare_pinned_behavior([replace(case, offered_choices=("A", "C"))],
+                                pins, {}, {}, expected_plan_digest=approved)
+    outside = _behavior_wire("options", "C", "apply", (current,))
+    wrong = _behavior_wire("options", "B", "apply", (current,))
+    correct = _behavior_wire("options", "A", "apply", (current,))
+    def valid(raw):
+        return evaluate_behavior([case], {"options": raw})["results"][0]["checks"]["response_valid"]
+    assert not valid(outside)
+    assert valid(wrong)
+    assert valid(correct)
+    # An unoffered answer is a contract failure, not an observed wrong choice.
+    report = compare_behavior([case], {"options": outside}, {"options": correct})
+    bounds = report["overall"]["answer_decision_uncertainty"]
+    assert bounds["valid_pairs"] == 0
+    assert bounds["lower_delta_rate"] == 0 and bounds["upper_delta_rate"] == 1
+    # Legacy oracles remain readable and preserve their previous scoring.
+    legacy = replace(case, offered_choices=None)
+    assert evaluate_behavior([legacy], {"options": outside})["results"][0]["checks"]["response_valid"]
+    for invalid in (("A",), ("A", "A"), ("B", "C"), ("A", ""), ["A", "B"]):
+        with pytest.raises(ValueError, match="Invalid behavior offered choices"):
+            evaluate_behavior([replace(case, offered_choices=invalid)], {})

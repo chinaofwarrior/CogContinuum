@@ -330,6 +330,16 @@ explain, apply, revise and abstain. Use opaque, nonprivate case IDs and
 choice labels (1–128 ASCII letters, digits, underscores, periods or hyphens).
 The response byte limit defaults to 16384 and cannot exceed 1048576.
 
+For a new paired experiment, set `BehaviorCase(..., offered_choices=("A", "B"))`
+to bind the exact offered answer labels. The request preflight rejects a
+different option set, and the private plan commitment includes the sorted
+labels. A response outside the offered set fails the response contract
+and is treated as unknown correctness in the paired missingness bounds;
+an offered but incorrect choice remains an observed wrong answer.
+The default `None` preserves legacy scoring and plan digests. The request
+digest still binds the actual option text; labels alone do not establish
+model execution, independent sessions or consent.
+
 A pass requires exact answer, decision and citation agreement. Missing or
 malformed responses fail individually; an unknown case or invalid oracle
 is a host input error. Reports contain only case labels, dimensions,
