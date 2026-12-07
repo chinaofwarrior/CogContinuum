@@ -885,8 +885,13 @@ The same transaction rechecks the original training preview and strict
 local review dependencies, then evaluates the fixed rule without searching
 or ranking on the validation partition. The report counts corrected
 counterexamples (the challenged conclusion disappears and its opposite
-remains), preserved direct target proofs and introduced conflicts. A
-failed validation is reported as such; no candidate is automatically
+remains), preserved direct target proofs with consistent support for every
+new guard at the preserved binding, and introduced conflicts. A pre-existing
+contradiction of a newly learned guard (including an indirectly derived
+opposite) invalidates that preserved instance even if the paraconsistent
+closure still derives the target and introduces no new conflicts. This
+tightens the evaluation metric without changing the underlying logic engine.
+A failed validation is reported as such; no candidate is automatically
 adopted and no validation preview authorizes a write.
 
 This is a bounded local holdout check for rules with one or two variables
