@@ -832,6 +832,28 @@ The existing reviewed writer revalidates the preview in its write
 transaction. No general rule is automatically revised or inferred from a
 single exception; legacy syntax and authorization boundaries are unchanged.
 
+For opt-in multi-instance narrowing research, the trusted local host can
+call `CognitiveStore.generate_formal_narrowing_candidates(project_id,
+pairs, context_refs=..., preserve_literals=..., verify_local_reviews=True)`.
+This currently supports one target rule with one variable present in its
+head, up to sixteen explicit witnessed challenger pairs, and one to sixteen
+distinct nonconflicting ground conclusions to preserve. Every preserved
+conclusion must have a finite direct witness from the original target, not
+just a matching predicate or an independent proof. Candidate guards are
+single signed unary predicates actually asserted in the selected, evidence-
+eligible ground context. Every preserved binding must have that assertion;
+no challenged binding may derive the guard, and no preserved binding may
+derive its opposite. Missing guard support does not mean explicit negation.
+The original head and all original premises are kept. At most eight
+distinct guard hypotheses are compared through the existing counterfactual
+preview engine, including all residual conflicts and lost consequences.
+Overflow is rejected, not silently truncated. The result is an unranked
+research report, not proof of a general law or a write authorization. The
+host must independently review any selected candidate and use the existing
+transactional reviewed writer with a fresh preview. The legacy automatic
+ground-counterexample adoption API is unchanged. No network calls, new
+storage, evidence discovery or remote tool endpoint are introduced.
+
 The deterministic forward closure derives only consequences of selected
 rules. If both a symbol and its explicit negation are derived, the result
 is `formal_conflict` with the symbol and exact revision identities of one
