@@ -5,7 +5,7 @@ import sys
 
 import pytest
 from starlette.testclient import TestClient
-from starlette.responses import PlainTextResponse
+from starlette.responses import PlainTextResponse, StreamingResponse
 
 from memory_server.http_boundary import (
     local_bind_host, protect_http_app, validate_owner_token,
@@ -52,10 +52,45 @@ def test_gate_rejects_before_application_and_strips_credential():
     assert not called
     response = client.get("/health", headers={"Authorization": "bearer " + token})
     assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
     assert len(called) == 1
     assert not any(k.lower() == b"authorization" for k, v in called[0]["headers"])
     assert token not in response.text
     assert protect_http_app(app, validate_owner_token(None)) is app
+
+
+@pytest.mark.parametrize("status", [200, 400, 500])
+def test_authenticated_streams_are_non_storable(status):
+    token = "synthetic_" + "z" * 32
+
+    async def body():
+        yield b"synthetic "
+        yield b"stream"
+
+    async def app(scope, receive, send):
+        await StreamingResponse(body(), status_code=status,
+                                headers={"Cache-Control": "no-cache, no-transform"},
+                                media_type="text/event-stream")(scope, receive, send)
+
+    client = TestClient(protect_http_app(app, validate_owner_token(token)))
+    with client.stream("GET", "/mcp", headers={"Authorization": "Bearer " + token}) as response:
+        assert response.status_code == status
+        assert set(part.strip() for part in response.headers["cache-control"].split(",")) == {
+            "no-cache", "no-transform", "no-store"}
+        assert response.read() == b"synthetic stream"
+    denied = client.get("/mcp")
+    assert denied.status_code == 401
+    assert denied.headers["cache-control"] == "no-store"
+    # This fixture implements HTTP only, not ASGI lifespan. Use the same
+    # request-only TestClient mode as above and close it explicitly.
+    unprotected = TestClient(protect_http_app(app, None))
+    try:
+        with unprotected.stream("GET", "/mcp") as response:
+            assert response.status_code == status
+            assert response.headers["cache-control"] == "no-cache, no-transform"
+            assert response.read() == b"synthetic stream"
+    finally:
+        unprotected.close()
 
 
 def test_production_http_startup_and_real_sdk_tool(tmp_path):
@@ -106,6 +141,7 @@ def run(app, **kwargs):
         assert c.post("/mcp", headers={"Accept":headers["Accept"]}, json=call).status_code == 401
         response = c.post("/mcp", headers=headers, json=call)
         assert response.status_code == 200, response.text
+        assert "no-store" in response.headers["cache-control"]
         data = response.json()["result"]
         assert not data.get("isError"), data
         assert "Required" in json.dumps(data)

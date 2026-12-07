@@ -55,7 +55,9 @@ def run(app, **kwargs):
     with TestClient(app, base_url="http://127.0.0.1:8765") as c:
         assert c.get("/health").status_code == 401
         auth = {"Authorization": "Bearer " + token}
-        assert c.get("/health", headers=auth).json()["mode"] == "scoped-cognitive-reader"
+        health = c.get("/health", headers=auth)
+        assert health.json()["mode"] == "scoped-cognitive-reader"
+        assert "no-store" in health.headers["cache-control"]
         h = {**auth, "Accept": "application/json, text/event-stream"}
         init = c.post("/mcp", headers=h, json={
             "jsonrpc":"2.0", "id":1, "method":"initialize",
@@ -63,12 +65,14 @@ def run(app, **kwargs):
                       "clientInfo":{"name":"synthetic-scope","version":"1"}}
         })
         assert init.status_code == 200, init.text
+        assert "no-store" in init.headers["cache-control"]
         h["MCP-Protocol-Version"] = init.json()["result"]["protocolVersion"]
         if stateful:
             h["Mcp-Session-Id"] = init.headers["Mcp-Session-Id"]
         notification = c.post("/mcp", headers=h, json={
             "jsonrpc":"2.0", "method":"notifications/initialized"})
         assert notification.status_code == 202, notification.text
+        assert "no-store" in notification.headers["cache-control"]
 
         def rpc(method, params=None):
             body = {"jsonrpc":"2.0","id":2,"method":method}
@@ -76,6 +80,7 @@ def run(app, **kwargs):
                 body["params"] = params
             r = c.post("/mcp", headers=h, json=body)
             assert r.status_code == 200, r.text
+            assert "no-store" in r.headers["cache-control"]
             return r.json()
 
         def call(name, **args):
