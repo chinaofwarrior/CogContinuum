@@ -451,8 +451,14 @@ Here `prepared_pairs` maps case IDs to outputs from `prepare_behavior_pair`.
 The explicitly supplied callable `host_adapter(serialized_messages)` returns
 raw response text. It must use an independent, equivalently configured
 session for each call. The runner validates the entire schedule and hashes
-the exact serialized bytes before the first invocation, then dispatches
-the detached wires once each in case-ID order, baseline before inherited.
+the exact serialized bytes before the first invocation. It also rechecks
+the question schema, response contract, byte budget and offered labels
+against the scoring oracle (including the expected choice), and matches the
+claimed context digest to the actual raw JSON or canonical chat envelope.
+A matching request pin alone does not bypass these checks. The runner then
+dispatches the detached wires once each in case-ID order, baseline before
+inherited. These checks do not repeat the independent structural replay or
+establish the provenance or authorization of a caller-supplied context.
 The oracle is not passed to the adapter. Adapter exceptions are counted as
 missing observations, without retries or exception text in the report;
 invalid returned responses still fail the existing scoring contract.
