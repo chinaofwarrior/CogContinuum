@@ -1490,9 +1490,26 @@ class CognitiveStore:
                     raise ValueError("Preserved literals require nonconflicting direct target witnesses")
                 replacement = [(key, *candidate) if key == target_key else (key, ps, h)
                                for key, ps, h in rules]
-                retained = sum(_formal_closure(replacement, direct_probe=(target_key, lit))
-                               is not None for lit in preserve)
                 after = set(proposed["derived_literals"])
+
+                def retains_consistent_guard_proof(literal):
+                    # A paraconsistent closure can prove the target even
+                    # when a newly learned guard is explicitly contradicted.
+                    # Such a binding is not a successful held-out instance.
+                    _, head_terms = _literal_parts(head)
+                    _, values = _literal_parts(literal)
+                    env = dict(zip(head_terms, values))
+                    for guard in added:
+                        predicate, terms = _literal_parts(guard)
+                        args = ",".join(env[term] for term in terms)
+                        opposite = predicate[1:] if predicate.startswith("!") else "!" + predicate
+                        if (f"{predicate}({args})" not in after
+                                or f"{opposite}({args})" in after):
+                            return False
+                    return _formal_closure(
+                        replacement, direct_probe=(target_key, literal)) is not None
+
+                retained = sum(retains_consistent_guard_proof(lit) for lit in preserve)
                 corrected = sum(lit not in after and
                                 (lit[1:] if lit.startswith("!") else "!" + lit) in after
                                 for lit in bad)
