@@ -529,7 +529,7 @@ def _prepare_counterexample_review(conn, project_id, target_ref, challenger_ref,
 
 # Explicit opt-in formal fragment; never infer a proposition from free text.
 # Ground predicates have one to three ordered constant arguments.
-# Legacy rules are ground-only; explicit variable rules are context premises.
+# Legacy rules are ground-only; variable targets require witnessed counterexamples.
 _LOGIC_LITERAL = re.compile(r"!?[A-Za-z][A-Za-z0-9_.-]{0,63}(?:\([A-Za-z0-9_][A-Za-z0-9_.-]{0,63}(?:,[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}){0,2}\))?")
 
 
@@ -666,7 +666,8 @@ def _variable_instances(premises, conclusion, derived, fact_index, charge):
             for env, proof in matches]
 
 
-def _formal_closure(rules, *, include_literals=False, include_witnesses=False):
+def _formal_closure(rules, *, include_literals=False, include_witnesses=False,
+                    direct_origins=None):
     """Forward chaining over explicitly signed literals; no explosion."""
     derived = {}
     variable_rules = any(any("?" in p for p in premises) for _, premises, _ in rules)
@@ -700,6 +701,10 @@ def _formal_closure(rules, *, include_literals=False, include_witnesses=False):
                 if variable_rules and len(derived) >= _VARIABLE_FACT_LIMIT:
                     raise ValueError("Formal variable inference budget exceeded")
                 derived[literal] = proof | {identity}
+                if direct_origins is not None:
+                    # The origin is the rule that actually produced the first
+                    # deterministic proof, not an arbitrary member of its witness.
+                    direct_origins[literal] = identity
                 if variable_rules:
                     head, values = _literal_parts(literal)
                     fact_index.setdefault((head, len(values)), []).append((literal, values))
@@ -1072,7 +1077,12 @@ class CognitiveStore:
                     continue
                 target = _resolve_cognitive_reference(target_ref, revisions)
                 challenger = _resolve_cognitive_reference(challenger_ref, revisions)
-                target_premises, target_literal = _formal_rule(target["statement"])
+                target_rule = _formal_rule(target["statement"])
+                # Never turn a general rule into one ground counterexample
+                # automatically. General-rule replacements are host supplied.
+                if target_rule is None:
+                    continue
+                target_premises, target_literal = target_rule
                 challenge_premises, challenge_literal = _formal_rule(challenger["statement"])
                 opposite = (target_literal[1:] if target_literal.startswith("!")
                             else "!" + target_literal)
@@ -1164,13 +1174,22 @@ class CognitiveStore:
             result["reason"] = "context_evidence_unavailable"
             return result
         rules = []
+        def key_for(ref):
+            identity = _revision_identity(_resolve_cognitive_reference(ref, revisions))
+            return (identity["asset_id"], identity["revision"], identity["digest"])
+
+        target_keys = {key_for(target) for target, _ in pairs}
+        challenger_keys = {key_for(challenger) for _, challenger in pairs}
+        variable_targets = set()
         for key, asset in sorted(selected.items()):
-            # Variables are permitted only in explicitly selected premises.
-            # Pair targets, challengers and proposed replacements stay ground-only.
-            rule = _formal_rule(asset["statement"], allow_variables=key in context_keys)
+            # General rules can be explicit targets, never challengers.
+            rule = _formal_rule(asset["statement"], allow_variables=(
+                key in context_keys or key in target_keys - challenger_keys))
             if rule is None or asset["kind"] == "constraint":
                 result["reason"] = "unsupported_statement"
                 return result
+            if key in target_keys and any(_variables(p) for p in rule[0]):
+                variable_targets.add(key)
             rules.append((key, *rule))
         if not pairs:
             # Standalone inference exposes a proof for each conclusion, not
@@ -1181,8 +1200,36 @@ class CognitiveStore:
                 rules, include_witnesses=True)
             result["premise_evidence"] = context_reports
         else:
+            origins = {} if variable_targets else None
             result["conflicts"], result["derived_literals"] = _formal_closure(
-                rules, include_literals=True)
+                rules, include_literals=True, direct_origins=origins)
+            if variable_targets:
+                conclusions = {key: conclusion for key, _, conclusion in rules}
+                witnessed = []
+                for pair, report in zip(sorted(pairs), pair_reports):
+                    target_key, challenger_key = map(key_for, pair)
+                    if target_key not in variable_targets:
+                        continue
+                    evidence = _eligible_review_spans(
+                        conn, project_id, selected[target_key], revisions,
+                        bind_evidence_identity=True)
+                    if not evidence:
+                        result["reason"] = "variable_target_evidence_unavailable"
+                        return result
+                    # Bind the rule's own evidence to the preview, not just
+                    # the counterexample. No extra evidence body is exposed.
+                    report["target_eligible_evidence"] = evidence
+                    challenged = conclusions[challenger_key]
+                    opposite = challenged[1:] if challenged.startswith("!") else "!" + challenged
+                    if (origins.get(challenged) != challenger_key
+                            or origins.get(opposite) != target_key):
+                        result["reason"] = "variable_counterexample_not_witnessed"
+                        return result
+                    witnessed.append({"target": report["target"],
+                                      "challenger": report["challenger"],
+                                      "target_literal": opposite,
+                                      "challenger_literal": challenged})
+                result["variable_counterexamples"] = witnessed
         result["status"] = ("formal_conflict" if result["conflicts"]
                             else "no_derived_conflict")
         if proposals is not None:
@@ -1190,7 +1237,7 @@ class CognitiveStore:
             for ref, statement in sorted(proposals.items()):
                 identity = _revision_identity(_resolve_cognitive_reference(ref, revisions))
                 key = (identity["asset_id"], identity["revision"], identity["digest"])
-                rule = _formal_rule(statement)
+                rule = _formal_rule(statement, allow_variables=key in variable_targets)
                 if rule is None:
                     result["proposal"]["reason"] = "unsupported_statement"
                     return result
