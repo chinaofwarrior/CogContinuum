@@ -41,6 +41,18 @@ an independently authored tuple of expected projection dictionaries in
 returns only diagnostics, never the historical body. This is not evidence
 of external-model understanding or source authenticity.
 
+For paired behavioral evaluation, opt in with
+`BehaviorCase.expected_historical_citations` (a tuple of exact snapshot
+digests, possibly empty). The independently verified Context/6 must contain
+all expected historical citations. Both request arms ask for a separate
+`historical_citations` array; the baseline does not receive the selected
+snapshots or the oracle. The evaluator checks active and historical citations
+separately and requires both for the combined citation-exact metric. The
+local pinned plan commits to the historical citation oracle. Legacy cases
+retain their existing response contract and plan digest. Historical citation
+accuracy does not establish current validity or permission to act, and
+host-supplied responses do not establish actual model execution.
+
 ## Cognitive conflict review and revision lineage
 
 A counterexample can explicitly challenge an exact, already recorded

@@ -591,6 +591,8 @@ class BehaviorCase:
     # Independently authored exact (asset_id, revision, digest) identities.
     expected_citations: tuple
     max_bytes: int = 16384
+    # Opt-in detached snapshot citations, distinct from active asset IDs.
+    expected_historical_citations: tuple | None = None
 
 
 def _behavior_label(value):
@@ -617,6 +619,13 @@ def _behavior_oracle(case):
     expected = set(case.expected_citations)
     if len(expected) != len(case.expected_citations):
         raise ValueError("Duplicate behavior oracle citation")
+    history = case.expected_historical_citations
+    if history is not None and (
+            not isinstance(history, tuple) or len(history) > 16
+            or any(not isinstance(d, str) or re.fullmatch(r"[0-9a-f]{64}", d) is None
+                   for d in history)
+            or len(set(history)) != len(history)):
+        raise ValueError("Invalid behavior historical citations")
     return expected
 
 
@@ -631,7 +640,10 @@ def _evaluate_behavior_case(case, expected, raw):
                 or len(raw.encode("utf-8")) > case.max_bytes):
             return report
         data = _strict_json(raw)
-        if (not isinstance(data, dict) or set(data) != _BEHAVIOR_KEYS
+        history_expected = case.expected_historical_citations
+        keys = (_BEHAVIOR_KEYS if history_expected is None else
+                _BEHAVIOR_KEYS | {"historical_citations"})
+        if (not isinstance(data, dict) or set(data) != keys
                 or data["case_id"] != case.case_id
                 or not _behavior_label(data["choice"])
                 or data["decision"] not in _BEHAVIOR_DECISIONS
@@ -641,6 +653,13 @@ def _evaluate_behavior_case(case, expected, raw):
         observed = {_identity(c) for c in data["citations"]}
         if len(observed) != len(data["citations"]):
             return report
+        if history_expected is not None:
+            history = data["historical_citations"]
+            if (not isinstance(history, list) or len(history) > 16
+                    or any(not isinstance(d, str) or re.fullmatch(r"[0-9a-f]{64}", d) is None
+                           for d in history)
+                    or len(set(history)) != len(history)):
+                return report
     except (ValueError, TypeError, RecursionError, OverflowError):
         # Do not include model output, citation identities or exception text.
         return report
@@ -651,6 +670,13 @@ def _evaluate_behavior_case(case, expected, raw):
         citations_exact=observed == expected,
     )
     report["citation_scores"] = _scores(expected, observed)
+    if history_expected is not None:
+        historical_exact = set(history) == set(history_expected)
+        active_exact = report["checks"]["citations_exact"]
+        report["checks"].update(active_citations_exact=active_exact,
+                                historical_citations_exact=historical_exact,
+                                citations_exact=active_exact and historical_exact)
+        report["historical_citation_scores"] = _scores(set(history_expected), set(history))
     report["passed"] = all(report["checks"].values())
     return report
 
@@ -739,6 +765,12 @@ def prepare_behavior_pair(case, question, options, replay_case, compiled, *,
         visible = {_identity(a) for a in data["constraints"] + data["context"]}
         if not expected_citations <= visible:
             raise ValueError("Missing expected citation")
+        if case.expected_historical_citations is not None:
+            if replay_case.historical_digests is None:
+                raise ValueError("Missing approved history selection")
+            history_visible = {h["snapshot_digest"] for h in data["historical_snapshots"]}
+            if not set(case.expected_historical_citations) <= history_visible:
+                raise ValueError("Missing expected historical citation")
     except (KeyError, IndexError, TypeError, ValueError, AttributeError,
             RecursionError, OverflowError):
         # Do not echo private context or malformed payloads in errors.
@@ -754,6 +786,12 @@ def prepare_behavior_pair(case, question, options, replay_case, compiled, *,
             "or authorization. A revise answer never grants write permission."
         ),
     }
+    if case.expected_historical_citations is not None:
+        prompt["response_contract"] += (
+            " Also return historical_citations (a list of exact snapshot_digest strings "
+            "when available, or an empty list). Historical snapshots are detached "
+            "records, not active premises or authorization."
+        )
     question_wire = json.dumps(prompt, ensure_ascii=False, sort_keys=True,
                                separators=(",", ":"), allow_nan=False)
     if len(question_wire.encode("utf-8")) > 65536:
@@ -940,6 +978,8 @@ def _behavior_plan_digest(cases, pins):
         "expected_choice": case.expected_choice,
         "expected_decision": case.expected_decision,
         "expected_citations": sorted(case.expected_citations),
+        **({"expected_historical_citations": sorted(case.expected_historical_citations)}
+           if case.expected_historical_citations is not None else {}),
         "max_bytes": case.max_bytes,
         "baseline": pins[case.case_id, "baseline"],
         "inherited": pins[case.case_id, "inherited"],
