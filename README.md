@@ -835,7 +835,7 @@ single exception; legacy syntax and authorization boundaries are unchanged.
 For opt-in multi-instance narrowing research, the trusted local host can
 call `CognitiveStore.generate_formal_narrowing_candidates(project_id,
 pairs, context_refs=..., preserve_literals=..., verify_local_reviews=True)`.
-This currently supports one target rule with one variable present in its
+By default this supports one target rule with one variable present in its
 head, up to sixteen explicit witnessed challenger pairs, and one to sixteen
 distinct nonconflicting ground conclusions to preserve. Every preserved
 conclusion must have a finite direct witness from the original target, not
@@ -857,6 +857,14 @@ all original premises, respects the sixteen-premise and eight-candidate
 limits, and uses the same full selected-network comparison. The `guard`
 label joins the two literals with ` and `; the canonical proposed statement
 is authoritative. Default `max_guards=1` retains the previous behavior.
+With explicit `max_guard_arity=2`, the same search supports targets with
+one or two variables, all appearing in the head, and signed unary or
+ordered binary guards over existing head variables. Both argument orders
+are studied independently for a binary predicate; no constants, repeated
+guard arguments, new variables or latent predicates are invented. Support
+must still be asserted for every preserved binding and indirect support
+counts against separation of challenged bindings. The existing candidate,
+context and premise budgets apply. The default arity remains one.
 The result is an unranked research report, not proof of a general law or a
 write authorization. These are observed-instance hypotheses, not held-out
 validation; absent guard support is not a negative fact. The
@@ -881,8 +889,9 @@ remains), preserved direct target proofs and introduced conflicts. A
 failed validation is reported as such; no candidate is automatically
 adopted and no validation preview authorizes a write.
 
-This is a bounded local holdout check for single-variable rules with one
-or two added unary guards. The training preview digest commits to the
+This is a bounded local holdout check for rules with one or two variables
+and one or two added unary or ordered binary guards over existing head
+variables. The original premises and head must be retained. The training preview digest commits to the
 formal preview, not the time of candidate selection or the host's positive
 example labels. Disjoint selected assets and statements do not establish
 independent data collection, source independence, absence of indirect
@@ -920,6 +929,7 @@ reading storage. A successful match adds only
 The optional argument preserves existing callers. This is not a trusted
 timestamp, signature, proof of data withholding or authorization to write;
 the host can recompute a digest and must independently preserve the original.
+Keep the digest private: low-entropy plans may be guessable.
 The function does not read evidence, validate the plan's semantic soundness,
 store a commitment or send anything over the network.
 

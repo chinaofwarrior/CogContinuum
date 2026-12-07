@@ -2469,3 +2469,84 @@ def test_frozen_narrowing_holdout_evaluation(projects):
         evaluate(dp, dr, dg)
     assert passport(store, p, asset_ids=ids) == before
     assert not store.db.conn.in_transaction
+
+
+def test_relational_narrowing_and_frozen_holdout(projects):
+    from memory_server.cognitive_store import propose_formal_statement
+    from memory_server.steelprint import MemorySteelprint
+
+    store, p, q = projects
+    steel = MemorySteelprint(store.db)
+
+    def evidence(label):
+        source = steel.register_source(p, "synthetic://" + label, content=label)
+        return "steelprint:" + steel.add_evidence(source["id"], label)["id"]
+
+    def stmt(text):
+        return propose_formal_statement(text)["statement"]
+
+    train_span = evidence("relational-training")
+    target = put(store, p, "relational-rule",
+                 stmt("If edge(?x,?y), then path(?x,?y)."), refs=[train_span])
+    target_ref = reference(target)
+
+    def partition(label, x, y, span, *, inverted=False):
+        # The two pairs share both entities but reverse their ordered roles.
+        # Only a relational guard, not a unary property of either entity,
+        # distinguishes these two directed instances.
+        challenge = put(store, p, label + "-challenge",
+                        stmt(f"Assert not path({y},{x})."), kind="counterexample",
+                        refs=[target_ref, span])
+        a, b = (y, x) if inverted else (x, y)
+        literals = [f"edge({x},{y})", f"edge({y},{x})",
+                    f"trusted({a},{b})"]
+        facts = [put(store, p, f"{label}-fact-{i}", stmt("Assert " + lit + "."),
+                     refs=[span]) for i, lit in enumerate(literals)]
+        return ([(target_ref, reference(challenge))],
+                [reference(f) for f in facts], [f"path({x},{y})"])
+
+    pairs, refs, preserve = partition("rel-train", "a", "b", train_span)
+    options = dict(context_refs=refs, preserve_literals=preserve, verify_local_reviews=True)
+    assert store.generate_formal_narrowing_candidates(p, pairs, **options)["candidates"] == []
+    learned = store.generate_formal_narrowing_candidates(
+        p, pairs, max_guard_arity=2, **options)
+    assert [c["guard"] for c in learned["candidates"]] == ["trusted(?x,?y)"]
+    candidate = learned["candidates"][0]
+    assert candidate["proposed_statements"] == {
+        target_ref: stmt("If edge(?x,?y) and trusted(?x,?y), then path(?x,?y).")}
+    assert candidate["proposal"]["removed_conflicts"] == ["path(b,a)"]
+    assert candidate["proposal"]["introduced_conflicts"] == []
+    assert "path(a,b)" in candidate["proposal"]["remaining_literals"]
+    assert store.generate_formal_narrowing_candidates(
+        p, pairs, context_refs=refs[::-1], preserve_literals=preserve,
+        max_guard_arity=2, verify_local_reviews=True) == learned
+    assert store.generate_formal_narrowing_candidates(
+        q, pairs, max_guard_arity=2, **options) is None
+    for invalid in (True, 0, 3, 2.0, "2", None):
+        with pytest.raises(ValueError, match="max_guard_arity"):
+            store.generate_formal_narrowing_candidates(p, pairs, max_guard_arity=invalid, **options)
+
+    vp, vr, vg = partition("rel-pass", "c", "d", evidence("relational-validation"))
+    fp, fr, fg = partition("rel-fail", "e", "f", evidence("relational-failure"), inverted=True)
+    before = tuple(store.db.conn.iterdump())
+
+    def evaluate(vpairs, vrefs, vgood):
+        return store.evaluate_formal_narrowing_holdout(
+            p, pairs, candidate["proposed_statements"],
+            training_preview_digest=candidate["proposal"]["preview_digest"],
+            training_context_refs=refs, training_preserve_literals=preserve,
+            validation_pairs=vpairs, validation_context_refs=vrefs,
+            validation_preserve_literals=vgood, verify_disjoint_dependencies=True)
+
+    success = evaluate(vp, vr, vg)
+    assert success["training"] == success["validation"] == {
+        "preserved": 1, "preserve_total": 1, "corrected": 1,
+        "counterexample_total": 1, "introduced_conflicts": 0, "passed": True}
+    assert success["dependency_separation"] == "verified_declared_dependencies_only"
+    failure = evaluate(fp, fr, fg)
+    assert failure["training"]["passed"]
+    assert failure["validation"] == {
+        "preserved": 0, "preserve_total": 1, "corrected": 0,
+        "counterexample_total": 1, "introduced_conflicts": 0, "passed": False}
+    assert tuple(store.db.conn.iterdump()) == before
+    assert not store.db.conn.in_transaction
