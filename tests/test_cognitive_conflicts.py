@@ -1895,3 +1895,105 @@ def test_v4_later_receipt_matches_destination_disclosed_evidence(projects, tmp_p
             assert tuple(separate.conn.iterdump()) == before
         finally:
             separate.close()
+
+
+def test_v5_joint_transfer_is_atomic_and_preserves_detachment(projects, tmp_path):
+    """Exercise the full V5 path, including a failure after live evidence and receipts."""
+    from copy import deepcopy
+    from memory_server.cognitive_continuity import (
+        digest, validate_passport, recall_imported_receipt,
+        recall_imported_historical_snapshot, delete_imported_historical_snapshot,
+    )
+    from memory_server.steelprint import MemorySteelprint
+
+    store, p, q = projects
+    target, challenger, _, span = reviewed_fixture(store, p, q)
+    with store.db.conn:
+        store.db.conn.execute("UPDATE evidence_spans SET page_number=3 WHERE id=?",
+                              (span["id"],))
+    approved = store.prepare_counterexample_review(
+        p, reference(target), reference(challenger),
+        bind_evidence_identity=True)["eligible_evidence"]
+    successor = store.revise_from_counterexample(
+        p, target, challenger, statement="Corrected synthetic claim",
+        rationale="Synthetic review", reviewed_evidence=approved)
+    receipt = store.recall_revision_receipt(p, reference(successor))
+    steel = MemorySteelprint(store.db)
+    historical_body = "Synthetic detached history only."
+    mem = store.db.write_memory(p, "fact", "Synthetic history", historical_body)
+    source = steel.register_source(p, "synthetic://detached-history",
+                                   content="Synthetic historical source")
+    detached_span = steel.add_evidence(source["id"], "Synthetic historical quotation",
+                                       page_number=7)
+    stamp = steel.stamp_memory(mem["id"], [detached_span["id"]],
+                              "subject", "relation", "object")["evidence"][0]
+    store.db.update_memory(mem["id"], content="Revised synthetic content.")
+    args = (p, mem["id"], mem["steelprint_revision"], stamp["id"])
+    disclosure = dict(historical_content=historical_body, disclose_evidence=True)
+    preview = steel.prepare_historical_snapshot(*args, **disclosure)
+    snapshot = steel.export_historical_snapshot(
+        *args, expected_digest=preview["digest"], **disclosure)
+    key = snapshot["digest"]
+    options = dict(asset_ids=["target", "challenge"], evidence_ids=[span["id"]],
+                   receipt_successors=[reference(successor)],
+                   historical_snapshots=[snapshot])
+    with pytest.raises(ValueError, match="explicit location disclosure"):
+        passport(store, p, **options)
+    bundle = passport(store, p, include_locations=True, **options)
+    report = validate_passport(bundle)
+    assert report["evidence"] == report["receipts"] == report["historical_snapshots"] == 1
+    assert bundle["payload"]["schema"] == "cogcontinuum/passport/5"
+    history = passport(store, p, asset_ids=[], historical_snapshots=[snapshot])
+
+    other = MemoryDB(str(tmp_path / "joint-v5.db"))
+    try:
+        dest = other.create_project("synthetic-destination")["id"]
+        remote = CognitiveStore(other)
+        changed = deepcopy(bundle)
+        changed["payload"]["evidence"][0]["location"]["page_number"] = 4
+        changed["digest"] = digest(changed["payload"])
+        before = tuple(other.conn.iterdump())
+        with pytest.raises(ValueError, match="conflicts with archived receipt"):
+            import_passport(remote, dest, changed, expected_digest=changed["digest"])
+        assert tuple(other.conn.iterdump()) == before
+        assert not other.conn.in_transaction
+
+        # Trigger a late archive conflict after the other three record types
+        # would have been inserted. The entire transaction must roll back.
+        import_passport(remote, dest, history, expected_digest=history["digest"])
+        with other.conn:
+            other.conn.execute(
+                "UPDATE cognitive_imported_steelprints SET payload='{}' "
+                "WHERE project_id=? AND digest=?", (dest, key))
+        before = tuple(other.conn.iterdump())
+        with pytest.raises(ValueError, match="historical snapshot conflict"):
+            import_passport(remote, dest, bundle, expected_digest=bundle["digest"])
+        assert tuple(other.conn.iterdump()) == before
+        assert not other.conn.in_transaction
+        assert delete_imported_historical_snapshot(remote, dest, key, confirm=True)
+
+        result = import_passport(remote, dest, bundle, expected_digest=bundle["digest"])
+        assert result["inserted"] == len(bundle["payload"]["assets"])
+        assert result["evidence_inserted"] == result["receipts_inserted"] == 1
+        assert result["historical_snapshots_inserted"] == 1
+        again = import_passport(remote, dest, bundle, expected_digest=bundle["digest"])
+        assert again["inserted"] == again["evidence_inserted"] == 0
+        assert again["receipts_inserted"] == again["historical_snapshots_inserted"] == 0
+
+        archived = recall_imported_receipt(remote, dest, receipt["digest"],
+                                           verify_current_evidence=True)
+        assert archived["current_evidence"]["status"] == "verified_full_provenance"
+        assert archived["scope"] == "imported_history_not_local_review"
+        assert remote.recall_revision_receipt(dest, reference(successor)) is None
+        assert other.conn.execute("SELECT COUNT(*) FROM evidence_spans").fetchone()[0] == 1
+        assert other.conn.execute("SELECT COUNT(*) FROM memory_steelprints").fetchone()[0] == 0
+        assert historical_body not in str(remote.recall(dest, "target"))
+        exact = recall_imported_historical_snapshot(remote, dest, key, disclose=True)
+        assert exact == snapshot
+        assert passport(remote, dest, asset_ids=options["asset_ids"],
+                        evidence_ids=options["evidence_ids"], include_locations=True,
+                        imported_receipt_digests=[receipt["digest"]],
+                        historical_snapshots=[exact]) == bundle
+        assert not other.conn.in_transaction
+    finally:
+        other.close()
