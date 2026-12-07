@@ -2168,3 +2168,70 @@ def test_controlled_formal_proposal_preserves_signed_conditions_and_identity():
         "If Ready(?x) and not blocked(?x), then Allowed(?x).") == expected
     assert propose_formal_statement(
         "If not blocked(?x) and Ready(?x), then Allowed(?x).") == expected
+
+
+def test_generate_witnessed_unary_narrowing_candidates(projects):
+    from memory_server.cognitive_store import propose_formal_statement
+    from memory_server.steelprint import MemorySteelprint
+
+    store, p, q = projects
+    steel = MemorySteelprint(store.db)
+    source = steel.register_source(p, "synthetic://narrowing", content="Synthetic")
+    evidence = "steelprint:" + steel.add_evidence(source["id"], "Synthetic")["id"]
+
+    def stmt(text):
+        return propose_formal_statement(text)["statement"]
+
+    target = put(store, p, "rule", stmt("If edge(?x,b), then path(?x,b)."),
+                 refs=[evidence])
+    counters = [
+        put(store, p, "counter-" + value, stmt(f"Assert not path({value},b)."),
+            kind="counterexample", refs=[reference(target), evidence])
+        for value in ("a", "d")]
+    facts = []
+    for i, literal in enumerate([
+            "edge(a,b)", "edge(d,b)", "edge(c,b)", "edge(e,b)",
+            "trusted(c)", "trusted(e)", "safe(c)", "safe(e)", "safe(d)",
+            "partial(c)", "noisy(c)", "noisy(e)", "not noisy(e)",
+            "path(z,b)", "not blocked(c)", "not blocked(e)"]):
+        facts.append(put(store, p, f"fact-{i:02d}", stmt("Assert " + literal + "."),
+                         refs=[evidence]))
+    pairs = [(reference(target), reference(c)) for c in counters]
+    refs = [reference(f) for f in facts]
+    ids = [item["asset_id"] for item in [target, *counters, *facts]]
+    before = passport(store, p, asset_ids=ids)
+    preserve = ["path(c,b)", "path(e,b)"]
+    result = store.generate_formal_narrowing_candidates(
+        p, pairs, context_refs=refs, preserve_literals=preserve,
+        verify_local_reviews=True)
+    assert result["baseline"]["status"] == "formal_conflict"
+    assert [c["guard"] for c in result["candidates"]] == ["!blocked(?x)", "trusted(?x)"]
+    for candidate in result["candidates"]:
+        report = candidate["proposal"]
+        assert report["removed_conflicts"] == ["path(a,b)", "path(d,b)"]
+        assert report["removed_literals"] == ["path(a,b)", "path(d,b)"]
+        assert set(preserve) <= set(report["remaining_literals"])
+        assert report["introduced_conflicts"] == []
+        assert report["introduced_literals"] == []
+        compared = store.compare_formal_revision_candidates(
+            p, pairs, [candidate["proposed_statements"]], context_refs=refs,
+            verify_local_reviews=True)
+        assert compared["alternatives"] == [report]
+    assert store.generate_formal_narrowing_candidates(
+        p, list(reversed(pairs)), context_refs=list(reversed(refs)),
+        preserve_literals=list(reversed(preserve)), verify_local_reviews=True) == result
+    assert store.generate_formal_narrowing_candidates(
+        q, pairs, context_refs=refs, preserve_literals=preserve) is None
+    assert store.generate_formal_revision_candidates(
+        p, pairs, context_refs=refs)["candidates"] == []
+    with pytest.raises(ValueError, match="direct target witness"):
+        store.generate_formal_narrowing_candidates(
+            p, pairs, context_refs=refs, preserve_literals=["path(z,b)"])
+    with pytest.raises(ValueError, match="nonconflicting observed"):
+        store.generate_formal_narrowing_candidates(
+            p, pairs, context_refs=refs, preserve_literals=["path(a,b)"])
+    with pytest.raises(ValueError, match="distinct preserved ground"):
+        store.generate_formal_narrowing_candidates(
+            p, pairs, context_refs=refs, preserve_literals=["path(?x,b)"])
+    assert passport(store, p, asset_ids=ids) == before
+    assert not store.db.conn.in_transaction

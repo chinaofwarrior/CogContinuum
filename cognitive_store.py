@@ -1143,6 +1143,129 @@ class CognitiveStore:
                         joint_keys, proposals[len(keys):], alternatives[len(keys):])]
             return result
 
+    def generate_formal_narrowing_candidates(self, project_id, pairs, *, context_refs=(),
+                                             preserve_literals, verify_local_reviews=False):
+        """Hypothesize unary guards from explicitly selected ground context.
+
+        One single-variable target and its witnessed counterexamples are
+        compared against caller-selected nonconflicting observed conclusions.
+        Absence of a guard is not negation. No semantic truth, selection,
+        approval, persistence or new evidence disclosure is implied.
+        """
+        if type(verify_local_reviews) is not bool:
+            raise ValueError("verify_local_reviews must be boolean")
+        pairs = _joint_review_pairs(pairs)
+        context_refs = _formal_context_refs(context_refs, pairs)
+        targets = {target for target, _ in pairs}
+        if len(targets) != 1 or targets & {challenger for _, challenger in pairs}:
+            raise ValueError("Narrowing requires one distinct target")
+        if (not isinstance(preserve_literals, (list, tuple))
+                or not 1 <= len(preserve_literals) <= 16
+                or not all(isinstance(lit, str) and _LOGIC_LITERAL.fullmatch(lit)
+                           for lit in preserve_literals)
+                or len(set(preserve_literals)) != len(preserve_literals)):
+            raise ValueError("Explicit distinct preserved ground literals required (1–16)")
+        preserve = sorted(preserve_literals)
+        target_ref = next(iter(targets))
+        self._init()
+        conn = self.db.conn
+        with conn:
+            conn.execute("BEGIN")
+            revisions = {}
+            current = _verified_history(conn, project_id, revision_index=revisions)
+            baseline = self._assess_joint_logic_snapshot(
+                conn, project_id, pairs, None, revisions, current, context_refs)
+            if baseline is None:
+                return None
+            if verify_local_reviews:
+                self._require_formal_scope_reviews(conn, project_id, baseline, revisions)
+            result = {"scope": "local_formal_narrowing_hypotheses_only",
+                      "baseline": baseline, "preserve_literals": preserve,
+                      "candidates": []}
+            if baseline["status"] != "formal_conflict":
+                return result
+            target = _resolve_cognitive_reference(target_ref, revisions)
+            rule = _formal_rule(target["statement"], allow_variables=True)
+            if rule is None or target["kind"] == "constraint":
+                return result
+            premises, conclusion = rule
+            names = set().union(*(_variables(p) for p in premises))
+            if len(names) != 1 or _variables(conclusion) != names or len(premises) >= 16:
+                return result
+            name = next(iter(names))
+            variable = "?" + name
+            head, terms = _literal_parts(conclusion)
+
+            def binding(literal):
+                predicate, args = _literal_parts(literal)
+                if predicate != head or len(args) != len(terms):
+                    return None
+                values = {v for t, v in zip(terms, args) if t == variable}
+                if len(values) != 1 or any(t != variable and t != v
+                                           for t, v in zip(terms, args)):
+                    return None
+                return next(iter(values))
+
+            witnessed = baseline.get("variable_counterexamples", [])
+            if len(witnessed) != len(pairs):
+                return result
+            bad = {binding(item["target_literal"]) for item in witnessed}
+            good = {binding(lit) for lit in preserve}
+            conflicts = {item["symbol"] for item in baseline["conflicts"]}
+            derived = set(baseline["derived_literals"])
+            if (None in bad or None in good or bad & good
+                    or any(lit not in derived or lit.lstrip("!") in conflicts
+                           for lit in preserve)):
+                raise ValueError("Preserved literals must be nonconflicting observed target instances")
+            # A matching ground conclusion may have been produced by
+            # another rule. Require a finite direct witness for the target.
+            rules = []
+            for identity in baseline["selected"]:
+                key = (identity["asset_id"], identity["revision"], identity["digest"])
+                asset = revisions[key[:2]]
+                rules.append((key, *_formal_rule(asset["statement"], allow_variables=True)))
+            target_identity = _revision_identity(target)
+            target_key = tuple(target_identity[k] for k in ("asset_id", "revision", "digest"))
+            if any(_formal_closure(rules, direct_probe=(target_key, lit)) is None
+                   for lit in preserve):
+                raise ValueError("Preserved literals require a direct target witness")
+            # Only predicates actually asserted as unary ground facts in
+            # the explicitly selected context can supply a guard template.
+            # The signed head predicate itself is excluded in either polarity.
+            observations = {}
+            for ref in context_refs:
+                asset = _resolve_cognitive_reference(ref, revisions)
+                fact = _formal_rule(asset["statement"])
+                if fact is None or fact[0]:
+                    continue
+                predicate, args = _literal_parts(fact[1])
+                if len(args) == 1 and predicate.lstrip("!") != head.lstrip("!"):
+                    observations.setdefault(predicate, set()).add(args[0])
+            hypotheses = []
+            for predicate, values in sorted(observations.items()):
+                guard = f"{predicate}({variable})"
+                if guard in premises or not good <= values or bad & values:
+                    continue
+                # Also reject guards derived indirectly for a counterexample.
+                if any(f"{predicate}({value})" in derived for value in bad):
+                    continue
+                opposite = predicate[1:] if predicate.startswith("!") else "!" + predicate
+                if any(f"{opposite}({value})" in derived for value in good):
+                    continue
+                statement = "logic:" + canonical({
+                    "if": sorted((*premises, guard)), "then": conclusion, "vars": [name]})
+                if _formal_rule(statement, allow_variables=True) is not None:
+                    hypotheses.append((guard, {target_ref: statement}))
+            if len(hypotheses) > 8:
+                raise ValueError("More than eight narrowing candidates; narrow explicit context")
+            alternatives = self._compare_formal_candidates_snapshot(
+                conn, project_id, pairs, [p for _, p in hypotheses],
+                revisions, current, context_refs, baseline)
+            result["candidates"] = [
+                {"guard": guard, "proposed_statements": proposal, "proposal": report}
+                for (guard, proposal), report in zip(hypotheses, alternatives)]
+            return result
+
     @staticmethod
     def _assess_joint_logic_snapshot(conn, project_id, pairs, proposals, revisions, current,
                                      context_refs=()):
