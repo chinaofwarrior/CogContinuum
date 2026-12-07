@@ -1,7 +1,7 @@
 """Budgeted local compilation of verified cognitive recall, not a model client."""
 import hashlib
 
-from .cognitive_continuity import charter, _require_project
+from .cognitive_continuity import charter, _require_project, recall_imported_historical_snapshot
 from .cognitive_store import canonical
 
 
@@ -165,10 +165,29 @@ def _serialize(payload, output_format):
     return text.encode("utf-8")
 
 
+def _project_historical_snapshots(store, project_id, digests, disclose):
+    """Explicit, minimal projection of detached history, never active evidence."""
+    if disclose is not True or not isinstance(digests, (list, tuple)) or not 1 <= len(digests) <= 16:
+        raise ValueError("Explicit historical context disclosure and 1 to 16 digests required")
+    if any(not isinstance(d, str) for d in digests) or len(set(digests)) != len(digests):
+        raise ValueError("Invalid or duplicate historical context digest")
+    projected = []
+    for key in digests:
+        item = recall_imported_historical_snapshot(store, project_id, key, disclose=True)
+        p = item["payload"]
+        projected.append({
+            "snapshot_digest": key, "revision": p["revision"], "content": p["content"],
+            "claim": p["claim"], "scope": "detached_history_not_active",
+            "integrity": "verified_full_provenance", "semantic_validity": "not_assessed",
+        })
+    return projected
+
+
 def compile_context(store, project_id, task, *, max_bytes=16384,
                     candidate_limit=100, output_format="json", include_dependencies=False,
                     network_depth=None, include_review=False, formal_refs=None,
-                    verify_local_reviews=False):
+                    verify_local_reviews=False, historical_digests=None,
+                    disclose_history=False):
     """Compile one verified, project-scoped recall into bounded UTF-8 JSON.
 
     No network calls, credentials, provider SDKs or permission changes.
@@ -199,7 +218,11 @@ def compile_context(store, project_id, task, *, max_bytes=16384,
         raise ValueError("Review requires network_depth")
     if type(verify_local_reviews) is not bool:
         raise ValueError("verify_local_reviews must be boolean")
+    if type(disclose_history) is not bool or (historical_digests is None and disclose_history):
+        raise ValueError("Explicit historical context selection required")
     _require_project(store.db.conn, project_id)
+    historical = (None if historical_digests is None else
+                  _project_historical_snapshots(store, project_id, historical_digests, disclose_history))
     kwargs = {"include_dependencies": True} if include_dependencies else {}
     if network_depth is not None:
         kwargs["network_depth"] = network_depth
@@ -240,6 +263,11 @@ def compile_context(store, project_id, task, *, max_bytes=16384,
                        formal_assessment=report, context=selected,
                        omitted_due_to_budget=len(candidates) - len(selected),
                        conflicts=_relevant_notices(recall["conflicts"], constraints + selected))
+    if historical is not None:
+        # Explicitly selected history is mandatory; never silently omit it.
+        # It remains separate from current cognition and formal premises.
+        payload.update(history_base_schema=payload["schema"], schema="cogcontinuum/context/6",
+                       historical_snapshots=historical)
     encoded = _serialize(payload, output_format)
     if len(encoded) > max_bytes:
         raise ContextBudgetError("Required cognitive context exceeds byte budget")

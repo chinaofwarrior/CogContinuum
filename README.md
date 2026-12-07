@@ -17,6 +17,30 @@ unresolved; matching evidence is not source authentication or entailment.
 A Passport still carries declared references, not the underlying evidence
 documents. Import never grants access to another project's evidence.
 
+### Opt-in detached historical context
+
+Trusted local hosts can call `compile_context(store, project_id, task,
+historical_digests=[snapshot_digest], disclose_history=True)` to select
+one to sixteen previously imported Steelprint snapshots by their exact
+digests. Each archive is verified again within the selected project.
+Context/6 adds `history_base_schema` and a separate mandatory
+`historical_snapshots` projection containing the digest, historical revision,
+body, claim and explicit detached/integrity/semantic status. It does not
+include source quotations, URIs, coordinates or project and memory IDs as
+separate fields. Free-text content may itself contain sensitive information.
+No history is automatically selected, promoted to current evidence, or
+used as a formal premise. Default formats remain unchanged; an insufficient
+byte budget rejects the whole requested context. Chat output is user-role
+data, not privileged instructions. The host must independently authorize
+project access, historical disclosure and any subsequent external transfer.
+Use a quiescent authorized local store; selection is not a revocation lease.
+
+For structural replay, specify exact `ReplayCase.historical_digests` and
+an independently authored tuple of expected projection dictionaries in
+`ReplayCase.historical_snapshots`. Replay checks the exact projection and
+returns only diagnostics, never the historical body. This is not evidence
+of external-model understanding or source authenticity.
+
 ## Cognitive conflict review and revision lineage
 
 A counterexample can explicitly challenge an exact, already recorded
