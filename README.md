@@ -906,6 +906,23 @@ contract is unchanged. This conservative check can reject independently
 collected repeated content; it does not establish chronological independence,
 semantic equivalence, or absence of undisclosed common sources.
 
+For an explicit host-retained evaluation plan, call the local pure function
+`formal_narrowing_holdout_commitment` from `memory_server.cognitive_store`
+with the project ID and the same arguments as the holdout evaluator.
+Retain its SHA-256 digest independently before evaluation, then pass it
+as `expected_plan_digest` to `evaluate_formal_narrowing_holdout`.
+The commitment binds the exact proposed statement bytes, training preview,
+project, both partitions' pairs, context references, positive labels and
+strict dependency policy. Reordering equivalent selections does not change
+the digest. Changes to a committed selection or policy are rejected before
+reading storage. A successful match adds only
+`plan_commitment: matched_host_supplied_digest` to the report.
+The optional argument preserves existing callers. This is not a trusted
+timestamp, signature, proof of data withholding or authorization to write;
+the host can recompute a digest and must independently preserve the original.
+The function does not read evidence, validate the plan's semantic soundness,
+store a commitment or send anything over the network.
+
 The deterministic forward closure derives only consequences of selected
 rules. If both a symbol and its explicit negation are derived, the result
 is `formal_conflict` with the symbol and exact revision identities of one

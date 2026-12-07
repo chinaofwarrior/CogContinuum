@@ -785,6 +785,54 @@ def _formal_proposals(pairs, proposed_statements):
     return proposals
 
 
+def _holdout_examples(preserve):
+    if (not isinstance(preserve, (list, tuple)) or not 1 <= len(preserve) <= 16
+            or not all(isinstance(x, str) and _LOGIC_LITERAL.fullmatch(x)
+                       for x in preserve)
+            or len(set(preserve)) != len(preserve)):
+        raise ValueError("Explicit distinct preserved ground literals required (1–16)")
+    return tuple(sorted(preserve))
+
+
+def formal_narrowing_holdout_commitment(
+        project_id, training_pairs, proposed_statements, *,
+        training_preview_digest, training_context_refs, training_preserve_literals,
+        validation_pairs, validation_context_refs, validation_preserve_literals,
+        verify_disjoint_dependencies=False):
+    """Bind a host-selected holdout plan without reading or writing storage.
+
+    The host must retain the digest independently before evaluation. This
+    is not a timestamp, signature, proof of withholding or authorization.
+    """
+    if type(verify_disjoint_dependencies) is not bool:
+        raise ValueError("verify_disjoint_dependencies must be boolean")
+    if not isinstance(training_preview_digest, str) or not re.fullmatch(
+            r"[0-9a-f]{64}", training_preview_digest):
+        raise ValueError("Exact training preview digest required")
+    train = _joint_review_pairs(training_pairs)
+    valid = _joint_review_pairs(validation_pairs)
+    proposals = _formal_proposals(train, proposed_statements)
+    _formal_proposals(valid, proposals)
+    targets = {t for t, _ in (*train, *valid)}
+    if len(targets) != 1 or set(proposals) != targets:
+        raise ValueError("Holdout requires one shared exact target")
+
+    def partition(pairs, refs, preserve):
+        return {"pairs": sorted(pairs), "context": _formal_context_refs(refs, pairs),
+                "preserve": _holdout_examples(preserve)}
+
+    plan = {
+        "contract": "cogcontinuum/formal-narrowing-holdout-plan/1",
+        "project": project_id,
+        "training_preview_digest": training_preview_digest,
+        "proposed_statements": proposals,
+        "training": partition(train, training_context_refs, training_preserve_literals),
+        "validation": partition(valid, validation_context_refs, validation_preserve_literals),
+        "verify_disjoint_dependencies": verify_disjoint_dependencies,
+    }
+    return hashlib.sha256(canonical(plan).encode("utf-8")).hexdigest()
+
+
 class CognitiveStore:
     def __init__(self, db):
         self.db = db
@@ -1298,7 +1346,7 @@ class CognitiveStore:
             self, project_id, training_pairs, proposed_statements, *,
             training_preview_digest, training_context_refs, training_preserve_literals,
             validation_pairs, validation_context_refs, validation_preserve_literals,
-            verify_disjoint_dependencies=False):
+            verify_disjoint_dependencies=False, expected_plan_digest=None):
         """Evaluate one frozen narrowing hypothesis on disjoint selected examples.
 
         Recheck the exact training preview in the same read snapshot. Never
@@ -1322,16 +1370,23 @@ class CognitiveStore:
                 r"[0-9a-f]{64}", training_preview_digest):
             raise ValueError("Exact training preview digest required")
 
-        def examples(preserve):
-            if (not isinstance(preserve, (list, tuple)) or not 1 <= len(preserve) <= 16
-                    or not all(isinstance(x, str) and _LOGIC_LITERAL.fullmatch(x)
-                               for x in preserve)
-                    or len(set(preserve)) != len(preserve)):
-                raise ValueError("Explicit distinct preserved ground literals required (1–16)")
-            return tuple(sorted(preserve))
-
-        training_preserve = examples(training_preserve_literals)
-        validation_preserve = examples(validation_preserve_literals)
+        training_preserve = _holdout_examples(training_preserve_literals)
+        validation_preserve = _holdout_examples(validation_preserve_literals)
+        if expected_plan_digest is not None:
+            if not isinstance(expected_plan_digest, str) or not re.fullmatch(
+                    r"[0-9a-f]{64}", expected_plan_digest):
+                raise ValueError("Exact holdout plan digest required")
+            actual_plan_digest = formal_narrowing_holdout_commitment(
+                project_id, training_pairs, proposals,
+                training_preview_digest=training_preview_digest,
+                training_context_refs=training_context_refs,
+                training_preserve_literals=training_preserve,
+                validation_pairs=validation_pairs,
+                validation_context_refs=validation_context_refs,
+                validation_preserve_literals=validation_preserve,
+                verify_disjoint_dependencies=verify_disjoint_dependencies)
+            if not hmac.compare_digest(actual_plan_digest, expected_plan_digest):
+                raise ValueError("Holdout plan digest mismatch")
 
         def scope(pairs, refs):
             return {r for pair in pairs for r in pair} | set(refs)
@@ -1452,6 +1507,8 @@ class CognitiveStore:
                       "temporal_independence": "not_assessed"}
             if verify_disjoint_dependencies:
                 result["dependency_separation"] = "verified_declared_dependencies_only"
+            if expected_plan_digest is not None:
+                result["plan_commitment"] = "matched_host_supplied_digest"
             return result
 
     @staticmethod
