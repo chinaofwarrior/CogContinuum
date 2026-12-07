@@ -1217,6 +1217,18 @@ class CognitiveStore:
                     or any(lit not in derived or lit.lstrip("!") in conflicts
                            for lit in preserve)):
                 raise ValueError("Preserved literals must be nonconflicting observed target instances")
+            # A matching ground conclusion may have been produced by
+            # another rule. Require a finite direct witness for the target.
+            rules = []
+            for identity in baseline["selected"]:
+                key = (identity["asset_id"], identity["revision"], identity["digest"])
+                asset = revisions[key[:2]]
+                rules.append((key, *_formal_rule(asset["statement"], allow_variables=True)))
+            target_identity = _revision_identity(target)
+            target_key = tuple(target_identity[k] for k in ("asset_id", "revision", "digest"))
+            if any(_formal_closure(rules, direct_probe=(target_key, lit)) is None
+                   for lit in preserve):
+                raise ValueError("Preserved literals require a direct target witness")
             # Only predicates actually asserted as unary ground facts in
             # the explicitly selected context can supply a guard template.
             # The signed head predicate itself is excluded in either polarity.
@@ -1236,6 +1248,9 @@ class CognitiveStore:
                     continue
                 # Also reject guards derived indirectly for a counterexample.
                 if any(f"{predicate}({value})" in derived for value in bad):
+                    continue
+                opposite = predicate[1:] if predicate.startswith("!") else "!" + predicate
+                if any(f"{opposite}({value})" in derived for value in good):
                     continue
                 statement = "logic:" + canonical({
                     "if": sorted((*premises, guard)), "then": conclusion, "vars": [name]})
