@@ -1614,8 +1614,12 @@ without looking it up. Deletion or renaming of the authorized project
 invalidates access. The scoped tools recheck the original ID and name
 after reading, before returning results, and discard results when the
 grant no longer matches. This is not an atomic revocation guarantee:
-a change after that final check can still race response delivery. Stop
-the service to revoke access, including existing sessions. Global tools, raw memory-ID lookups, graph queries,
+a change after that final check can still race response delivery. A failed
+grant lookup denies access; scoped read failures return fixed error messages
+rather than internal exception text. Invalid requests, context budget failures,
+integrity failures and other read failures remain distinct. Stop the service
+to revoke access, including existing sessions. Global tools, raw memory-ID
+lookups, graph queries,
 Passport inspection and all mutation tools are absent from this registry.
 The bearer boundary applies to all session requests in either MCP mode.
 The health endpoint exposes only basic service status in scoped mode.
