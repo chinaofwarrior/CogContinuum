@@ -221,9 +221,12 @@ def test_inspection_family_pins_distinct_numeric_reasoning_and_abstention():
         assert (prompt["options"][cases[key].expected_choice], cases[key].expected_decision) == expected[key]
         for messages in (control, inherited):
             context = messages[0]["content"]
-            assert "strictly above 60" in context and "at least 60" in context
+            assert "at least 60" in context
             assert "seal status or score is missing" in context
             assert "expected_choice" not in context and "expected_citations" not in context
+        # The prose control includes historical statement text; the compiler
+        # normally projects current statements and lineage identities instead.
+        assert "strictly above 60" in control[0]["content"]
     assert len(cases["g1"].expected_citations) == 2
 
     calls = []
