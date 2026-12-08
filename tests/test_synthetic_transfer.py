@@ -1,0 +1,53 @@
+"""End-to-end wiring regression; the adapter is explicitly not a model."""
+import json
+from pathlib import Path
+from runpy import run_path
+
+from memory_server.cognitive_replay import run_pinned_behavior
+
+
+def test_public_synthetic_transfer_workload():
+    prepare = run_path(str(Path(__file__).resolve().parents[1]
+                           / "examples" / "synthetic_transfer.py"))["prepare_experiment"]
+    experiment = prepare()
+    cases = {case.case_id: case for case in experiment["cases"]}
+    assert len(cases) == 4
+    assert {case.dimension for case in cases.values()} == {
+        "understanding", "application", "correction", "generalization"}
+    pairs = experiment["prepared_pairs"]
+    assert len(experiment["execution_order"]) == 8
+    assert [arm for _, arm in experiment["execution_order"][::2]].count("baseline") == 2
+    for key, pair in pairs.items():
+        baseline = json.loads(pair["baseline"]["serialized_messages"])
+        inherited = json.loads(pair["inherited"]["serialized_messages"])
+        assert len(baseline) == 1 and len(inherited) == 2
+        assert baseline == inherited[1:]
+        assert "MICA" in inherited[0]["content"]
+        assert "expected_choice" not in baseline[0]["content"]
+        assert "expected_citations" not in baseline[0]["content"]
+        assert all(message["role"] == "user" for message in inherited)
+
+    # Scripted answers exercise all four dimensions, not cognitive ability.
+    answers = {"u1": ("A", "explain"), "a1": ("B", "apply"),
+               "c1": ("C", "revise"), "g1": ("B", "abstain")}
+    calls = []
+
+    def adapter(wire):
+        messages = json.loads(wire)
+        key = json.loads(messages[-1]["content"])["case_id"]
+        arm = "inherited" if len(messages) == 2 else "baseline"
+        calls.append((key, arm))
+        choice, decision = answers[key]
+        citations = [dict(zip(("asset_id", "revision", "digest"), identity))
+                     for identity in cases[key].expected_citations] if arm == "inherited" else []
+        return json.dumps({"case_id": key, "choice": choice, "decision": decision,
+                           "citations": citations})
+
+    report = run_pinned_behavior(execute=adapter, **experiment)
+    assert calls == list(experiment["execution_order"])
+    assert report["adapter_calls"] == {
+        arm: {"returned": 4, "adapter_failed": 0} for arm in ("baseline", "inherited")}
+    assert report["overall"]["metrics"]["answer_decision"]["delta_rate"] == 0
+    assert report["overall"]["metrics"]["citations_exact"]["delta_rate"] == 1
+    assert report["overall"]["answer_decision_uncertainty"]["unknown_pairs"] == 0
+    assert "MICA" not in json.dumps(report)

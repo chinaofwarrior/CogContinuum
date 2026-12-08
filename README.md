@@ -490,6 +490,32 @@ provenance and any private logging. A synthetic adapter tests the wiring,
 not a real model's cognitive improvement. The runner cannot undo a request
 already disclosed by an adapter, or constrain side effects of host code.
 
+### Public synthetic transfer workload
+
+From an installed checkout, the example `examples/synthetic_transfer.py`
+prepares a fictional routing policy and its corrected revision in two new
+temporary databases, migrates it using Passport, and prepares four paired
+questions (understanding, application, correction, generalization).
+No existing memory database is read and no model is invoked.
+
+```python
+from examples.synthetic_transfer import prepare_experiment
+from memory_server.cognitive_replay import run_pinned_behavior
+
+experiment = prepare_experiment()
+# Review the exact requests, destination, settings and oracle independently.
+# Only after explicit approval, supply your own authorized adapter:
+report = run_pinned_behavior(execute=host_adapter, **experiment)
+```
+
+The example returns the oracle separately from the requests. Do not send the
+whole experiment dictionary to a provider. The eight calls are counterbalanced,
+not randomized or repeated. The fixture is public, small, and potentially
+known to models; it is useful for smoke testing a model adapter, not a held-out
+benchmark or evidence of general cognitive improvement. The scripted CI adapter
+only verifies wiring and the separation of citation and answer/decision scores.
+
+
 For an experiment with an independently frozen scoring plan, use the
 opt-in `pin_behavior_plan(cases, approved_request_digests)` before execution.
 Store the returned digest privately and independently of the observations.
