@@ -509,10 +509,19 @@ report = run_pinned_behavior(execute=host_adapter, **experiment)
 ```
 
 The example returns the oracle separately from the requests. Do not send the
-whole experiment dictionary to a provider. The eight calls are counterbalanced,
-not randomized or repeated. The fixture is public, small, and potentially
-known to models; it is useful for smoke testing a model adapter, not a held-out
-benchmark or evidence of general cognitive improvement. The scripted CI adapter
+whole experiment dictionary to a provider. By default the eight calls are counterbalanced.
+For explicit repeat sampling, use `prepare_experiment(repetitions=2)` to
+prepare 16 calls (four questions, two paired trials per question). The accepted
+range is 1–16 repetitions, with eight calls per repetition; review and approve
+the increased call budget before dispatch. Each repeated trial has a distinct
+case ID and pinned wire, and the first arm alternates across repetitions for
+each question. The schedule is deterministic, not randomized. Use fresh
+independent sessions for every call; the host is responsible for that isolation.
+Repeated answers to the same four questions are not independent benchmark
+items, and the reported rates are descriptive, not statistical confidence
+intervals. The fixture is public, small, and potentially known to models;
+it is useful for smoke testing a model adapter, not a held-out benchmark or
+evidence of general cognitive improvement. The scripted CI adapter
 only verifies wiring and the separation of citation and answer/decision scores.
 
 

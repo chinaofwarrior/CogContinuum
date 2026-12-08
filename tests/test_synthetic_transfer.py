@@ -1,5 +1,6 @@
 """End-to-end wiring regression; the adapter is explicitly not a model."""
 import json
+import pytest
 from pathlib import Path
 from runpy import run_path
 
@@ -51,3 +52,55 @@ def test_public_synthetic_transfer_workload():
     assert report["overall"]["metrics"]["citations_exact"]["delta_rate"] == 1
     assert report["overall"]["answer_decision_uncertainty"]["unknown_pairs"] == 0
     assert "MICA" not in json.dumps(report)
+
+
+@pytest.mark.parametrize("invalid", [0, -1, 17, True, 2.0, "2", None])
+def test_synthetic_repeat_budget_is_explicit(invalid):
+    prepare = run_path(str(Path(__file__).resolve().parents[1]
+                           / "examples" / "synthetic_transfer.py"))["prepare_experiment"]
+    with pytest.raises(ValueError, match="repetitions"):
+        prepare(repetitions=invalid)
+
+
+def test_repeated_synthetic_trials_are_pinned_and_counterbalanced():
+    prepare = run_path(str(Path(__file__).resolve().parents[1]
+                           / "examples" / "synthetic_transfer.py"))["prepare_experiment"]
+    experiment = prepare(repetitions=2)
+    cases = {case.case_id: case for case in experiment["cases"]}
+    assert set(cases) == {f"{key}.r{n}" for key in ("u1", "a1", "c1", "g1") for n in (1, 2)}
+    order = experiment["execution_order"]
+    assert len(order) == len(set(order)) == 16
+    first_arms = dict(order[::2])
+    for key in ("u1", "a1", "c1", "g1"):
+        assert first_arms[f"{key}.r1"] != first_arms[f"{key}.r2"]
+    pins = experiment["approved_request_digests"]
+    assert len({digest for pair in pins.values() for digest in pair.values()}) == 16
+    for key in ("u1", "a1", "c1", "g1"):
+        prompts = []
+        for n in (1, 2):
+            pair = experiment["prepared_pairs"][f"{key}.r{n}"]
+            messages = json.loads(pair["baseline"]["serialized_messages"])
+            prompt = json.loads(messages[0]["content"])
+            assert prompt.pop("case_id") == f"{key}.r{n}"
+            prompts.append(prompt)
+        assert prompts[0] == prompts[1]
+
+    calls = []
+
+    def adapter(wire):
+        messages = json.loads(wire)
+        key = json.loads(messages[-1]["content"])["case_id"]
+        arm = "inherited" if len(messages) == 2 else "baseline"
+        calls.append((key, arm))
+        case = cases[key]
+        return json.dumps({"case_id": key, "choice": case.expected_choice,
+                           "decision": case.expected_decision, "citations": []})
+
+    with pytest.raises(ValueError, match="approved digest"):
+        run_pinned_behavior(execute=adapter, **dict(experiment, execution_order=order[::-1]))
+    assert calls == []
+    report = run_pinned_behavior(execute=adapter, **experiment)
+    assert calls == list(order)
+    assert report["adapter_calls"] == {
+        arm: {"returned": 8, "adapter_failed": 0} for arm in ("baseline", "inherited")}
+    assert report["overall"]["metrics"]["answer_decision"]["delta_rate"] == 0
