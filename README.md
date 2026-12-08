@@ -1611,7 +1611,11 @@ This mode builds a separate MCP registry containing only
 authorized project name, but their database queries use the project ID
 fixed at startup. A foreign or unknown requested project is denied
 without looking it up. Deletion or renaming of the authorized project
-invalidates access. Global tools, raw memory-ID lookups, graph queries,
+invalidates access. The scoped tools recheck the original ID and name
+after reading, before returning results, and discard results when the
+grant no longer matches. This is not an atomic revocation guarantee:
+a change after that final check can still race response delivery. Stop
+the service to revoke access, including existing sessions. Global tools, raw memory-ID lookups, graph queries,
 Passport inspection and all mutation tools are absent from this registry.
 The bearer boundary applies to all session requests in either MCP mode.
 The health endpoint exposes only basic service status in scoped mode.
