@@ -524,6 +524,21 @@ it is useful for smoke testing a model adapter, not a held-out benchmark or
 evidence of general cognitive improvement. The scripted CI adapter
 only verifies wiring and the separation of citation and answer/decision scores.
 
+For a different public synthetic workload, supply an explicit unsigned
+32-bit seed, e.g. `prepare_experiment(variant_seed=42, repetitions=2)`.
+This generates fictional tag/class/station labels and shuffled answer positions,
+a corrected two-step classification-to-routing policy, and a verified override
+constraint. Application requires composing the tag and class mappings;
+generalization requires applying the override to a recognized tag in a new
+case. The call budget is unchanged (eight per repetition). No provider is
+contacted and no existing memory is read. Keep locally selected evaluation seeds
+and the exact frozen requests/oracle private if using them for later experiments.
+A public generator is not a secret held-out benchmark: different seeds vary
+labels and answer positions, not the underlying rule template. The default
+color-routing workload remains available, including its abstention question.
+Exact reproducibility across Python versions is not promised; freeze the actual
+requests, oracle and order before execution.
+
 
 For an experiment with an independently frozen scoring plan, use the
 opt-in `pin_behavior_plan(cases, approved_request_digests)` before execution.
