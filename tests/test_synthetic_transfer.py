@@ -246,3 +246,43 @@ def test_inspection_family_pins_distinct_numeric_reasoning_and_abstention():
     assert report["complete_triples"]["overall"]["delta_rates"] == {
         "total": 0, "knowledge": 0, "structure": 0}
     assert "bin-2824" not in json.dumps(report)
+
+
+@pytest.mark.parametrize("family", ["routing", "inspection"])
+def test_projection_control_contains_exact_disclosed_leaves(family):
+    from examples.synthetic_transfer import prepare_experiment
+
+    with pytest.raises(ValueError, match="requires text control"):
+        prepare_experiment(control_format="projection")
+    with pytest.raises(ValueError, match="control_format"):
+        prepare_experiment(control_format="unknown")
+    experiment = prepare_experiment(variant_seed=42, fixture_family=family,
+                                    include_text_control=True, control_format="projection")
+    for pair in experiment["prepared_pairs"].values():
+        baseline = json.loads(pair["baseline"]["serialized_messages"])
+        control = json.loads(pair["text_control"]["serialized_messages"])
+        inherited = json.loads(pair["inherited"]["serialized_messages"])
+        assert baseline == control[1:] == inherited[1:]
+        assert control[0]["role"] == inherited[0]["role"] == "user"
+        payload = json.loads(inherited[0]["content"])
+        expected = {}
+        def visit(path, value):
+            if isinstance(value, dict) and value:
+                for k, v in value.items():
+                    visit(path + (k,), v)
+            elif isinstance(value, list) and value:
+                for i, v in enumerate(value):
+                    visit(path + (i,), v)
+            else:
+                expected[path] = value
+        visit((), payload)
+        actual = {}
+        for row in control[0]["content"].splitlines()[1:]:
+            path, value = row.split(" = ", 1)
+            key = tuple(json.loads(path))
+            assert key not in actual
+            actual[key] = json.loads(value)
+        assert actual == expected
+        assert pair["text_control"]["digest"] != pair["inherited"]["digest"]
+        assert "expected_choice" not in control[0]["content"]
+        assert "expected_citations" not in control[0]["content"]
