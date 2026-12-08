@@ -601,8 +601,10 @@ Do not automate approval without reviewing the exact payload and destination.
 The command uses only the synthetic fixture; it accepts no existing database
 or private Passport. Stdout contains JSON aggregate diagnostics and settings,
 not the wires, oracle or raw model replies. Exit status 1 indicates at least one
-adapter failure (the report is still emitted); 0 means no adapter failures, not
-that answers were correct or cognitive gains established. There are no retries.
+adapter failure (the report is still emitted); 3 means all adapters returned
+but at least one paired observation was invalid under the scoring contract.
+Exit status 0 means all observations were valid, not that answers were correct
+or cognitive gains established. There are no retries.
 Keep the review and report local; redirect stdout if a local result file is
 wanted. A real model may still ignore the required JSON answer format.
 
