@@ -863,7 +863,11 @@ def compare_behavior(cases, baseline_responses, inherited_responses):
     cases = tuple(cases)
     baseline = evaluate_behavior(cases, baseline_responses)
     inherited = evaluate_behavior(cases, inherited_responses)
+    return _compare_evaluated_behavior(baseline, inherited)
 
+
+def _compare_evaluated_behavior(baseline, inherited):
+    """Aggregate two evaluations of the same ordered oracle cases."""
     def metrics(result):
         checks = result["checks"]
         return {
@@ -986,37 +990,38 @@ def compare_bound_behavior(cases, approved_request_digests,
     consent, session isolation or truthful observation metadata.
     """
     cases, pins = _approved_behavior_pins(cases, approved_request_digests)
-    ids = {case.case_id for case in cases}
-
-    def collect(arm, observations):
-        if not isinstance(observations, dict) or set(observations) - ids:
-            raise ValueError("Unexpected behavior observation scope")
-        responses = {}
-        counts = {"bound": 0, "missing": 0, "invalid_binding": 0}
-        for case in cases:
-            key = case.case_id
-            if key not in observations:
-                counts["missing"] += 1
-                continue
-            observation = observations[key]
-            if (not isinstance(observation, dict)
-                    or set(observation) != {"request_digest", "response"}
-                    or not isinstance(observation["request_digest"], str)
-                    or observation["request_digest"] != pins[key, arm]):
-                counts["invalid_binding"] += 1
-                continue
-            counts["bound"] += 1
-            responses[key] = observation["response"]
-        return responses, counts
-
-    baseline, baseline_counts = collect("baseline", baseline_observations)
-    inherited, inherited_counts = collect("inherited", inherited_observations)
+    baseline, baseline_counts = _collect_bound_behavior(
+        cases, pins, "baseline", baseline_observations)
+    inherited, inherited_counts = _collect_bound_behavior(
+        cases, pins, "inherited", inherited_observations)
     report = compare_behavior(cases, baseline, inherited)
     report["scope"] = "local_request_bound_paired_behavior_only"
     report["request_bindings"] = {"baseline": baseline_counts,
                                   "inherited": inherited_counts}
     return report
 
+
+def _collect_bound_behavior(cases, pins, arm, observations):
+    ids = {case.case_id for case in cases}
+    if not isinstance(observations, dict) or set(observations) - ids:
+        raise ValueError("Unexpected behavior observation scope")
+    responses = {}
+    counts = {"bound": 0, "missing": 0, "invalid_binding": 0}
+    for case in cases:
+        key = case.case_id
+        if key not in observations:
+            counts["missing"] += 1
+            continue
+        observation = observations[key]
+        if (not isinstance(observation, dict)
+                or set(observation) != {"request_digest", "response"}
+                or not isinstance(observation["request_digest"], str)
+                or observation["request_digest"] != pins[key, arm]):
+            counts["invalid_binding"] += 1
+            continue
+        counts["bound"] += 1
+        responses[key] = observation["response"]
+    return responses, counts
 
 def _behavior_execution_order(pins, execution_order):
     """Freeze an explicit permutation of every approved case/arm."""
@@ -1087,13 +1092,21 @@ def _verify_behavior_plan(cases, approved_request_digests, expected_plan_digest,
 
 
 def _compare_behavior_arms(cases, pins, observations, *, include_text_control):
-    """Reuse the paired scorer on the same observations for every contrast."""
+    """Collect and score each arm once before aggregating shared contrasts."""
+    arms = _behavior_arms(include_text_control)
+    collected = {arm: _collect_bound_behavior(cases, pins, arm, observations[arm])
+                 for arm in arms}
+    evaluated = {arm: evaluate_behavior(cases, collected[arm][0]) for arm in arms}
+
     def contrast(before, after):
-        paired_pins = {case.case_id: {"baseline": pins[case.case_id, before],
-                                    "inherited": pins[case.case_id, after]}
-                       for case in cases}
-        return compare_bound_behavior(
-            cases, paired_pins, observations[before], observations[after])
+        report = _compare_evaluated_behavior(evaluated[before], evaluated[after])
+        report["scope"] = "local_request_bound_paired_behavior_only"
+        # Do not alias mutable diagnostic dictionaries across contrasts.
+        report["request_bindings"] = {
+            "baseline": dict(collected[before][1]),
+            "inherited": dict(collected[after][1]),
+        }
+        return report
 
     if include_text_control:
         return {
