@@ -585,6 +585,27 @@ those properties separately. The regression peer is scripted and not a
 real model; compatibility and cognitive gain on a real server remain
 unverified.
 
+For a runnable public synthetic experiment from an installed checkout, use:
+
+```bash
+python -m examples.run_local_transfer --port 8000 --model your-local-model --seed 42 --repetitions 2 --max-tokens 512
+```
+
+Use a separately installed and explicitly verified local model server. The
+command prints every exact wire, the local scoring oracle, endpoint, generation
+settings and planned call count to stderr before any model request. After
+review, enter the displayed `APPROVE <digest>` line to execute that same
+in-memory plan; EOF or any other line cancels with exit status 2. This local
+confirmation binds the preview, not the identity or privacy of the server.
+Do not automate approval without reviewing the exact payload and destination.
+The command uses only the synthetic fixture; it accepts no existing database
+or private Passport. Stdout contains JSON aggregate diagnostics and settings,
+not the wires, oracle or raw model replies. Exit status 1 indicates at least one
+adapter failure (the report is still emitted); 0 means no adapter failures, not
+that answers were correct or cognitive gains established. There are no retries.
+Keep the review and report local; redirect stdout if a local result file is
+wanted. A real model may still ignore the required JSON answer format.
+
 
 
 For an experiment with an independently frozen scoring plan, use the
