@@ -1,4 +1,4 @@
-"""Run only the public synthetic paired workload against an approved local model.
+"""Run only the public synthetic paired or controlled workload against an approved local model.
 
 From an installed checkout: python -m examples.run_local_transfer --help
 Review is local (stderr); stdout contains only the aggregate report. No existing
@@ -21,6 +21,8 @@ def main(argv=None, *, review_stream=None, approval_stream=None, report_stream=N
     parser.add_argument("--model", required=True)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--repetitions", type=int, default=1)
+    parser.add_argument("--text-control", action="store_true",
+                        help="Opt into three arms (at most 10 repetitions)")
     parser.add_argument("--max-tokens", type=int, default=512)
     parser.add_argument("--timeout-seconds", type=int, default=30)
     args = parser.parse_args(argv)
@@ -28,7 +30,8 @@ def main(argv=None, *, review_stream=None, approval_stream=None, report_stream=N
     approval_stream = sys.stdin if approval_stream is None else approval_stream
     report_stream = sys.stdout if report_stream is None else report_stream
 
-    experiment = prepare_experiment(variant_seed=args.seed, repetitions=args.repetitions)
+    experiment = prepare_experiment(variant_seed=args.seed, repetitions=args.repetitions,
+                                    include_text_control=args.text_control)
     order = experiment["execution_order"]
     pins = experiment["approved_request_digests"]
     settings = {"port": args.port, "model": args.model, "max_tokens": args.max_tokens,
@@ -43,6 +46,7 @@ def main(argv=None, *, review_stream=None, approval_stream=None, report_stream=N
         "seed": args.seed,
         "repetitions": args.repetitions,
         "call_count": len(order),
+        **({"control_equivalence": "host_assessed_not_verified"} if args.text_control else {}),
         "plan_digest": experiment["expected_plan_digest"],
         "requests": [
             {"case_id": key, "arm": arm, "digest": pins[key][arm],
@@ -79,7 +83,9 @@ def main(argv=None, *, review_stream=None, approval_stream=None, report_stream=N
         return 1
     # A successful HTTP exchange is not necessarily a usable observation.
     # Incorrect but well-formed answers remain valid experimental evidence.
-    if report["overall"]["answer_decision_uncertainty"]["unknown_pairs"]:
+    comparisons = report["comparisons"].values() if args.text_control else (report,)
+    if any(item["overall"]["answer_decision_uncertainty"]["unknown_pairs"]
+           for item in comparisons):
         return 3
     return 0
 
