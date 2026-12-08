@@ -127,3 +127,87 @@ def test_local_adapter_rejects_invalid_configuration(change):
                "timeout_seconds": 5, "approved_digests": ["a" * 64]}
     with pytest.raises(ValueError):
         make_adapter(**dict(options, **change))
+
+
+@pytest.mark.parametrize("approval", ["", "no\n", "APPROVE " + "0" * 64 + "\n"])
+def test_local_experiment_command_denies_without_exact_review(approval):
+    from io import StringIO
+    from examples.run_local_transfer import main
+
+    review, report = StringIO(), StringIO()
+    with peer(lambda _: (200, {}, completion("unused"))) as (port, requests):
+        status = main(["--port", str(port), "--model", "local"],
+                      review_stream=review, approval_stream=StringIO(approval),
+                      report_stream=report)
+        assert status == 2
+        assert requests == []
+        assert report.getvalue() == ""
+        assert "Not approved" in review.getvalue()
+
+
+def test_local_experiment_command_reviews_before_real_http_and_reports_only_scores():
+    from io import StringIO
+    from examples.run_local_transfer import main
+
+    review, report = StringIO(), StringIO()
+    reviewed = {}
+
+    def respond(body):
+        prompt = json.loads(body["messages"][-1]["content"])
+        case = next(c for c in reviewed["local_oracle_not_sent"]
+                    if c["case_id"] == prompt["case_id"])
+        return 200, {}, completion(json.dumps({
+            "case_id": case["case_id"], "choice": case["expected_choice"],
+            "decision": case["expected_decision"], "citations": [],
+        }))
+
+    with peer(respond) as (port, requests):
+        class Confirm:
+            def readline(self, limit):
+                assert requests == []
+                preview, remainder = json.JSONDecoder().raw_decode(review.getvalue())
+                reviewed.update(preview)
+                assert preview["endpoint"] == f"http://127.0.0.1:{port}/v1/chat/completions"
+                assert preview["settings"]["model"] == "local"
+                assert preview["settings"]["max_tokens"] == 64
+                assert preview["call_count"] == 8
+                canonical = json.dumps(preview, sort_keys=True, separators=(",", ":"),
+                                       allow_nan=False)
+                token = "APPROVE " + digest(canonical)
+                assert review.getvalue().splitlines()[-1].endswith(token)
+                return token + "\n"
+
+        status = main(["--port", str(port), "--model", "local", "--max-tokens", "64"],
+                      review_stream=review, approval_stream=Confirm(), report_stream=report)
+        assert status == 0
+        assert len(requests) == 8
+        for (_, _, body), request in zip(requests, reviewed["requests"]):
+            assert body == {"model": "local", "messages": json.loads(request["serialized_messages"]),
+                            "stream": False, "temperature": 0, "max_tokens": 64}
+            assert "local_oracle_not_sent" not in body
+        result = json.loads(report.getvalue())
+        assert result["experiment"]["planned_calls"] == 8
+        assert result["report"]["overall"]["metrics"]["answer_decision"]["delta_rate"] == 0
+        assert result["report"]["adapter_calls"] == {
+            arm: {"returned": 4, "adapter_failed": 0} for arm in ("baseline", "inherited")}
+        for field in ("serialized_messages", "local_oracle_not_sent", "expected_choice", "plan_digest"):
+            assert field not in report.getvalue()
+
+
+def test_local_experiment_command_reports_failed_transport_without_retry():
+    from io import StringIO
+    from examples.run_local_transfer import main
+
+    review, report = StringIO(), StringIO()
+    with peer(lambda _: (500, {}, b"PRIVATE_SENTINEL")) as (port, requests):
+        class Confirm:
+            def readline(self, limit):
+                return review.getvalue().splitlines()[-1].split("type: ", 1)[1] + "\n"
+
+        status = main(["--port", str(port), "--model", "local"],
+                      review_stream=review, approval_stream=Confirm(), report_stream=report)
+        assert status == 1
+        assert len(requests) == 8
+        assert "PRIVATE_SENTINEL" not in report.getvalue()
+        assert json.loads(report.getvalue())["report"]["adapter_calls"] == {
+            arm: {"returned": 0, "adapter_failed": 4} for arm in ("baseline", "inherited")}
