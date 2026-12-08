@@ -490,6 +490,43 @@ provenance and any private logging. A synthetic adapter tests the wiring,
 not a real model's cognitive improvement. The runner cannot undo a request
 already disclosed by an adapter, or constrain side effects of host code.
 
+### Optional three-arm behavioral comparison
+
+For research that needs a text-only control as well as the no-context baseline,
+pass a separately reviewed, host-authored `text_control` string to each
+`prepare_behavior_pair` call. The text is a user message, not an instruction
+or authorization. It must be nonempty, at most 65,536 UTF-8 bytes, and distinct
+from the inherited request. The inherited context still undergoes the existing
+independent structural verification. Build pins for all three arms
+(`baseline`, `text_control`, `inherited`) and pass
+`include_text_control=True` to both `pin_behavior_plan` and
+`run_pinned_behavior`. The new plan domain /3 binds all three request digests,
+the same oracle and the complete optional execution order. Existing two-arm
+callers and plan digests are unchanged; standalone offline scoring remains
+paired.
+
+The runner preflights all requests before invoking the host and dispatches each
+approved wire once, sharing the resulting observations across three comparisons:
+
+| Report key | Before | After |
+| --- | --- | --- |
+| `total` | No-context baseline | Structured inheritance |
+| `knowledge` | No-context baseline | Plain-text control |
+| `structure` | Plain-text control | Structured inheritance |
+
+Each comparison uses the existing paired scorer, with its `baseline` and
+`inherited` labels referring to the before and after arms in this table.
+Missing observations remain in the denominator and uncertainty bounds; a failed
+control call affects both comparisons involving it. Do not treat the contrasts
+as causal evidence merely because the plan is pinned. The report explicitly
+marks control equivalence as host-assessed, not verified. Match information
+coverage (including revision and evidence identities when measuring citations),
+token budgets, question wording, model settings and independent sessions before
+interpreting a structure contrast; use independently held-out questions and
+counterbalance the three arms. No automatic text generation, consent, model
+call, or external disclosure is provided by preparation. The existing example
+CLI remains a two-arm smoke workload.
+
 ### Public synthetic transfer workload
 
 From an installed checkout, the example `examples/synthetic_transfer.py`
