@@ -518,6 +518,16 @@ collected and evaluated once per report; all contrasts reuse those evaluations.
 The host must still keep its inputs stable during collection. No network, persistence or
 authorization is provided by offline scoring.
 
+Both controlled paths additionally report `complete_triples`: scheduled, valid
+and unknown triple counts, per-arm answer/decision rates and all three deltas
+on the **same** subset of cases where every arm returned a valid response.
+The report includes overall and per-dimension summaries; rates are null
+when there are no complete triples. Valid incorrect answers remain in the
+subset. This is descriptive, not a missingness correction: complete cases
+may be selectively observed. Use the existing all-scheduled contrasts and
+their uncertainty bounds as the primary results. No extra model calls,
+case identities or raw observations are included.
+
 The runner preflights all requests before invoking the host and dispatches each
 approved wire once, sharing the resulting observations across three comparisons:
 
