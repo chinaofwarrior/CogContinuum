@@ -160,6 +160,26 @@ def test_export_publishes_complete_bytes_without_replacing_racing_file(local, mo
     assert not list(output.parent.glob(".passport-*"))
 
 
+def test_export_unsupported_publication_fails_closed(local, monkeypatch):
+    _, _, _, bundle, output = local
+    approve(monkeypatch, "export", bundle)
+    operation = "rename" if os.name == "nt" else "link"
+    observed = []
+
+    def fail_publication(staged, destination):
+        assert destination == output
+        assert not output.exists()
+        assert json.loads(staged.read_text(encoding="utf-8")) == bundle
+        observed.append(True)
+        raise OSError("synthetic unsupported publication")
+
+    monkeypatch.setattr(cli.os, operation, fail_publication)
+    assert cli.main(export_args(local)) == 2
+    assert observed == [True]
+    assert not output.exists()
+    assert not list(output.parent.glob(".passport-*"))
+
+
 def test_duplicate_keys_and_terminal_controls(local):
     _, _, _, bundle, output = local
     output.write_text('{"digest":"duplicate",' + json.dumps(bundle)[1:])
