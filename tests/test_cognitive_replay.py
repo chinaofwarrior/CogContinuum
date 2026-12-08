@@ -1275,6 +1275,14 @@ def test_three_arm_replay_reuses_observations_and_pins_all_controls(migrated):
     assert contrasts["total"]["overall"]["answer_decision_uncertainty"]["unknown_pairs"] == 0
     assert contrasts["knowledge"]["overall"]["answer_decision_uncertainty"]["unknown_pairs"] == 1
     assert contrasts["structure"]["overall"]["answer_decision_uncertainty"]["unknown_pairs"] == 1
+    common = report["complete_triples"]
+    assert common["scope"] == "descriptive_complete_triples_only"
+    assert common["overall"] == {
+        "scheduled_triples": 2, "valid_triples": 1, "unknown_triples": 1,
+        "answer_decision_rates": {"baseline": 0, "text_control": 1, "inherited": 1},
+        "delta_rates": {"total": 1, "knowledge": 1, "structure": 0},
+    }
+    assert common["dimensions"]["application"] == common["overall"]
     serialized = json.dumps(report)
     for private in (prose, approved, current[0], "Which claim applies?",
                     "synthetic private control failure", pins["first"]["text_control"]):
@@ -1347,7 +1355,32 @@ def test_controlled_offline_scoring_preserves_shared_observations_and_private_pl
     shared["comparisons"]["knowledge"]["request_bindings"]["inherited"]["bound"] = 99
     assert shared["comparisons"]["structure"]["request_bindings"]["baseline"]["bound"] == 1
 
-    empty = score({})["comparisons"]
+    common = result["complete_triples"]
+    assert common["overall"] == {
+        "scheduled_triples": 2, "valid_triples": 1, "unknown_triples": 1,
+        "answer_decision_rates": {"baseline": 0, "text_control": 1, "inherited": 1},
+        "delta_rates": {"total": 1, "knowledge": 1, "structure": 0},
+    }
+    assert common["dimensions"]["application"]["valid_triples"] == 1
+    assert common["dimensions"]["generalization"]["valid_triples"] == 0
+    assert common["dimensions"]["generalization"]["delta_rates"] == dict.fromkeys(
+        ("total", "knowledge", "structure"))
+
+    # An incorrect but valid response belongs in the shared subset.
+    full_control = dict(control)
+    full_control["second"] = observed("second", "text_control", "A", "abstain")
+    full = score(full_control)["complete_triples"]["overall"]
+    assert full["valid_triples"] == 2
+    assert full["unknown_triples"] == 0
+    assert full["delta_rates"] == {"total": 1, "knowledge": .5, "structure": .5}
+
+    empty_result = score({})
+    assert empty_result["complete_triples"]["overall"] == {
+        "scheduled_triples": 2, "valid_triples": 0, "unknown_triples": 2,
+        "answer_decision_rates": dict.fromkeys(("baseline", "text_control", "inherited")),
+        "delta_rates": dict.fromkeys(("total", "knowledge", "structure")),
+    }
+    empty = empty_result["comparisons"]
     assert empty["total"] == comparisons["total"]
     assert empty["knowledge"]["overall"]["answer_decision_uncertainty"]["unknown_pairs"] == 2
     assert empty["structure"]["overall"]["answer_decision_uncertainty"]["unknown_pairs"] == 2
