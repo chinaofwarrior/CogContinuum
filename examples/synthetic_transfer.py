@@ -1,4 +1,4 @@
-"""Public, artificial paired transfer workload; no model client or credentials.
+"""Public, artificial paired or controlled transfer workload; no model client or credentials.
 
 Call prepare_experiment() from an installed checkout. Review both arms and
 the oracle separately before pinning/dispatching to any authorized adapter.
@@ -7,6 +7,7 @@ All databases are newly created and discarded; no user memory is read.
 from tempfile import TemporaryDirectory
 from pathlib import Path
 from random import Random
+from itertools import permutations
 
 from memory_server.cognitive_continuity import passport, import_passport
 from memory_server.cognitive_replay import (
@@ -58,8 +59,8 @@ def _seeded_fixture(seed):
     return (rule, old, challenge, current), tuple(specs)
 
 
-def prepare_experiment(*, repetitions=1, variant_seed=None):
-    """Return four independently authored questions and paired trial wires.
+def prepare_experiment(*, repetitions=1, variant_seed=None, include_text_control=False):
+    """Return four independently authored questions and paired or controlled wires.
 
     The workload uses a fictional routing policy and a corrected revision.
     This is a public smoke workload, not a held-out research benchmark.
@@ -69,8 +70,13 @@ def prepare_experiment(*, repetitions=1, variant_seed=None):
     and an override rule. It does not add calls or read any private data.
     No external calls, persistent grants or existing databases are used.
     """
+    if type(include_text_control) is not bool:
+        raise ValueError("Invalid synthetic control mode")
     if type(repetitions) is not int or not 1 <= repetitions <= 16:
         raise ValueError("Synthetic repetitions must be an integer from 1 to 16")
+    # Keep controlled workloads inside the existing 128-wire adapter limit.
+    if include_text_control and repetitions > 10:
+        raise ValueError("Controlled synthetic repetitions must be at most 10")
     if variant_seed is not None and (
         type(variant_seed) is not int or not 0 <= variant_seed < 2**32
     ):
@@ -122,6 +128,22 @@ def prepare_experiment(*, repetitions=1, variant_seed=None):
                 constraint, active = _identity(rule), _identity(current)
                 conflict = ("target_revised", ref, _identity(challenger),
                             _identity(old), active)
+                # Render the authored fixture independently of the compiler and
+                # oracle. Include every asset identity, not just the expected
+                # citations for a particular question. Equivalence is not certified.
+                text_control = None
+                if include_text_control:
+                    lines = ["Fictional routing policy records (plain-text control)."]
+                    for label, asset, content in (
+                        ("Active constraint", rule, texts[0]),
+                        ("Superseded policy", old, texts[1]),
+                        ("Correction of the superseded policy", challenger, texts[2]),
+                        ("Active corrected policy", current, texts[3]),
+                    ):
+                        asset_id, revision, digest = _identity(asset)
+                        lines.append(f"{label}: {content} "
+                                     f"(asset_id={asset_id}, revision={revision}, digest={digest})")
+                    text_control = "\n".join(lines)
                 # Explicit fixture-authored answer and decision, never derived
                 # from the compiler or a model's response.
                 specs = (
@@ -161,20 +183,32 @@ def prepare_experiment(*, repetitions=1, variant_seed=None):
                         pairs[key] = prepare_behavior_pair(
                             case, question, options, structural, compiled,
                             expected_context_digest=compiled["digest"],
+                            text_control=text_control,
                         )
                         cases.append(case)
             finally:
                 dest_db.close()
         finally:
             source_db.close()
-    pins = {key: {arm: pair[arm]["digest"] for arm in ("baseline", "inherited")}
+    arms = ("baseline", "text_control", "inherited") if include_text_control else (
+        "baseline", "inherited")
+    pins = {key: {arm: pair[arm]["digest"] for arm in arms}
             for key, pair in pairs.items()}
-    # Balance arms across questions and alternate each question across repeats.
-    # Deterministic counterbalancing, not randomized or independent questions.
-    order = tuple((case.case_id, arm) for i, case in enumerate(cases)
-                  for arm in (("baseline", "inherited") if (i + i // len(specs)) % 2 == 0
-                              else ("inherited", "baseline")))
-    plan = pin_behavior_plan(cases, pins, execution_order=order)
-    return {"cases": tuple(cases), "prepared_pairs": pairs,
-            "approved_request_digests": pins, "expected_plan_digest": plan,
-            "execution_order": order}
+    # Cycle all six permutations per question across six repeats in controlled
+    # mode. Keep the original paired order unchanged.
+    if include_text_control:
+        orders = tuple(permutations(arms))
+        order = tuple((case.case_id, arm) for i, case in enumerate(cases)
+                      for arm in orders[(i % len(specs) + i // len(specs)) % len(orders)])
+    else:
+        order = tuple((case.case_id, arm) for i, case in enumerate(cases)
+                      for arm in (("baseline", "inherited") if (i + i // len(specs)) % 2 == 0
+                                  else ("inherited", "baseline")))
+    plan = pin_behavior_plan(cases, pins, execution_order=order,
+                             include_text_control=include_text_control)
+    result = {"cases": tuple(cases), "prepared_pairs": pairs,
+              "approved_request_digests": pins, "expected_plan_digest": plan,
+              "execution_order": order}
+    if include_text_control:
+        result["include_text_control"] = True
+    return result
