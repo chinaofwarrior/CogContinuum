@@ -513,7 +513,9 @@ pin their `offered_choices`; without request envelopes the scorer cannot
 recover the offered labels. An empty mapping represents entirely missing
 control observations. Omitting the mapping is rejected in controlled mode.
 This path returns the same three aggregate comparisons without adapter
-counts or claims about actual execution. No network, persistence or
+counts or claims about actual execution. Each arm's bound observations are
+collected and evaluated once per report; all contrasts reuse those evaluations.
+The host must still keep its inputs stable during collection. No network, persistence or
 authorization is provided by offline scoring.
 
 The runner preflights all requests before invoking the host and dispatches each
