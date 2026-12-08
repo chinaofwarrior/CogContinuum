@@ -194,3 +194,52 @@ def test_controlled_synthetic_workload_counterbalances_and_bounds_calls():
         assert prose.count("asset_id=") == 4
         for asset_id, revision, digest in case.expected_citations:
             assert f"asset_id={asset_id}, revision={revision}, digest={digest}" in prose
+
+
+def test_inspection_family_pins_distinct_numeric_reasoning_and_abstention():
+    from examples.synthetic_transfer import prepare_experiment
+
+    with pytest.raises(ValueError, match="fixture_family"):
+        prepare_experiment(fixture_family="unknown")
+    with pytest.raises(ValueError, match="explicit variant_seed"):
+        prepare_experiment(fixture_family="inspection")
+    experiment = prepare_experiment(variant_seed=42, fixture_family="inspection",
+                                    include_text_control=True)
+    routing = prepare_experiment(variant_seed=42, include_text_control=True)
+    cases = {case.case_id: case for case in experiment["cases"]}
+    expected = {"u1": ("60", "explain"), "a1": ("bin-1409", "apply"),
+                "c1": ("bin-2824", "revise"), "g1": ("Abstain", "abstain")}
+    assert set(cases) == set(expected)
+    assert len(experiment["execution_order"]) == 12
+    for key, pair in experiment["prepared_pairs"].items():
+        baseline = json.loads(pair["baseline"]["serialized_messages"])
+        control = json.loads(pair["text_control"]["serialized_messages"])
+        inherited = json.loads(pair["inherited"]["serialized_messages"])
+        assert baseline == control[1:] == inherited[1:]
+        assert pair["baseline"]["digest"] != routing["prepared_pairs"][key]["baseline"]["digest"]
+        prompt = json.loads(baseline[0]["content"])
+        assert (prompt["options"][cases[key].expected_choice], cases[key].expected_decision) == expected[key]
+        for messages in (control, inherited):
+            context = messages[0]["content"]
+            assert "strictly above 60" in context and "at least 60" in context
+            assert "seal status or score is missing" in context
+            assert "expected_choice" not in context and "expected_citations" not in context
+    assert len(cases["g1"].expected_citations) == 2
+
+    calls = []
+    def adapter(wire):
+        messages = json.loads(wire)
+        prompt = json.loads(messages[-1]["content"])
+        key = prompt["case_id"]
+        value, decision = expected[key]
+        choice = next(k for k, v in prompt["options"].items() if v == value)
+        calls.append(key)
+        return json.dumps({"case_id": key, "choice": choice, "decision": decision,
+                           "citations": []})
+
+    report = run_pinned_behavior(execute=adapter, **experiment)
+    assert len(calls) == 12
+    assert report["complete_triples"]["overall"]["valid_triples"] == 4
+    assert report["complete_triples"]["overall"]["delta_rates"] == {
+        "total": 0, "knowledge": 0, "structure": 0}
+    assert "bin-2824" not in json.dumps(report)
