@@ -104,3 +104,59 @@ def test_repeated_synthetic_trials_are_pinned_and_counterbalanced():
     assert report["adapter_calls"] == {
         arm: {"returned": 8, "adapter_failed": 0} for arm in ("baseline", "inherited")}
     assert report["overall"]["metrics"]["answer_decision"]["delta_rate"] == 0
+
+
+@pytest.mark.parametrize("seed", [-1, 2**32, True, 42.0, "42"])
+def test_seeded_variant_rejects_invalid_seeds(seed):
+    prepare = run_path(str(Path(__file__).resolve().parents[1]
+                           / "examples" / "synthetic_transfer.py"))["prepare_experiment"]
+    with pytest.raises(ValueError, match="variant_seed"):
+        prepare(variant_seed=seed)
+
+
+def test_seeded_compositional_transfer_is_paired_and_scores():
+    prepare = run_path(str(Path(__file__).resolve().parents[1]
+                           / "examples" / "synthetic_transfer.py"))["prepare_experiment"]
+    experiment = prepare(variant_seed=42)
+    other = prepare(variant_seed=43)
+    again = prepare(variant_seed=42)
+    cases = {case.case_id: case for case in experiment["cases"]}
+    # Independently specify expected semantic outputs for this fixture.
+    expected = {"u1": ("class-5506", "explain"),
+                "a1": ("station-3286", "apply"),
+                "c1": ("station-4657", "revise"),
+                "g1": ("station-2679", "apply")}
+    assert set(cases) == set(expected)
+    assert len(experiment["execution_order"]) == 8
+    for key, pair in experiment["prepared_pairs"].items():
+        baseline = json.loads(pair["baseline"]["serialized_messages"])
+        inherited = json.loads(pair["inherited"]["serialized_messages"])
+        assert baseline == inherited[1:]
+        prompt = json.loads(baseline[0]["content"])
+        assert prompt["options"][cases[key].expected_choice] == expected[key][0]
+        assert cases[key].expected_decision == expected[key][1]
+        assert "expected_choice" not in prompt
+        assert "expected_citations" not in prompt
+        assert "tag-2824" in inherited[0]["content"]
+        assert "station-2679" in inherited[0]["content"]
+        assert pair["baseline"]["serialized_messages"] == again["prepared_pairs"][key]["baseline"]["serialized_messages"]
+        assert pair["baseline"]["serialized_messages"] != other["prepared_pairs"][key]["baseline"]["serialized_messages"]
+    assert len(cases["g1"].expected_citations) == 2
+    calls = []
+
+    def adapter(wire):
+        messages = json.loads(wire)
+        prompt = json.loads(messages[-1]["content"])
+        key = prompt["case_id"]
+        arm = "inherited" if len(messages) == 2 else "baseline"
+        calls.append((key, arm))
+        value, decision = expected[key]
+        choice = next(k for k, v in prompt["options"].items() if v == value)
+        return json.dumps({"case_id": key, "choice": choice, "decision": decision,
+                           "citations": []})
+
+    report = run_pinned_behavior(execute=adapter, **experiment)
+    assert calls == list(experiment["execution_order"])
+    assert report["adapter_calls"] == {
+        arm: {"returned": 4, "adapter_failed": 0} for arm in ("baseline", "inherited")}
+    assert report["overall"]["metrics"]["answer_decision"]["delta_rate"] == 0
