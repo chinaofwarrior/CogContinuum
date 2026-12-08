@@ -15,6 +15,23 @@ from threading import Lock
 _MAX_BYTES = 1024 * 1024
 
 
+def _strict_json(raw):
+    # Keep the standalone transport boundary unambiguous even when used
+    # without the cognitive replay runner's strict JSON preflight.
+    def unique_keys(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("Duplicate JSON member")
+            result[key] = value
+        return result
+
+    def reject_constant(_value):
+        raise ValueError("Nonfinite JSON constant")
+
+    return json.loads(raw, object_pairs_hook=unique_keys, parse_constant=reject_constant)
+
+
 def make_local_chat_adapter(*, port, model, max_tokens, timeout_seconds,
                             approved_digests):
     """Return a one-attempt-per-approved-wire callable; construction does no I/O.
@@ -46,7 +63,7 @@ def make_local_chat_adapter(*, port, model, max_tokens, timeout_seconds,
             raw = wire.encode("utf-8")
             if len(raw) > _MAX_BYTES:
                 raise ValueError
-            messages = json.loads(wire)
+            messages = _strict_json(wire)
             if (not isinstance(messages, list) or len(messages) not in (1, 2)
                     or any(not isinstance(message, dict)
                            or set(message) != {"role", "content"}
@@ -84,7 +101,7 @@ def make_local_chat_adapter(*, port, model, max_tokens, timeout_seconds,
             # even when a declared Content-Length has not been satisfied.
             if len(data) > _MAX_BYTES or response.length not in (None, 0):
                 raise ValueError
-            decoded = json.loads(data)
+            decoded = _strict_json(data)
             choices = decoded["choices"]
             if not isinstance(choices, list) or len(choices) != 1:
                 raise ValueError
