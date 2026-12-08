@@ -1086,27 +1086,57 @@ def _verify_behavior_plan(cases, approved_request_digests, expected_plan_digest,
     return cases, pins
 
 
+def _compare_behavior_arms(cases, pins, observations, *, include_text_control):
+    """Reuse the paired scorer on the same observations for every contrast."""
+    def contrast(before, after):
+        paired_pins = {case.case_id: {"baseline": pins[case.case_id, before],
+                                    "inherited": pins[case.case_id, after]}
+                       for case in cases}
+        return compare_bound_behavior(
+            cases, paired_pins, observations[before], observations[after])
+
+    if include_text_control:
+        return {
+            "comparisons": {
+                "total": contrast("baseline", "inherited"),
+                "knowledge": contrast("baseline", "text_control"),
+                "structure": contrast("text_control", "inherited"),
+            },
+            "control_equivalence": "host_assessed_not_verified",
+        }
+    return contrast("baseline", "inherited")
+
+
 def compare_pinned_behavior(cases, approved_request_digests,
                             baseline_observations, inherited_observations, *,
-                            expected_plan_digest, execution_order=None):
+                            expected_plan_digest, execution_order=None,
+                            include_text_control=False, text_control_observations=None):
     """Require a previously pinned experimental plan before scoring.
 
     Reject changes to the oracle or scheduled scope, even when the request
     digests still match. The caller must retain the original plan digest
     independently of the observations. Return only aggregate diagnostics.
+    Controlled offline scoring requires explicit offered choices because
+    the approved request envelopes are not available to this scorer.
+    An empty control mapping represents entirely missing control observations.
     """
+    arms = _behavior_arms(include_text_control)
     cases, pins = _verify_behavior_plan(cases, approved_request_digests,
-                                        expected_plan_digest, execution_order)
-    # Reuse the validated, detached request pins rather than the caller's
-    # mutable mapping when collecting responses.
-    frozen_pins = {
-        case.case_id: {arm: pins[case.case_id, arm]
-                       for arm in ("baseline", "inherited")}
-        for case in cases
-    }
-    report = compare_bound_behavior(cases, frozen_pins,
-                                    baseline_observations, inherited_observations)
-    report["scope"] = "local_plan_pinned_paired_behavior_only"
+                                        expected_plan_digest, execution_order, arms)
+    observations = {"baseline": baseline_observations,
+                    "inherited": inherited_observations}
+    if include_text_control:
+        if any(case.offered_choices is None for case in cases):
+            raise ValueError("Controlled offline scoring requires offered choices")
+        if not isinstance(text_control_observations, dict):
+            raise ValueError("Invalid text control observation scope")
+        observations["text_control"] = text_control_observations
+    elif text_control_observations is not None:
+        raise ValueError("Unexpected text control observations")
+    report = _compare_behavior_arms(cases, pins, observations,
+                                    include_text_control=include_text_control)
+    report["scope"] = ("local_plan_pinned_controlled_behavior_only"
+                       if include_text_control else "local_plan_pinned_paired_behavior_only")
     return report
 
 
@@ -1223,25 +1253,10 @@ def run_pinned_behavior(cases, approved_request_digests, prepared_pairs, *,
     # Do not dispatch the common baseline twice or drop incomplete cases.
     effective_cases = tuple(scoring_cases[case.case_id] for case in cases)
 
-    def contrast(before, after):
-        paired_pins = {key: {"baseline": pins[key, before],
-                             "inherited": pins[key, after]} for key in ids}
-        return compare_bound_behavior(
-            effective_cases, paired_pins, observations[before], observations[after])
-
-    if include_text_control:
-        report = {
-            "scope": "local_host_adapter_controlled_behavior_only",
-            "comparisons": {
-                "total": contrast("baseline", "inherited"),
-                "knowledge": contrast("baseline", "text_control"),
-                "structure": contrast("text_control", "inherited"),
-            },
-            "control_equivalence": "host_assessed_not_verified",
-        }
-    else:
-        report = contrast("baseline", "inherited")
-        report["scope"] = "local_host_adapter_paired_behavior_only"
+    report = _compare_behavior_arms(effective_cases, pins, observations,
+                                    include_text_control=include_text_control)
+    report["scope"] = ("local_host_adapter_controlled_behavior_only"
+                       if include_text_control else "local_host_adapter_paired_behavior_only")
     report["adapter_calls"] = counts
     if order is not None:
         report["execution_order"] = "explicit_plan_pinned"
