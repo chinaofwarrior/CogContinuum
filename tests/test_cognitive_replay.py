@@ -1187,3 +1187,95 @@ def test_explicit_replay_order_is_pinned_and_detached(migrated):
     assert report["overall"]["answer_decision_uncertainty"]["upper_delta_rate"] == 1
     assert report["request_bindings"]["baseline"]["bound"] == 2
     assert report["request_bindings"]["inherited"]["bound"] == 2
+
+
+def test_three_arm_replay_reuses_observations_and_pins_all_controls(migrated):
+    from copy import deepcopy
+    from memory_server.cognitive_replay import (
+        BehaviorCase, pin_behavior_plan, prepare_behavior_pair, run_pinned_behavior,
+    )
+    from memory_server.context_compiler import compile_context
+
+    store, project, rule, _, current, conflict = migrated
+    compiled = compile_context(store, project, "target")
+    cases, pairs = [], {}
+    arms = ("baseline", "text_control", "inherited")
+    prose = "The corrected claim applies. This is a synthetic text control."
+    for key in ("first", "second"):
+        case = BehaviorCase(key, "application", "A", "apply", (current,),
+                            offered_choices=("A", "B"))
+        structural = ReplayCase(key, "target", (rule,), (current,), (conflict,))
+        pairs[key] = prepare_behavior_pair(
+            case, "Which claim applies?", (("A", "Corrected"), ("B", "Old")),
+            structural, compiled, expected_context_digest=compiled["digest"],
+            text_control=prose)
+        cases.append(case)
+    pins = {key: {arm: pair[arm]["digest"] for arm in arms}
+            for key, pair in pairs.items()}
+    order = (("first", "text_control"), ("first", "baseline"),
+             ("first", "inherited"), ("second", "inherited"),
+             ("second", "text_control"), ("second", "baseline"))
+    approved = pin_behavior_plan(cases, pins, execution_order=order,
+                                 include_text_control=True)
+    calls = []
+    lookup = {pairs[key][arm]["serialized_messages"]: (key, arm)
+              for key, arm in order}
+
+    def run(prepared, adapter, execution_order=order):
+        return run_pinned_behavior(
+            cases, pins, prepared, expected_plan_digest=approved,
+            execute=adapter, execution_order=execution_order,
+            include_text_control=True)
+
+    tampered = deepcopy(pairs)
+    tampered["second"]["text_control"]["serialized_messages"] += " "
+    with pytest.raises(ValueError, match="failed preflight"):
+        run(tampered, calls.append)
+    with pytest.raises(ValueError, match="plan does not match"):
+        run(pairs, calls.append, order[::-1])
+    with pytest.raises(ValueError, match="approved request pair"):
+        pin_behavior_plan(cases, pins)
+    assert not calls
+
+    for key, pair in pairs.items():
+        baseline = json.loads(pair["baseline"]["serialized_messages"])
+        control = json.loads(pair["text_control"]["serialized_messages"])
+        inherited = json.loads(pair["inherited"]["serialized_messages"])
+        assert baseline == control[1:] == inherited[1:]
+        assert control[0] == {"role": "user", "content": prose}
+        assert "expected_choice" not in control[1]["content"]
+
+    def adapter(wire):
+        key, arm = lookup[wire]
+        calls.append((key, arm))
+        # Frozen later requests are not affected by host mutation.
+        pairs["second"]["text_control"]["serialized_messages"] = "not approved"
+        if key == "second" and arm == "text_control":
+            raise RuntimeError("synthetic private control failure")
+        correct = arm != "baseline"
+        return _behavior_wire(key, "A" if correct else "B", "apply",
+                              (current,) if arm == "inherited" else ())
+
+    report = run(pairs, adapter)
+    assert calls == list(order)
+    assert report["scope"] == "local_host_adapter_controlled_behavior_only"
+    assert report["control_equivalence"] == "host_assessed_not_verified"
+    assert report["adapter_calls"] == {
+        "baseline": {"returned": 2, "adapter_failed": 0},
+        "text_control": {"returned": 1, "adapter_failed": 1},
+        "inherited": {"returned": 2, "adapter_failed": 0},
+    }
+    contrasts = report["comparisons"]
+    assert set(contrasts) == {"total", "knowledge", "structure"}
+    for contrast in contrasts.values():
+        assert contrast["overall"]["cases"] == 2
+    assert contrasts["total"]["overall"]["metrics"]["answer_decision"]["delta_rate"] == 1
+    assert contrasts["knowledge"]["overall"]["metrics"]["answer_decision"]["delta_rate"] == .5
+    assert contrasts["structure"]["overall"]["metrics"]["answer_decision"]["delta_rate"] == .5
+    assert contrasts["total"]["overall"]["answer_decision_uncertainty"]["unknown_pairs"] == 0
+    assert contrasts["knowledge"]["overall"]["answer_decision_uncertainty"]["unknown_pairs"] == 1
+    assert contrasts["structure"]["overall"]["answer_decision_uncertainty"]["unknown_pairs"] == 1
+    serialized = json.dumps(report)
+    for private in (prose, approved, current[0], "Which claim applies?",
+                    "synthetic private control failure", pins["first"]["text_control"]):
+        assert private not in serialized

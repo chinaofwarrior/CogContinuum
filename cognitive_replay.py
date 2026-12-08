@@ -757,7 +757,7 @@ def _behavior_question_prompt(case, question, choices):
 
 
 def prepare_behavior_pair(case, question, options, replay_case, compiled, *,
-                          expected_context_digest):
+                          expected_context_digest, text_control=None):
     """Prepare paired local requests from an independently verified context.
 
     The caller must already have project access and separately approve the
@@ -765,6 +765,13 @@ def prepare_behavior_pair(case, question, options, replay_case, compiled, *,
     The oracle is used locally only; neither request contains its answer,
     expected decision, or expected citation list as an oracle.
     """
+    # Optional host-authored prose is a separately disclosed control, not an
+    # automatically certified information- or token-equivalent representation.
+    if text_control is not None and (
+        not isinstance(text_control, str) or not text_control.strip()
+        or len(text_control.encode("utf-8")) > 65536
+    ):
+        raise ValueError("Invalid behavior text control")
     expected_citations = _behavior_oracle(case)
     if (not isinstance(question, str) or not question.strip()
             or not isinstance(options, tuple) or not 2 <= len(options) <= 32):
@@ -828,13 +835,20 @@ def prepare_behavior_pair(case, question, options, replay_case, compiled, *,
         return {"serialized_messages": wire,
                 "digest": hashlib.sha256(wire.encode("utf-8")).hexdigest()}
 
-    return {
+    pair = {
         "scope": "local_prepared_paired_behavior_only",
         "case_id": case.case_id,
         "context_digest": expected_context_digest,
         "baseline": request([question_message]),
         "inherited": request(context_messages + [question_message]),
     }
+    if text_control is not None:
+        pair["scope"] = "local_prepared_controlled_behavior_only"
+        pair["text_control"] = request(
+            [{"role": "user", "content": text_control}, question_message])
+        if pair["text_control"]["digest"] == pair["inherited"]["digest"]:
+            raise ValueError("Text control must differ from inherited request")
+    return pair
 
 
 def compare_behavior(cases, baseline_responses, inherited_responses):
@@ -922,7 +936,17 @@ def compare_behavior(cases, baseline_responses, inherited_responses):
             "overall": overall, "dimensions": dimensions}
 
 
-def _approved_behavior_pins(cases, approved_request_digests):
+_PAIRED_ARMS = ("baseline", "inherited")
+_CONTROLLED_ARMS = ("baseline", "text_control", "inherited")
+
+
+def _behavior_arms(include_text_control):
+    if type(include_text_control) is not bool:
+        raise ValueError("Invalid behavior control mode")
+    return _CONTROLLED_ARMS if include_text_control else _PAIRED_ARMS
+
+
+def _approved_behavior_pins(cases, approved_request_digests, arms=_PAIRED_ARMS):
     cases = tuple(cases)
     ids = set()
     for case in cases:
@@ -937,9 +961,9 @@ def _approved_behavior_pins(cases, approved_request_digests):
     seen = set()
     for case_id in ids:
         pair = approved_request_digests[case_id]
-        if not isinstance(pair, dict) or set(pair) != {"baseline", "inherited"}:
+        if not isinstance(pair, dict) or set(pair) != set(arms):
             raise ValueError("Invalid approved request pair")
-        for arm in ("baseline", "inherited"):
+        for arm in arms:
             digest = pair[arm]
             if (not isinstance(digest, str)
                     or re.fullmatch(r"[0-9a-f]{64}", digest) is None
@@ -1012,7 +1036,7 @@ def _behavior_execution_order(pins, execution_order):
     return tuple(order)
 
 
-def _behavior_plan_digest(cases, pins, execution_order=None):
+def _behavior_plan_digest(cases, pins, execution_order=None, arms=_PAIRED_ARMS):
     # Canonicalize case and citation order: neither affects paired scoring.
     entries = [{
         "case_id": case.case_id,
@@ -1025,17 +1049,20 @@ def _behavior_plan_digest(cases, pins, execution_order=None):
         **({"offered_choices": sorted(case.offered_choices)}
            if case.offered_choices is not None else {}),
         "max_bytes": case.max_bytes,
-        "baseline": pins[case.case_id, "baseline"],
-        "inherited": pins[case.case_id, "inherited"],
+        **{arm: pins[case.case_id, arm] for arm in arms},
     } for case in sorted(cases, key=lambda item: item.case_id)]
     order = _behavior_execution_order(pins, execution_order)
-    payload = (["cogcontinuum/behavior-plan/1", entries] if order is None
-               else ["cogcontinuum/behavior-plan/2", entries, order])
+    if arms == _CONTROLLED_ARMS:
+        payload = ["cogcontinuum/behavior-plan/3", entries, order]
+    else:
+        payload = (["cogcontinuum/behavior-plan/1", entries] if order is None
+                   else ["cogcontinuum/behavior-plan/2", entries, order])
     wire = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(wire.encode("utf-8")).hexdigest()
 
 
-def pin_behavior_plan(cases, approved_request_digests, *, execution_order=None):
+def pin_behavior_plan(cases, approved_request_digests, *, execution_order=None,
+                      include_text_control=False):
     """Commit to the local oracle, scheduled scope and both request arms.
 
     Keep this digest in trusted private storage before model execution.
@@ -1043,17 +1070,18 @@ def pin_behavior_plan(cases, approved_request_digests, *, execution_order=None):
     Do not publish it: low-entropy oracle contents may be guessable.
     No persistence, transmission or model invocation occurs.
     """
-    cases, pins = _approved_behavior_pins(cases, approved_request_digests)
-    return _behavior_plan_digest(cases, pins, execution_order)
+    arms = _behavior_arms(include_text_control)
+    cases, pins = _approved_behavior_pins(cases, approved_request_digests, arms)
+    return _behavior_plan_digest(cases, pins, execution_order, arms)
 
 
 def _verify_behavior_plan(cases, approved_request_digests, expected_plan_digest,
-                          execution_order=None):
+                          execution_order=None, arms=_PAIRED_ARMS):
     if (not isinstance(expected_plan_digest, str)
             or re.fullmatch(r"[0-9a-f]{64}", expected_plan_digest) is None):
         raise ValueError("Invalid approved behavior plan digest")
-    cases, pins = _approved_behavior_pins(cases, approved_request_digests)
-    if _behavior_plan_digest(cases, pins, execution_order) != expected_plan_digest:
+    cases, pins = _approved_behavior_pins(cases, approved_request_digests, arms)
+    if _behavior_plan_digest(cases, pins, execution_order, arms) != expected_plan_digest:
         raise ValueError("Behavior plan does not match approved digest")
     return cases, pins
 
@@ -1083,8 +1111,9 @@ def compare_pinned_behavior(cases, approved_request_digests,
 
 
 def run_pinned_behavior(cases, approved_request_digests, prepared_pairs, *,
-                        expected_plan_digest, execute, execution_order=None):
-    """Run a frozen paired plan through an explicitly supplied host adapter.
+                        expected_plan_digest, execute, execution_order=None,
+                        include_text_control=False):
+    """Run a frozen paired or three-arm plan through an explicitly supplied host adapter.
 
     The host must approve every exact request for disclosure and ensure
     equivalent independent sessions. The adapter receives only the frozen
@@ -1093,13 +1122,14 @@ def run_pinned_behavior(cases, approved_request_digests, prepared_pairs, *,
     is provided. Adapter failures are counted without exposing exceptions.
     """
     # Detach the order before verifying the digest or invoking the adapter.
-    cases, pins = _approved_behavior_pins(cases, approved_request_digests)
+    arms = _behavior_arms(include_text_control)
+    cases, pins = _approved_behavior_pins(cases, approved_request_digests, arms)
     order = _behavior_execution_order(pins, execution_order)
     frozen_approval = {case.case_id: {arm: pins[case.case_id, arm]
-                                      for arm in ("baseline", "inherited")}
+                                      for arm in arms}
                        for case in cases}
     cases, pins = _verify_behavior_plan(cases, frozen_approval,
-                                        expected_plan_digest, order)
+                                        expected_plan_digest, order, arms)
     ids = {case.case_id for case in cases}
     if (not callable(execute) or not isinstance(prepared_pairs, dict)
             or set(prepared_pairs) != ids):
@@ -1114,14 +1144,17 @@ def run_pinned_behavior(cases, approved_request_digests, prepared_pairs, *,
             key = case.case_id
             pair = prepared_pairs[key]
             if (not isinstance(pair, dict)
-                    or set(pair) != {"scope", "case_id", "context_digest", "baseline", "inherited"}
-                    or pair["scope"] != "local_prepared_paired_behavior_only"
+                    or set(pair) != {"scope", "case_id", "context_digest", *arms}
+                    or pair["scope"] != ("local_prepared_controlled_behavior_only"
+                                         if include_text_control
+                                         else "local_prepared_paired_behavior_only")
                     or pair["case_id"] != key
                     or not isinstance(pair["context_digest"], str)
                     or re.fullmatch(r"[0-9a-f]{64}", pair["context_digest"]) is None):
                 raise ValueError("Invalid pair")
             messages = {}
-            for arm, length in (("baseline", 1), ("inherited", 2)):
+            for arm in arms:
+                length = 1 if arm == "baseline" else 2
                 request = pair[arm]
                 if not isinstance(request, dict) or set(request) != {"serialized_messages", "digest"}:
                     raise ValueError("Invalid request")
@@ -1139,8 +1172,12 @@ def run_pinned_behavior(cases, approved_request_digests, prepared_pairs, *,
                     raise ValueError("Invalid message envelope")
                 messages[arm] = decoded
                 scheduled.append((key, arm, request_digest, wire))
-            if messages["baseline"] != messages["inherited"][-1:]:
+            if any(messages["baseline"] != messages[arm][-1:] for arm in arms):
                 raise ValueError("Unequal paired questions")
+            if include_text_control:
+                control = messages["text_control"][0]["content"]
+                if not control.strip() or len(control.encode("utf-8")) > 65536:
+                    raise ValueError("Invalid behavior text control")
             question_wire = messages["baseline"][0]["content"]
             if len(question_wire.encode("utf-8")) > 65536:
                 raise ValueError("Behavior question exceeds byte budget")
@@ -1169,7 +1206,7 @@ def run_pinned_behavior(cases, approved_request_digests, prepared_pairs, *,
         by_identity = {(item[0], item[1]): item for item in scheduled}
         scheduled = [by_identity[key] for key in order]
 
-    observations = {"baseline": {}, "inherited": {}}
+    observations = {arm: {} for arm in arms}
     counts = {arm: {"returned": 0, "adapter_failed": 0}
               for arm in observations}
     for key, arm, request_digest, wire in scheduled:
@@ -1182,13 +1219,29 @@ def run_pinned_behavior(cases, approved_request_digests, prepared_pairs, *,
         counts[arm]["returned"] += 1
         observations[arm][key] = {"request_digest": request_digest, "response": raw}
 
-    frozen_pins = {key: {arm: pins[key, arm] for arm in observations} for key in ids}
-    # The original oracle and request pins were verified before dispatch.
-    # The effective choice scope is derived solely from those pinned wires.
-    report = compare_bound_behavior(
-        tuple(scoring_cases[case.case_id] for case in cases), frozen_pins,
-        observations["baseline"], observations["inherited"])
-    report["scope"] = "local_host_adapter_paired_behavior_only"
+    # Reuse the paired scorer for every contrast on the same observations.
+    # Do not dispatch the common baseline twice or drop incomplete cases.
+    effective_cases = tuple(scoring_cases[case.case_id] for case in cases)
+
+    def contrast(before, after):
+        paired_pins = {key: {"baseline": pins[key, before],
+                             "inherited": pins[key, after]} for key in ids}
+        return compare_bound_behavior(
+            effective_cases, paired_pins, observations[before], observations[after])
+
+    if include_text_control:
+        report = {
+            "scope": "local_host_adapter_controlled_behavior_only",
+            "comparisons": {
+                "total": contrast("baseline", "inherited"),
+                "knowledge": contrast("baseline", "text_control"),
+                "structure": contrast("text_control", "inherited"),
+            },
+            "control_equivalence": "host_assessed_not_verified",
+        }
+    else:
+        report = contrast("baseline", "inherited")
+        report["scope"] = "local_host_adapter_paired_behavior_only"
     report["adapter_calls"] = counts
     if order is not None:
         report["execution_order"] = "explicit_plan_pinned"
