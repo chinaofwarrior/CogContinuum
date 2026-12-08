@@ -123,6 +123,43 @@ def test_export_race_never_overwrites(local, monkeypatch):
     assert output.read_text() == "existing"
 
 
+def test_export_sync_failure_leaves_no_partial_transfer(local, monkeypatch):
+    _, _, _, bundle, output = local
+    approve(monkeypatch, "export", bundle)
+
+    def fail_sync(_):
+        raise OSError("synthetic sync failure")
+
+    monkeypatch.setattr(cli.os, "fsync", fail_sync)
+    assert cli.main(export_args(local)) == 2
+    assert not output.exists()
+    assert not list(output.parent.glob(".passport-*"))
+
+
+def test_export_publishes_complete_bytes_without_replacing_racing_file(local, monkeypatch):
+    _, _, _, bundle, output = local
+    approve(monkeypatch, "export", bundle)
+    operation = "rename" if os.name == "nt" else "link"
+    publish = getattr(cli.os, operation)
+    observed = []
+
+    def race(staged, destination):
+        assert destination == output
+        assert not output.exists()
+        assert json.loads(staged.read_text(encoding="utf-8")) == bundle
+        if os.name == "posix":
+            assert stat.S_IMODE(staged.stat().st_mode) & 0o077 == 0
+        observed.append(True)
+        output.write_text("racing file", encoding="utf-8")
+        publish(staged, destination)
+
+    monkeypatch.setattr(cli.os, operation, race)
+    assert cli.main(export_args(local)) == 2
+    assert observed == [True]
+    assert output.read_text(encoding="utf-8") == "racing file"
+    assert not list(output.parent.glob(".passport-*"))
+
+
 def test_duplicate_keys_and_terminal_controls(local):
     _, _, _, bundle, output = local
     output.write_text('{"digest":"duplicate",' + json.dumps(bundle)[1:])
