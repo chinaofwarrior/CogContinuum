@@ -210,6 +210,48 @@ def test_local_experiment_command_reviews_before_real_http_and_reports_only_scor
             assert field not in report.getvalue()
 
 
+@pytest.mark.parametrize("malformed,expected_status", [(True, 3), (False, 0)])
+def test_local_experiment_command_distinguishes_invalid_from_wrong_answers(
+        malformed, expected_status):
+    from io import StringIO
+    from examples.run_local_transfer import main
+
+    review, report = StringIO(), StringIO()
+
+    def respond(body):
+        prompt = json.loads(body["messages"][-1]["content"])
+        if malformed:
+            # Exactly one arm has an unusable observation; the others are valid.
+            if prompt["case_id"] == "u1" and len(body["messages"]) == 1:
+                return 200, {}, completion("PRIVATE_SENTINEL")
+        preview, _ = json.JSONDecoder().raw_decode(review.getvalue())
+        case = next(c for c in preview["local_oracle_not_sent"]
+                    if c["case_id"] == prompt["case_id"])
+        # Deliberately choose a wrong offered answer without breaking its schema.
+        wrong = next(option for option in prompt["options"]
+                     if option != case["expected_choice"])
+        return 200, {}, completion(json.dumps({
+            "case_id": prompt["case_id"], "choice": wrong,
+            "decision": case["expected_decision"], "citations": [],
+        }))
+
+    with peer(respond) as (port, requests):
+        class Confirm:
+            def readline(self, limit):
+                return review.getvalue().splitlines()[-1].split("type: ", 1)[1] + "\n"
+
+        status = main(["--port", str(port), "--model", "local", "--seed", "42"],
+                      review_stream=review, approval_stream=Confirm(), report_stream=report)
+        assert status == expected_status
+        assert len(requests) == 8
+        result = json.loads(report.getvalue())["report"]
+        assert all(arm["adapter_failed"] == 0 for arm in result["adapter_calls"].values())
+        assert result["overall"]["answer_decision_uncertainty"]["unknown_pairs"] == int(malformed)
+        assert result["overall"]["metrics"]["answer_decision"]["baseline_passed"] == 0
+        assert result["overall"]["metrics"]["answer_decision"]["inherited_passed"] == 0
+        assert "PRIVATE_SENTINEL" not in report.getvalue()
+
+
 def test_local_experiment_command_reports_failed_transport_without_retry():
     from io import StringIO
     from examples.run_local_transfer import main
