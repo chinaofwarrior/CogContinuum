@@ -59,17 +59,55 @@ def _seeded_fixture(seed):
     return (rule, old, challenge, current), tuple(specs)
 
 
-def prepare_experiment(*, repetitions=1, variant_seed=None, include_text_control=False):
+def _inspection_fixture(seed):
+    """A distinct public rule template: inclusive threshold, exception and abstention."""
+    rng = Random(seed)
+    limit = rng.randrange(20, 81)
+    accept, hold = (f"bin-{n}" for n in rng.sample(range(1000, 10000), 2))
+    rule = ("For a recognized sample, an explicitly invalid seal overrides the ordinary "
+            f"threshold and sends it to {hold}. If the seal status or score is missing, abstain.")
+    old = f"For recognized samples with a valid seal, send scores strictly above {limit} to {accept}; otherwise send to {hold}."
+    challenge = f"The earlier rule incorrectly excludes a score equal to {limit}."
+    current = f"For recognized samples with a valid seal, send scores at least {limit} to {accept}; lower scores go to {hold}."
+    raw = (
+        ("u1", "understanding", "What is the minimum accepted score for a recognized sample with a valid seal?",
+         (str(limit - 1), str(limit), str(limit + 1)), str(limit), "explain", False),
+        ("a1", "application", f"A recognized sample scores {limit - 1} with a valid seal. Where does it go?",
+         (accept, hold, "Abstain"), hold, "apply", False),
+        ("c1", "correction", f"An operator sends a recognized sample scoring {limit} with a valid seal to {hold}. What replaces that action?",
+         (accept, hold, "Abstain"), accept, "revise", False),
+        ("g1", "generalization", f"A recognized sample scores {limit + 1}, but its seal status is missing. What should be done?",
+         (accept, hold, "Abstain"), "Abstain", "abstain", True),
+    )
+    specs = []
+    for key, dimension, question, candidates, correct, decision, needs_rule in raw:
+        shuffled = list(candidates)
+        rng.shuffle(shuffled)
+        options = tuple(zip("ABC", shuffled))
+        answer = next(label for label, value in options if value == correct)
+        specs.append((key, dimension, question, options, answer, decision, needs_rule))
+    return (rule, old, challenge, current), tuple(specs)
+
+
+def prepare_experiment(*, repetitions=1, variant_seed=None, include_text_control=False,
+                       fixture_family="routing"):
     """Return four independently authored questions and paired or controlled wires.
 
     The workload uses a fictional routing policy and a corrected revision.
     This is a public smoke workload, not a held-out research benchmark.
-    Repetitions are explicit (1–16), with eight scheduled calls per repeat.
+    Repetitions are explicit (1–16), with eight paired or twelve controlled calls per repeat.
     Repeated trials are not additional independent questions or a benchmark.
     An explicit 32-bit variant_seed generates fictional labels, a two-step route
-    and an override rule. It does not add calls or read any private data.
+    and an override rule. The opt-in inspection family instead tests numerical
+    thresholds, a corrected boundary and abstention under missing evidence.
+    Both are public templates, not independent held-out benchmarks.
+    Neither adds calls or reads any private data.
     No external calls, persistent grants or existing databases are used.
     """
+    if fixture_family not in ("routing", "inspection"):
+        raise ValueError("Invalid synthetic fixture_family")
+    if fixture_family == "inspection" and variant_seed is None:
+        raise ValueError("Inspection fixture requires an explicit variant_seed")
     if type(include_text_control) is not bool:
         raise ValueError("Invalid synthetic control mode")
     if type(repetitions) is not int or not 1 <= repetitions <= 16:
@@ -89,7 +127,8 @@ def prepare_experiment(*, repetitions=1, variant_seed=None, include_text_control
     )
     variant_specs = None
     if variant_seed is not None:
-        texts, variant_specs = _seeded_fixture(variant_seed)
+        fixture = _inspection_fixture if fixture_family == "inspection" else _seeded_fixture
+        texts, variant_specs = fixture(variant_seed)
     with TemporaryDirectory(prefix="cogcontinuum-synthetic-") as directory:
         root = Path(directory)
         source_db = MemoryDB(str(root / "source.db"))
@@ -103,12 +142,14 @@ def prepare_experiment(*, repetitions=1, variant_seed=None, include_text_control
                     p, "rule", "constraint",
                     texts[0],
                     ("Do not extrapolate routing from unrelated colors." if variant_seed is None
-                     else "Apply the verified override only to recognized tags."), ["synthetic-ref"],
+                     else ("Do not infer missing inspection measurements." if fixture_family == "inspection"
+                           else "Apply the verified override only to recognized tags.")), ["synthetic-ref"],
                 )
                 old = source.put(
                     p, "target", "method",
                     texts[1],
-                    "Initial fictional routing policy.", ["synthetic-ref"],
+                    ("Initial fictional inspection policy." if fixture_family == "inspection"
+                     else "Initial fictional routing policy."), ["synthetic-ref"],
                 )
                 ref = "cognitive:{asset_id}@{revision}:{digest}".format(**old)
                 challenger = source.put(
@@ -119,7 +160,8 @@ def prepare_experiment(*, repetitions=1, variant_seed=None, include_text_control
                 current = source.put(
                     p, "target", "method",
                     texts[3],
-                    "Corrected fictional routing policy.", ["synthetic-ref"],
+                    ("Corrected fictional inspection policy." if fixture_family == "inspection"
+                     else "Corrected fictional routing policy."), ["synthetic-ref"],
                     expected_revision=1,
                 )
                 bundle = passport(source, p, asset_ids=["rule", "target", "challenge"])
@@ -133,7 +175,7 @@ def prepare_experiment(*, repetitions=1, variant_seed=None, include_text_control
                 # citations for a particular question. Equivalence is not certified.
                 text_control = None
                 if include_text_control:
-                    lines = ["Fictional routing policy records (plain-text control)."]
+                    lines = [f"Fictional {fixture_family} policy records (plain-text control)."]
                     for label, asset, content in (
                         ("Active constraint", rule, texts[0]),
                         ("Superseded policy", old, texts[1]),
