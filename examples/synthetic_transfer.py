@@ -64,7 +64,7 @@ def prepare_experiment():
                 constraint, active = _identity(rule), _identity(current)
                 conflict = ("target_revised", ref, _identity(challenger),
                             _identity(old), active)
-                # Explicit human-authored answer and decision, never derived
+                # Explicit fixture-authored answer and decision, never derived
                 # from the compiler or a model's response.
                 specs = (
                     ("u1", "understanding",
