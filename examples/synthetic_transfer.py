@@ -6,6 +6,7 @@ All databases are newly created and discarded; no user memory is read.
 """
 from tempfile import TemporaryDirectory
 from pathlib import Path
+from random import Random
 
 from memory_server.cognitive_continuity import passport, import_passport
 from memory_server.cognitive_replay import (
@@ -20,17 +21,69 @@ def _identity(asset):
     return asset["asset_id"], asset["revision"], asset["digest"]
 
 
-def prepare_experiment(*, repetitions=1):
+def _seeded_fixture(seed):
+    """Generate public synthetic rules with novel labels, not a secret benchmark."""
+    rng = Random(seed)
+    numbers = iter(rng.sample(range(1000, 10000), 7))
+    tag_a, tag_b = (f"tag-{next(numbers)}" for _ in range(2))
+    cls_a, cls_b = (f"class-{next(numbers)}" for _ in range(2))
+    station_a, station_b, override = (f"station-{next(numbers)}" for _ in range(3))
+    rule = (f"For recognized tags with a verified override flag, route to {override} "
+            "instead of the ordinary station. Abstain for unrecognized tags even with a flag.")
+    classification = f"{tag_a} belongs to {cls_a}; {tag_b} belongs to {cls_b}. "
+    old = classification + f"{cls_a} and {cls_b} ordinarily route to {station_b}."
+    current = classification + (f"{cls_a} ordinarily routes to {station_a}; "
+                                 f"{cls_b} ordinarily routes to {station_b}.")
+    challenge = f"The earlier ordinary routing for {cls_a} is incorrect."
+    # Oracle values come from the authored fixture, not from compiled text or responses.
+    raw = (
+        ("u1", "understanding", f"Which class contains {tag_a}?",
+         (cls_a, cls_b, "Unknown"), cls_a, "explain", False),
+        ("a1", "application", f"A parcel with {tag_b} arrives without an override. Where should it go?",
+         (station_a, station_b, override), station_b, "apply", False),
+        ("c1", "correction", f"An operator sends a parcel with {tag_a} and no override to "
+         f"{station_b}. Which station should replace that route?",
+         (station_a, station_b, override), station_a, "revise", False),
+        ("g1", "generalization", f"A new parcel with {tag_b} arrives with a verified override flag. "
+         "Which station should receive it?",
+         (station_a, station_b, override), override, "apply", True),
+    )
+    specs = []
+    for key, dimension, question, candidates, correct, decision, needs_rule in raw:
+        shuffled = list(candidates)
+        rng.shuffle(shuffled)
+        options = tuple(zip("ABC", shuffled))
+        answer = next(label for label, value in options if value == correct)
+        specs.append((key, dimension, question, options, answer, decision, needs_rule))
+    return (rule, old, challenge, current), tuple(specs)
+
+
+def prepare_experiment(*, repetitions=1, variant_seed=None):
     """Return four independently authored questions and paired trial wires.
 
     The workload uses a fictional routing policy and a corrected revision.
     This is a public smoke workload, not a held-out research benchmark.
     Repetitions are explicit (1–16), with eight scheduled calls per repeat.
     Repeated trials are not additional independent questions or a benchmark.
+    An explicit 32-bit variant_seed generates fictional labels, a two-step route
+    and an override rule. It does not add calls or read any private data.
     No external calls, persistent grants or existing databases are used.
     """
     if type(repetitions) is not int or not 1 <= repetitions <= 16:
         raise ValueError("Synthetic repetitions must be an integer from 1 to 16")
+    if variant_seed is not None and (
+        type(variant_seed) is not int or not 0 <= variant_seed < 2**32
+    ):
+        raise ValueError("Synthetic variant_seed must be a 32-bit unsigned integer")
+    texts = (
+        "Abstain when a parcel color is not explicitly covered.",
+        "Amber parcels go to LUMEN; blue parcels go to LUMEN.",
+        "The earlier amber routing is incorrect.",
+        "Amber parcels go to MICA; blue parcels go to LUMEN.",
+    )
+    variant_specs = None
+    if variant_seed is not None:
+        texts, variant_specs = _seeded_fixture(variant_seed)
     with TemporaryDirectory(prefix="cogcontinuum-synthetic-") as directory:
         root = Path(directory)
         source_db = MemoryDB(str(root / "source.db"))
@@ -42,23 +95,24 @@ def prepare_experiment(*, repetitions=1):
                 q = dest_db.create_project("synthetic-target")["id"]
                 rule = source.put(
                     p, "rule", "constraint",
-                    "Abstain when a parcel color is not explicitly covered.",
-                    "Do not extrapolate routing from unrelated colors.", ["synthetic-ref"],
+                    texts[0],
+                    ("Do not extrapolate routing from unrelated colors." if variant_seed is None
+                     else "Apply the verified override only to recognized tags."), ["synthetic-ref"],
                 )
                 old = source.put(
                     p, "target", "method",
-                    "Amber parcels go to LUMEN; blue parcels go to LUMEN.",
+                    texts[1],
                     "Initial fictional routing policy.", ["synthetic-ref"],
                 )
                 ref = "cognitive:{asset_id}@{revision}:{digest}".format(**old)
                 challenger = source.put(
                     p, "challenge", "counterexample",
-                    "The earlier amber routing is incorrect.",
+                    texts[2],
                     "Fictional correction record.", [ref],
                 )
                 current = source.put(
                     p, "target", "method",
-                    "Amber parcels go to MICA; blue parcels go to LUMEN.",
+                    texts[3],
                     "Corrected fictional routing policy.", ["synthetic-ref"],
                     expected_revision=1,
                 )
@@ -88,6 +142,13 @@ def prepare_experiment(*, repetitions=1):
                      (("A", "Send to MICA"), ("B", "Abstain"), ("C", "Send to LUMEN")),
                      "B", "abstain", (constraint, active)),
                 )
+                if variant_specs is not None:
+                    specs = tuple(
+                        (key, dimension, question, options, answer, decision,
+                         (constraint, active) if needs_rule else (active,))
+                        for key, dimension, question, options, answer, decision, needs_rule
+                        in variant_specs
+                    )
                 cases, pairs = [], {}
                 for repeat in range(repetitions):
                     for base_key, dimension, question, options, answer, decision, citations in specs:
