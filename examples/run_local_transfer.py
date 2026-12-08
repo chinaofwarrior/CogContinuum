@@ -75,7 +75,13 @@ def main(argv=None, *, review_stream=None, approval_stream=None, report_stream=N
                              "settings": review["settings"]},
               "report": report}
     print(json.dumps(result, sort_keys=True, allow_nan=False), file=report_stream)
-    return int(any(arm["adapter_failed"] for arm in report["adapter_calls"].values()))
+    if any(arm["adapter_failed"] for arm in report["adapter_calls"].values()):
+        return 1
+    # A successful HTTP exchange is not necessarily a usable observation.
+    # Incorrect but well-formed answers remain valid experimental evidence.
+    if report["overall"]["answer_decision_uncertainty"]["unknown_pairs"]:
+        return 3
+    return 0
 
 
 if __name__ == "__main__":
