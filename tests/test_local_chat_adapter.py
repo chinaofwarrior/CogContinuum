@@ -286,7 +286,9 @@ def test_local_experiment_command_reports_failed_transport_without_retry():
 
 @pytest.mark.parametrize("mode,expected_status", [("denied", 2), ("valid", 0),
                                                    ("invalid_control", 3), ("failed_control", 1)])
-def test_controlled_local_command_binds_all_arms_and_checks_control(mode, expected_status):
+@pytest.mark.parametrize("family,control_format", [("routing", "authored"), ("inspection", "projection")])
+def test_controlled_local_command_binds_all_arms_and_checks_control(mode, expected_status,
+                                                                  family, control_format):
     from io import StringIO
     from examples.run_local_transfer import main
 
@@ -319,6 +321,11 @@ def test_controlled_local_command_binds_all_arms_and_checks_control(mode, expect
                 preview.update(json.JSONDecoder().raw_decode(review.getvalue())[0])
                 assert preview["call_count"] == 12
                 assert preview["control_equivalence"] == "host_assessed_not_verified"
+                assert preview["fixture_family"] == family
+                assert preview["control_format"] == control_format
+                for arm, byte_count in preview["request_bytes_by_arm"].items():
+                    assert byte_count == sum(len(r["serialized_messages"].encode("utf-8"))
+                                             for r in preview["requests"] if r["arm"] == arm)
                 assert {r["arm"] for r in preview["requests"]} == {
                     "baseline", "text_control", "inherited"}
                 canonical = json.dumps(preview, sort_keys=True, separators=(",", ":"),
@@ -327,14 +334,18 @@ def test_controlled_local_command_binds_all_arms_and_checks_control(mode, expect
                 assert review.getvalue().splitlines()[-1].endswith(token)
                 return "no\n" if mode == "denied" else token + "\n"
 
-        status = main(["--port", str(port), "--model", "local", "--text-control"],
+        status = main(["--port", str(port), "--model", "local", "--text-control",
+                       "--fixture-family", family, "--control-format", control_format],
                       review_stream=review, approval_stream=Confirm(), report_stream=report)
         assert status == expected_status
         if mode == "denied":
             assert not requests and not report.getvalue()
             return
         assert len(requests) == count == 12
-        result = json.loads(report.getvalue())["report"]
+        output = json.loads(report.getvalue())
+        for field in ("control_format", "request_bytes_by_arm", "fixture_family"):
+            assert output["experiment"][field] == preview[field]
+        result = output["report"]
         assert result["control_equivalence"] == "host_assessed_not_verified"
         assert set(result["comparisons"]) == {"total", "knowledge", "structure"}
         for key, contrast in result["comparisons"].items():

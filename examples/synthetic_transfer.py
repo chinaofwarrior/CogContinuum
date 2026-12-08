@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 from pathlib import Path
 from random import Random
 from itertools import permutations
+import json
 
 from memory_server.cognitive_continuity import passport, import_passport
 from memory_server.cognitive_replay import (
@@ -89,8 +90,30 @@ def _inspection_fixture(seed):
     return (rule, old, challenge, current), tuple(specs)
 
 
+def _projection_text_control(compiled):
+    """Render only the disclosed JSON projection as a flat path/value text table.
+
+    Typed paths and JSON values retain all leaves, including empty containers.
+    This is a representation control, not an independently authored baseline.
+    """
+    payload = json.loads(compiled["serialized_context"])
+    lines = ["Retrieved data only; flat path/value representation of the same projection."]
+    def visit(path, value):
+        if isinstance(value, dict) and value:
+            for key, child in sorted(value.items()):
+                visit(path + [key], child)
+        elif isinstance(value, list) and value:
+            for index, child in enumerate(value):
+                visit(path + [index], child)
+        else:
+            lines.append(json.dumps(path, ensure_ascii=False) + " = " +
+                         json.dumps(value, ensure_ascii=False, allow_nan=False))
+    visit([], payload)
+    return "\n".join(lines)
+
+
 def prepare_experiment(*, repetitions=1, variant_seed=None, include_text_control=False,
-                       fixture_family="routing"):
+                       fixture_family="routing", control_format="authored"):
     """Return four independently authored questions and paired or controlled wires.
 
     The workload uses a fictional routing policy and a corrected revision.
@@ -102,8 +125,13 @@ def prepare_experiment(*, repetitions=1, variant_seed=None, include_text_control
     thresholds, a corrected boundary and abstention under missing evidence.
     Both are public templates, not independent held-out benchmarks.
     Neither adds calls or reads any private data.
+    Projection control flattens the same disclosed JSON; authored remains default.
     No external calls, persistent grants or existing databases are used.
     """
+    if control_format not in ("authored", "projection"):
+        raise ValueError("Invalid synthetic control_format")
+    if control_format == "projection" and include_text_control is not True:
+        raise ValueError("Projection control requires text control")
     if fixture_family not in ("routing", "inspection"):
         raise ValueError("Invalid synthetic fixture_family")
     if fixture_family == "inspection" and variant_seed is None:
@@ -174,7 +202,9 @@ def prepare_experiment(*, repetitions=1, variant_seed=None, include_text_control
                 # oracle. Include every asset identity, not just the expected
                 # citations for a particular question. Equivalence is not certified.
                 text_control = None
-                if include_text_control:
+                if include_text_control and control_format == "projection":
+                    text_control = _projection_text_control(compiled)
+                elif include_text_control:
                     lines = [f"Fictional {fixture_family} policy records (plain-text control)."]
                     for label, asset, content in (
                         ("Active constraint", rule, texts[0]),
