@@ -80,7 +80,9 @@ def make_local_chat_adapter(*, port, model, max_tokens, timeout_seconds,
             if response.status != 200:
                 raise ValueError
             data = response.read(_MAX_BYTES + 1)
-            if len(data) > _MAX_BYTES:
+            # Bounded HTTPResponse.read() may silently return early on EOF
+            # even when a declared Content-Length has not been satisfied.
+            if len(data) > _MAX_BYTES or response.length not in (None, 0):
                 raise ValueError
             decoded = json.loads(data)
             choices = decoded["choices"]
