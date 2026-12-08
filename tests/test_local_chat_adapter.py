@@ -32,7 +32,8 @@ def peer(respond):
             self.send_response(status)
             for key, value in extra_headers.items():
                 self.send_header(key, value)
-            self.send_header("Content-Length", str(len(data)))
+            if not any(key.lower() == "content-length" for key in extra_headers):
+                self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
 
@@ -107,6 +108,21 @@ def test_local_adapter_executes_pinned_synthetic_pairs(monkeypatch):
 def test_local_adapter_failure_is_redacted_and_not_retried(status, headers, body):
     wire = json.dumps([{"role": "user", "content": "synthetic"}])
     with peer(lambda _: (status, headers, body)) as (port, requests):
+        adapter = make_adapter(port=port, model="local", max_tokens=64,
+                               timeout_seconds=5, approved_digests=[digest(wire)])
+        with pytest.raises(RuntimeError, match="^Local chat request failed$"):
+            adapter(wire)
+        with pytest.raises(ValueError, match="already attempted"):
+            adapter(wire)
+        assert len(requests) == 1
+
+
+def test_local_adapter_rejects_valid_json_in_incomplete_http_body():
+    # A bounded read can return parseable JSON despite a premature EOF.
+    # The transport must fail, not score this as a model response.
+    wire = json.dumps([{"role": "user", "content": "synthetic"}])
+    data = completion("synthetic answer")
+    with peer(lambda _: (200, {"Content-Length": str(len(data) + 10)}, data)) as (port, requests):
         adapter = make_adapter(port=port, model="local", max_tokens=64,
                                timeout_seconds=5, approved_digests=[digest(wire)])
         with pytest.raises(RuntimeError, match="^Local chat request failed$"):
