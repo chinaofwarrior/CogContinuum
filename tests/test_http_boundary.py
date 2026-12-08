@@ -122,6 +122,7 @@ def run(app, **kwargs):
     assert kwargs["host"] == "127.0.0.1"
     assert kwargs["proxy_headers"] is False
     assert kwargs["access_log"] is False
+    assert kwargs["ws"] == "none"
     with TestClient(app, base_url="http://127.0.0.1:8765") as c:
         assert c.get("/health").status_code == 401
         assert c.post("/mcp", json={}).status_code == 401
