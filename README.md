@@ -1684,8 +1684,11 @@ errors) adds `Cache-Control: no-store` without removing existing response
 cache/stream directives. This protects both owner and project-scoped
 responses against compliant HTTP caches. It cannot prevent a client or
 misconfigured gateway from retaining data; the trusted gateway must also
-avoid logging or caching private bodies. Unconfigured local HTTP and stdio
-remain unchanged.
+avoid logging or caching private bodies. Token-protected owner and scoped
+HTTP startup disables Uvicorn access logs so rejected requests containing
+sensitive paths or query strings are not copied into those logs. This does
+not redact SDK, application, proxy or external logs; never put credentials
+or private content in URLs. Unconfigured local HTTP and stdio remain unchanged.
 Restart with a replacement token to revoke the previous token for new
 requests (restart also terminates existing streams).
 
