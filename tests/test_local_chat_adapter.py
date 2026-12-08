@@ -282,3 +282,64 @@ def test_local_experiment_command_reports_failed_transport_without_retry():
         assert "PRIVATE_SENTINEL" not in report.getvalue()
         assert json.loads(report.getvalue())["report"]["adapter_calls"] == {
             arm: {"returned": 0, "adapter_failed": 4} for arm in ("baseline", "inherited")}
+
+
+@pytest.mark.parametrize("mode,expected_status", [("denied", 2), ("valid", 0),
+                                                   ("invalid_control", 3), ("failed_control", 1)])
+def test_controlled_local_command_binds_all_arms_and_checks_control(mode, expected_status):
+    from io import StringIO
+    from examples.run_local_transfer import main
+
+    review, report = StringIO(), StringIO()
+    preview = {}
+    count = 0
+
+    def respond(body):
+        nonlocal count
+        request = preview["requests"][count]
+        count += 1
+        assert body["messages"] == json.loads(request["serialized_messages"])
+        assert "local_oracle_not_sent" not in body
+        if request["arm"] == "text_control" and request["case_id"] == "u1":
+            if mode == "invalid_control":
+                return 200, {}, completion("PRIVATE_SENTINEL")
+            if mode == "failed_control":
+                return 500, {}, b"PRIVATE_SENTINEL"
+        case = next(c for c in preview["local_oracle_not_sent"]
+                    if c["case_id"] == request["case_id"])
+        return 200, {}, completion(json.dumps({
+            "case_id": case["case_id"], "choice": case["expected_choice"],
+            "decision": case["expected_decision"], "citations": [],
+        }))
+
+    with peer(respond) as (port, requests):
+        class Confirm:
+            def readline(self, limit):
+                assert requests == []
+                preview.update(json.JSONDecoder().raw_decode(review.getvalue())[0])
+                assert preview["call_count"] == 12
+                assert preview["control_equivalence"] == "host_assessed_not_verified"
+                assert {r["arm"] for r in preview["requests"]} == {
+                    "baseline", "text_control", "inherited"}
+                canonical = json.dumps(preview, sort_keys=True, separators=(",", ":"),
+                                       allow_nan=False)
+                token = "APPROVE " + digest(canonical)
+                assert review.getvalue().splitlines()[-1].endswith(token)
+                return "no\n" if mode == "denied" else token + "\n"
+
+        status = main(["--port", str(port), "--model", "local", "--text-control"],
+                      review_stream=review, approval_stream=Confirm(), report_stream=report)
+        assert status == expected_status
+        if mode == "denied":
+            assert not requests and not report.getvalue()
+            return
+        assert len(requests) == count == 12
+        result = json.loads(report.getvalue())["report"]
+        assert result["control_equivalence"] == "host_assessed_not_verified"
+        assert set(result["comparisons"]) == {"total", "knowledge", "structure"}
+        for key, contrast in result["comparisons"].items():
+            unknown = int(key != "total" and mode != "valid")
+            assert contrast["overall"]["answer_decision_uncertainty"]["unknown_pairs"] == unknown
+        for field in ("PRIVATE_SENTINEL", "serialized_messages", "local_oracle_not_sent",
+                      "expected_choice", "plan_digest"):
+            assert field not in report.getvalue()
