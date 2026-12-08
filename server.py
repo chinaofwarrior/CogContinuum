@@ -1989,7 +1989,7 @@ def main(
                                    stateless_http=bool(stateless_http))
             uvicorn.run(protect_http_app(app, owner_token), host=host, port=int(port),
                         log_level=mcp.settings.log_level.lower(), proxy_headers=False,
-                        access_log=False)
+                        access_log=False, ws="none")
         elif owner_token is None:
             mcp.run(transport="streamable-http")
         else:
@@ -1997,6 +1997,6 @@ def main(
             import uvicorn
             uvicorn.run(protect_http_app(mcp.streamable_http_app(), owner_token),
                         host=host, port=int(port), log_level=mcp.settings.log_level.lower(),
-                        proxy_headers=False, access_log=False)
+                        proxy_headers=False, access_log=False, ws="none")
     finally:
         service_lock.release()
