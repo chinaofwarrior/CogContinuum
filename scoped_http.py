@@ -42,6 +42,19 @@ def build_scoped_app(db, store, scope, *, host, port, path,
         current = db.get_project(project_id)
         return current is not None and current["name"] == project_name
 
+    def scoped_read(requested_name, read, expected_error):
+        if not allowed(requested_name):
+            return {"error": "Project access denied"}
+        try:
+            result = read()
+        except expected_error as exc:
+            result = {"error": str(exc)}
+        # A project can be renamed or deleted while a read is in progress.
+        # Discard its result if the original grant no longer matches.
+        if not allowed(requested_name):
+            return {"error": "Project access denied"}
+        return result
+
     @service.custom_route("/health", methods=["GET"])
     async def health(request: Request) -> JSONResponse:
         return JSONResponse({"status": "ok", "mode": "scoped-cognitive-reader"})
@@ -49,26 +62,20 @@ def build_scoped_app(db, store, scope, *, host, port, path,
     @service.tool()
     def recall_cognitive_assets(project_name: str, task: str, limit: int = 10) -> dict:
         """Read current cognition only within the host-authorized project."""
-        if not allowed(project_name):
-            return {"error": "Project access denied"}
-        try:
-            return store.recall(project_id, task, limit)
-        except CognitiveIntegrityError as exc:
-            return {"error": str(exc)}
+        return scoped_read(project_name, lambda: store.recall(project_id, task, limit),
+                           CognitiveIntegrityError)
 
     @service.tool()
     def compile_cognitive_context(project_name: str, task: str, max_bytes: int = 16384,
                                   candidate_limit: int = 100,
                                   output_format: str = "json") -> dict:
         """Compile cognition only within the host-authorized project."""
-        if not allowed(project_name):
-            return {"error": "Project access denied"}
-        try:
-            return compile_context(store, project_id, task, max_bytes=max_bytes,
-                                   candidate_limit=candidate_limit,
-                                   output_format=output_format)
-        except ValueError as exc:
-            return {"error": str(exc)}
+        return scoped_read(
+            project_name,
+            lambda: compile_context(store, project_id, task, max_bytes=max_bytes,
+                                    candidate_limit=candidate_limit,
+                                    output_format=output_format),
+            ValueError)
 
     @service.tool()
     def get_cognitive_charter() -> dict:

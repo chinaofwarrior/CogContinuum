@@ -112,6 +112,32 @@ def run(app, **kwargs):
         assert c.post("/mcp", headers=bare, json={
             "jsonrpc":"2.0","id":3,"method":"tools/list"}).status_code == 401
 
+        # Exercise revocation between the initial grant check and result
+        # publication for both tools. The read completes with old data, then
+        # the original project name changes before the wrapper returns it.
+        original_recall = server.cognitive_store.recall
+        for name in ("recall_cognitive_assets", "compile_cognitive_context"):
+            completed = []
+            def rename_after_read(*args, **kwargs):
+                result = original_recall(*args, **kwargs)
+                completed.append(True)
+                with server.db.conn:
+                    server.db.conn.execute("UPDATE projects SET name=?, slug=? WHERE id=?",
+                                           ("renamed-during-read", "renamed-during-read", p))
+                return result
+            server.cognitive_store.recall = rename_after_read
+            try:
+                denied = json.dumps(call(name, project_name="allowed-project", task="rule"))
+                assert completed == [True]
+                assert "Project access denied" in denied
+                assert "ALLOWED_SYNTHETIC" not in denied
+                assert "LOCAL_QUOTE_SENTINEL" not in denied
+            finally:
+                server.cognitive_store.recall = original_recall
+                with server.db.conn:
+                    server.db.conn.execute("UPDATE projects SET name=?, slug=? WHERE id=?",
+                                           ("allowed-project", "allowed-project", p))
+
         # A valid session and token must not follow a recycled project name.
         with server.db.conn:
             server.db.conn.execute("UPDATE projects SET name=?, slug=? WHERE id=?",
