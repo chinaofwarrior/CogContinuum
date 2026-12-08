@@ -627,6 +627,19 @@ remains the default. Both families are public smoke templates; selecting a
 family or seed is not proof of a blinded or independently held-out benchmark.
 Do not combine their repeated trials as independent research observations.
 
+For a narrower representation-only control, add `--text-control --control-format projection`
+(or pass `control_format="projection"` to `prepare_experiment`). The default
+`authored` control is unchanged. Projection mode renders the already disclosed
+JSON as typed path/value text rows, retaining each scalar and empty container.
+It does not retrieve historical statements or expand disclosure. Compare this
+mode separately from the independently authored prose control: it retains
+structural information, so it tests encoding effects, not the value of the
+entire cognitive architecture. Exact field coverage is not semantic or token
+equivalence. The local review and aggregate CLI metadata record the selected
+format and summed UTF-8 message bytes by arm (not provider framing or tokens).
+The host must still review all requests; neither mode certifies parity or
+causal benefit, and no additional model requests are scheduled.
+
 ### Optional loopback chat adapter
 
 The example `examples/local_chat_adapter.py` provides a deliberately limited
