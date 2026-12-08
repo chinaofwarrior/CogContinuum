@@ -483,7 +483,7 @@ missing/invalid answer uncertainty is retained for either arm. The original
 plan digest and standalone offline scoring behavior are unchanged.
 Only aggregate results and adapter counts are returned.
 
-There is no default adapter, network transport, credential discovery,
+The core runner has no default adapter, network transport, credential discovery,
 storage or external provider integration. The host, not a digest match,
 is responsible for consent, destination, settings, session isolation,
 provenance and any private logging. A synthetic adapter tests the wiring,
@@ -538,6 +538,53 @@ labels and answer positions, not the underlying rule template. The default
 color-routing workload remains available, including its abstention question.
 Exact reproducibility across Python versions is not promised; freeze the actual
 requests, oracle and order before execution.
+
+### Optional loopback chat adapter
+
+The example `examples/local_chat_adapter.py` provides a deliberately limited
+host adapter for a separately installed local chat server implementing
+`POST /v1/chat/completions` with a single non-streaming
+`choices[0].message.content` string. The core runner still has no default
+network transport. No server is started, discovered or configured here.
+
+After independently reviewing **every exact wire**, the local server's
+identity, model, retention/forwarding behavior and call budget, a host can
+explicitly construct and execute the adapter:
+
+```python
+from examples.synthetic_transfer import prepare_experiment
+from examples.local_chat_adapter import make_local_chat_adapter
+from memory_server.cognitive_replay import run_pinned_behavior
+
+experiment = prepare_experiment(variant_seed=42)
+# Only after separate approval of these exact wires and the local destination:
+pins = [d for pair in experiment["approved_request_digests"].values()
+        for d in pair.values()]
+adapter = make_local_chat_adapter(
+    port=8000, model="your-local-model", max_tokens=512,
+    timeout_seconds=30, approved_digests=pins,
+)
+report = run_pinned_behavior(execute=adapter, **experiment)
+```
+
+The port and model above are placeholders, not discovered settings. The
+adapter always connects directly to numeric IPv4 loopback, does not use
+environment credentials or proxy settings, and does not follow redirects.
+It sends only the approved messages and fixed generation settings
+(temperature zero, explicit output token limit, non-streaming), not the
+oracle or the entire experiment. Construction does no I/O. Each digest can
+be attempted only once per adapter instance (at most 128); even an ambiguous
+transport failure consumes that attempt. No retries are performed. Request
+and response bodies are bounded at 1 MiB and transport failures are
+reported generically. The socket timeout is not an overall wall-clock
+deadline. This example has no authentication or TLS support and is not for
+remote endpoints. A local server could still retain or forward messages;
+loopback, digest matching and fresh HTTP connections do not prove consent,
+model identity, independent model sessions or local-only inference. Review
+those properties separately. The regression peer is scripted and not a
+real model; compatibility and cognitive gain on a real server remain
+unverified.
+
 
 
 For an experiment with an independently frozen scoring plan, use the
