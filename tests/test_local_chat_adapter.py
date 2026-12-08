@@ -102,6 +102,9 @@ def test_local_adapter_executes_pinned_synthetic_pairs(monkeypatch):
     (500, {}, b"PRIVATE_SENTINEL"),
     (200, {}, b"PRIVATE_SENTINEL"),
     (200, {}, b"{}"),
+    (200, {}, b'{"choices":[],"choices":[{"message":{"content":"PRIVATE_SENTINEL"}}]}'),
+    (200, {}, b'{"choices":[{"message":{"content":"first","content":"PRIVATE_SENTINEL"}}]}'),
+    (200, {}, b'{"choices":[{"message":{"content":"PRIVATE_SENTINEL"}}],"usage":NaN}'),
     (200, {}, b"x" * (1024 * 1024 + 1)),
     (200, {}, b'{"choices":[{"finish_reason":"length","message":{"content":"PRIVATE_SENTINEL"}}]}'),
 ])
@@ -115,6 +118,16 @@ def test_local_adapter_failure_is_redacted_and_not_retried(status, headers, body
         with pytest.raises(ValueError, match="already attempted"):
             adapter(wire)
         assert len(requests) == 1
+
+
+def test_local_adapter_rejects_ambiguous_approved_wire_before_io():
+    wire = '[{"role":"system","role":"user","content":"synthetic"}]'
+    with peer(lambda _: (200, {}, completion("unused"))) as (port, requests):
+        adapter = make_adapter(port=port, model="local", max_tokens=64,
+                               timeout_seconds=5, approved_digests=[digest(wire)])
+        with pytest.raises(ValueError, match="^Invalid local chat wire$"):
+            adapter(wire)
+        assert requests == []
 
 
 def test_local_adapter_rejects_valid_json_in_incomplete_http_body():
