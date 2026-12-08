@@ -615,6 +615,18 @@ color-routing workload remains available, including its abstention question.
 Exact reproducibility across Python versions is not promised; freeze the actual
 requests, oracle and order before execution.
 
+To test a distinct rule template rather than just new labels, use
+`prepare_experiment(variant_seed=42, fixture_family="inspection", include_text_control=True)`
+or add `--fixture-family inspection` to the local CLI command. This opt-in
+fictional policy tests an inclusive numerical threshold, a revision correcting
+the equality boundary, and abstention when a seal status is missing. It uses
+the same Passport, compilation, plain-text control, approval and scoring chain,
+and does not increase the four-question call budget. The CLI binds the chosen
+family in its local review and records it in the aggregate output. Routing
+remains the default. Both families are public smoke templates; selecting a
+family or seed is not proof of a blinded or independently held-out benchmark.
+Do not combine their repeated trials as independent research observations.
+
 ### Optional loopback chat adapter
 
 The example `examples/local_chat_adapter.py` provides a deliberately limited
