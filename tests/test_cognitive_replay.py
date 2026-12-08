@@ -1281,7 +1281,7 @@ def test_three_arm_replay_reuses_observations_and_pins_all_controls(migrated):
         assert private not in serialized
 
 
-def test_controlled_offline_scoring_preserves_shared_observations_and_private_plan():
+def test_controlled_offline_scoring_preserves_shared_observations_and_private_plan(monkeypatch):
     from dataclasses import replace
     from copy import deepcopy
     from memory_server.cognitive_replay import pin_behavior_plan, compare_pinned_behavior
@@ -1326,6 +1326,27 @@ def test_controlled_offline_scoring_preserves_shared_observations_and_private_pl
         assert contrast["overall"]["metrics"]["answer_decision"]["delta_rate"] == (1 if key == "total" else .5)
     assert comparisons["knowledge"]["request_bindings"]["inherited"]["invalid_binding"] == 1
     assert comparisons["structure"]["request_bindings"]["baseline"]["invalid_binding"] == 1
+    # The same observation must not be re-read or scored differently in a
+    # second contrast if the host mutates its input after collection.
+    from memory_server import cognitive_replay
+    mutable_control = deepcopy(control)
+    calls = []
+    original_evaluate = cognitive_replay.evaluate_behavior
+
+    def evaluate_once(cases, responses):
+        calls.append(1)
+        mutable_control.clear()
+        return original_evaluate(cases, responses)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cognitive_replay, "evaluate_behavior", evaluate_once)
+        shared = score(mutable_control)
+    assert len(calls) == 3
+    assert shared == result
+    assert not mutable_control
+    shared["comparisons"]["knowledge"]["request_bindings"]["inherited"]["bound"] = 99
+    assert shared["comparisons"]["structure"]["request_bindings"]["baseline"]["bound"] == 1
+
     empty = score({})["comparisons"]
     assert empty["total"] == comparisons["total"]
     assert empty["knowledge"]["overall"]["answer_decision_uncertainty"]["unknown_pairs"] == 2
