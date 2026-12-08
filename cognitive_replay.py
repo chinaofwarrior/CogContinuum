@@ -866,14 +866,17 @@ def compare_behavior(cases, baseline_responses, inherited_responses):
     return _compare_evaluated_behavior(baseline, inherited)
 
 
+def _answer_decision_exact(checks):
+    return checks.get("choice_exact", False) and checks.get("decision_exact", False)
+
+
 def _compare_evaluated_behavior(baseline, inherited):
     """Aggregate two evaluations of the same ordered oracle cases."""
     def metrics(result):
         checks = result["checks"]
         return {
             "response_valid": checks["response_valid"],
-            "answer_decision": (checks.get("choice_exact", False)
-                                and checks.get("decision_exact", False)),
+            "answer_decision": _answer_decision_exact(checks),
             "citations_exact": checks.get("citations_exact", False),
             "full_exact": result["passed"],
         }
@@ -1091,6 +1094,47 @@ def _verify_behavior_plan(cases, approved_request_digests, expected_plan_digest,
     return cases, pins
 
 
+def _complete_behavior_triples(evaluated):
+    """Describe the same complete-case subset for all three contrasts.
+
+    This is not a missingness correction or a population estimate. Keep the
+    all-scheduled contrasts and their uncertainty bounds as primary results.
+    """
+    def new_group():
+        return {"scheduled_triples": 0, "valid_triples": 0,
+                "passed": {arm: 0 for arm in _CONTROLLED_ARMS}}
+
+    overall = new_group()
+    dimensions = {}
+    for rows in zip(*(evaluated[arm]["results"] for arm in _CONTROLLED_ARMS)):
+        checks = [row["checks"] for row in rows]
+        valid = all(check["response_valid"] for check in checks)
+        dimension = dimensions.setdefault(rows[0]["dimension"], new_group())
+        for group in (overall, dimension):
+            group["scheduled_triples"] += 1
+            if valid:
+                group["valid_triples"] += 1
+                for arm, check in zip(_CONTROLLED_ARMS, checks):
+                    group["passed"][arm] += int(_answer_decision_exact(check))
+
+    for group in (overall, *dimensions.values()):
+        n = group["valid_triples"]
+        group["unknown_triples"] = group["scheduled_triples"] - n
+        passed = group.pop("passed")
+        group["answer_decision_rates"] = {
+            arm: passed[arm] / n if n else None for arm in _CONTROLLED_ARMS}
+        group["delta_rates"] = {
+            name: (passed[after] - passed[before]) / n if n else None
+            for name, before, after in (
+                ("total", "baseline", "inherited"),
+                ("knowledge", "baseline", "text_control"),
+                ("structure", "text_control", "inherited"),
+            )
+        }
+    return {"scope": "descriptive_complete_triples_only",
+            "overall": overall, "dimensions": dimensions}
+
+
 def _compare_behavior_arms(cases, pins, observations, *, include_text_control):
     """Collect and score each arm once before aggregating shared contrasts."""
     arms = _behavior_arms(include_text_control)
@@ -1116,6 +1160,7 @@ def _compare_behavior_arms(cases, pins, observations, *, include_text_control):
                 "structure": contrast("text_control", "inherited"),
             },
             "control_equivalence": "host_assessed_not_verified",
+            "complete_triples": _complete_behavior_triples(evaluated),
         }
     return contrast("baseline", "inherited")
 
