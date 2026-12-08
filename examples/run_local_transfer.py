@@ -24,20 +24,33 @@ def main(argv=None, *, review_stream=None, approval_stream=None, report_stream=N
     parser.add_argument("--repetitions", type=int, default=1)
     parser.add_argument("--text-control", action="store_true",
                         help="Opt into three arms (at most 10 repetitions)")
+    parser.add_argument("--control-format", choices=("authored", "projection"), default="authored",
+                        help="Projection compares alternative encodings of identical disclosed fields")
     parser.add_argument("--max-tokens", type=int, default=512)
     parser.add_argument("--timeout-seconds", type=int, default=30)
     args = parser.parse_args(argv)
+    if args.control_format == "projection" and not args.text_control:
+        parser.error("--control-format projection requires --text-control")
     review_stream = sys.stderr if review_stream is None else review_stream
     approval_stream = sys.stdin if approval_stream is None else approval_stream
     report_stream = sys.stdout if report_stream is None else report_stream
 
     experiment = prepare_experiment(variant_seed=args.seed, repetitions=args.repetitions,
                                     include_text_control=args.text_control,
-                                    fixture_family=args.fixture_family)
+                                    fixture_family=args.fixture_family,
+                                    control_format=args.control_format)
     order = experiment["execution_order"]
     pins = experiment["approved_request_digests"]
     settings = {"port": args.port, "model": args.model, "max_tokens": args.max_tokens,
                 "timeout_seconds": args.timeout_seconds}
+    # Byte counts describe the exact reviewed messages, not provider token usage.
+    request_bytes = {}
+    for key, arm in order:
+        wire = experiment["prepared_pairs"][key][arm]["serialized_messages"]
+        request_bytes[arm] = request_bytes.get(arm, 0) + len(wire.encode("utf-8"))
+    control_metadata = ({"control_format": args.control_format,
+                         "control_equivalence": "host_assessed_not_verified",
+                         "request_bytes_by_arm": request_bytes} if args.text_control else {})
     # Construction validates the settings and copies the pins, but does no I/O.
     execute = make_local_chat_adapter(
         **settings, approved_digests=[pins[key][arm] for key, arm in order])
@@ -49,7 +62,7 @@ def main(argv=None, *, review_stream=None, approval_stream=None, report_stream=N
         "fixture_family": args.fixture_family,
         "repetitions": args.repetitions,
         "call_count": len(order),
-        **({"control_equivalence": "host_assessed_not_verified"} if args.text_control else {}),
+        **control_metadata,
         "plan_digest": experiment["expected_plan_digest"],
         "requests": [
             {"case_id": key, "arm": arm, "digest": pins[key][arm],
@@ -80,7 +93,7 @@ def main(argv=None, *, review_stream=None, approval_stream=None, report_stream=N
     result = {"experiment": {"scope": "public_synthetic_only", "seed": args.seed,
                              "repetitions": args.repetitions, "planned_calls": len(order),
                              "fixture_family": args.fixture_family,
-                             "settings": review["settings"]},
+                             "settings": review["settings"], **control_metadata},
               "report": report}
     print(json.dumps(result, sort_keys=True, allow_nan=False), file=report_stream)
     if any(arm["adapter_failed"] for arm in report["adapter_calls"].values()):
