@@ -160,3 +160,37 @@ def test_seeded_compositional_transfer_is_paired_and_scores():
     assert report["adapter_calls"] == {
         arm: {"returned": 4, "adapter_failed": 0} for arm in ("baseline", "inherited")}
     assert report["overall"]["metrics"]["answer_decision"]["delta_rate"] == 0
+
+
+def test_controlled_synthetic_workload_counterbalances_and_bounds_calls():
+    from itertools import permutations
+    from examples.synthetic_transfer import prepare_experiment
+
+    with pytest.raises(ValueError, match="at most 10"):
+        prepare_experiment(repetitions=11, include_text_control=True)
+    with pytest.raises(ValueError, match="control mode"):
+        prepare_experiment(include_text_control=1)
+    experiment = prepare_experiment(variant_seed=42, repetitions=6,
+                                    include_text_control=True)
+    arms = ("baseline", "text_control", "inherited")
+    order = experiment["execution_order"]
+    pins = experiment["approved_request_digests"]
+    assert len(order) == len(set(order)) == 72
+    assert len({value for row in pins.values() for value in row.values()}) == 72
+    for key in ("u1", "a1", "c1", "g1"):
+        sequences = {tuple(arm for case_id, arm in order if case_id == f"{key}.r{n}")
+                     for n in range(1, 7)}
+        assert sequences == set(permutations(arms))
+    for case in experiment["cases"]:
+        pair = experiment["prepared_pairs"][case.case_id]
+        control = json.loads(pair["text_control"]["serialized_messages"])
+        assert control[1:] == json.loads(pair["baseline"]["serialized_messages"])
+        assert control[1:] == json.loads(pair["inherited"]["serialized_messages"])[1:]
+        prose = control[0]["content"]
+        assert "tag-2824" in prose
+        assert "station-2679" in prose
+        assert "Superseded policy" in prose and "Active corrected policy" in prose
+        assert "expected_choice" not in prose and "expected_citations" not in prose
+        assert prose.count("asset_id=") == 4
+        for asset_id, revision, digest in case.expected_citations:
+            assert f"asset_id={asset_id}, revision={revision}, digest={digest}" in prose

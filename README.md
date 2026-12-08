@@ -524,8 +524,24 @@ coverage (including revision and evidence identities when measuring citations),
 token budgets, question wording, model settings and independent sessions before
 interpreting a structure contrast; use independently held-out questions and
 counterbalance the three arms. No automatic text generation, consent, model
-call, or external disclosure is provided by preparation. The existing example
-CLI remains a two-arm smoke workload.
+call, or external disclosure is provided by preparation. The synthetic example
+CLI defaults to the two-arm smoke workload and supports explicit opt-in:
+
+```sh
+python -m examples.run_local_transfer --port 8000 --model your-local-model --seed 42 --repetitions 6 --text-control
+```
+
+This schedules 72 calls (four questions, three arms, six repetitions), with all
+six arm orders represented for each question. The controlled mode allows 1–10
+repetitions (12–120 calls), preserving the adapter's existing 128-request cap.
+The public plain-text control is rendered from the authored fictional policy
+records and their identities, independently of the compiled context and the
+oracle. It includes the superseded policy and correction, but does not certify
+equal information coverage or equal token counts. Review all three arms and
+the local server before approving the exact displayed digest. The aggregate
+report includes all three contrasts; an unusable observation in any contrast
+returns exit code 3, while a transport failure retains exit code 1. The fixture
+remains a smoke test, not a held-out benchmark.
 
 ### Public synthetic transfer workload
 
