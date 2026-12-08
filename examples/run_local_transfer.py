@@ -20,6 +20,7 @@ def main(argv=None, *, review_stream=None, approval_stream=None, report_stream=N
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--fixture-family", choices=("routing", "inspection"), default="routing")
     parser.add_argument("--repetitions", type=int, default=1)
     parser.add_argument("--text-control", action="store_true",
                         help="Opt into three arms (at most 10 repetitions)")
@@ -31,7 +32,8 @@ def main(argv=None, *, review_stream=None, approval_stream=None, report_stream=N
     report_stream = sys.stdout if report_stream is None else report_stream
 
     experiment = prepare_experiment(variant_seed=args.seed, repetitions=args.repetitions,
-                                    include_text_control=args.text_control)
+                                    include_text_control=args.text_control,
+                                    fixture_family=args.fixture_family)
     order = experiment["execution_order"]
     pins = experiment["approved_request_digests"]
     settings = {"port": args.port, "model": args.model, "max_tokens": args.max_tokens,
@@ -44,6 +46,7 @@ def main(argv=None, *, review_stream=None, approval_stream=None, report_stream=N
         "endpoint": f"http://127.0.0.1:{args.port}/v1/chat/completions",
         "settings": {**settings, "temperature": 0, "stream": False},
         "seed": args.seed,
+        "fixture_family": args.fixture_family,
         "repetitions": args.repetitions,
         "call_count": len(order),
         **({"control_equivalence": "host_assessed_not_verified"} if args.text_control else {}),
@@ -76,6 +79,7 @@ def main(argv=None, *, review_stream=None, approval_stream=None, report_stream=N
     # The core runner returns aggregate diagnostics, not wires or raw responses.
     result = {"experiment": {"scope": "public_synthetic_only", "seed": args.seed,
                              "repetitions": args.repetitions, "planned_calls": len(order),
+                             "fixture_family": args.fixture_family,
                              "settings": review["settings"]},
               "report": report}
     print(json.dumps(result, sort_keys=True, allow_nan=False), file=report_stream)
