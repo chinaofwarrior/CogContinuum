@@ -1279,3 +1279,84 @@ def test_three_arm_replay_reuses_observations_and_pins_all_controls(migrated):
     for private in (prose, approved, current[0], "Which claim applies?",
                     "synthetic private control failure", pins["first"]["text_control"]):
         assert private not in serialized
+
+
+def test_controlled_offline_scoring_preserves_shared_observations_and_private_plan():
+    from dataclasses import replace
+    from copy import deepcopy
+    from memory_server.cognitive_replay import pin_behavior_plan, compare_pinned_behavior
+
+    legacy, pins = _synthetic_pinned_plan()
+    cases = [replace(case, offered_choices=("A", "B")) for case in legacy]
+    pins["first"]["text_control"] = "5" * 64
+    pins["second"]["text_control"] = "6" * 64
+    order = tuple((case.case_id, arm) for case in cases
+                  for arm in ("baseline", "text_control", "inherited"))
+    approved = pin_behavior_plan(cases, pins, execution_order=order,
+                                 include_text_control=True)
+
+    def observed(case, arm, choice, decision, citations=()):
+        return {"request_digest": pins[case][arm],
+                "response": _behavior_wire(case, choice, decision, citations)}
+
+    baseline = {"first": observed("first", "baseline", "B", "apply"),
+                "second": observed("second", "baseline", "A", "abstain")}
+    inherited = {"first": observed("first", "inherited", "A", "apply",
+                                   cases[0].expected_citations),
+                 "second": observed("second", "inherited", "B", "abstain")}
+    control = {"first": observed("first", "text_control", "A", "apply"),
+               "second": {"request_digest": pins["second"]["baseline"],
+                          "response": "PRIVATE_CONTROL_SENTINEL"}}
+
+    def score(control_map=control, **kwargs):
+        options = dict(expected_plan_digest=approved, execution_order=order,
+                       include_text_control=True, text_control_observations=control_map)
+        options.update(kwargs)
+        return compare_pinned_behavior(cases, pins, baseline, inherited, **options)
+
+    result = score()
+    assert result["scope"] == "local_plan_pinned_controlled_behavior_only"
+    assert result["control_equivalence"] == "host_assessed_not_verified"
+    assert "adapter_calls" not in result
+    comparisons = result["comparisons"]
+    assert set(comparisons) == {"total", "knowledge", "structure"}
+    for key, contrast in comparisons.items():
+        assert contrast["overall"]["cases"] == 2
+        assert contrast["overall"]["answer_decision_uncertainty"]["unknown_pairs"] == int(key != "total")
+        assert contrast["overall"]["metrics"]["answer_decision"]["delta_rate"] == (1 if key == "total" else .5)
+    assert comparisons["knowledge"]["request_bindings"]["inherited"]["invalid_binding"] == 1
+    assert comparisons["structure"]["request_bindings"]["baseline"]["invalid_binding"] == 1
+    empty = score({})["comparisons"]
+    assert empty["total"] == comparisons["total"]
+    assert empty["knowledge"]["overall"]["answer_decision_uncertainty"]["unknown_pairs"] == 2
+    assert empty["structure"]["overall"]["answer_decision_uncertainty"]["unknown_pairs"] == 2
+    for private in (approved, "PRIVATE_CONTROL_SENTINEL", "synthetic-alpha", "first",
+                    "5" * 64, "6" * 64):
+        assert private not in json.dumps(result)
+
+    with pytest.raises(ValueError, match="plan does not match"):
+        score(execution_order=order[::-1])
+    with pytest.raises(ValueError, match="text control observation scope"):
+        score(None)
+    with pytest.raises(ValueError, match="Unexpected behavior observation scope"):
+        score({"unapproved": control["first"]})
+    with pytest.raises(ValueError, match="approved request pair"):
+        score(include_text_control=False)
+    altered = deepcopy(pins)
+    altered["first"]["text_control"] = "7" * 64
+    with pytest.raises(ValueError, match="plan does not match"):
+        compare_pinned_behavior(cases, altered, baseline, inherited,
+                                expected_plan_digest=approved, execution_order=order,
+                                include_text_control=True, text_control_observations=control)
+    legacy_pin = pin_behavior_plan(legacy, pins, execution_order=order,
+                                   include_text_control=True)
+    with pytest.raises(ValueError, match="requires offered choices"):
+        compare_pinned_behavior(legacy, pins, baseline, inherited,
+                                expected_plan_digest=legacy_pin, execution_order=order,
+                                include_text_control=True, text_control_observations=control)
+    paired = {key: {arm: row[arm] for arm in ("baseline", "inherited")}
+              for key, row in pins.items()}
+    paired_pin = pin_behavior_plan(cases, paired)
+    with pytest.raises(ValueError, match="Unexpected text control observations"):
+        compare_pinned_behavior(cases, paired, baseline, inherited,
+                                expected_plan_digest=paired_pin, text_control_observations={})

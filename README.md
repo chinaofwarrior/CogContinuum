@@ -502,8 +502,19 @@ independent structural verification. Build pins for all three arms
 `include_text_control=True` to both `pin_behavior_plan` and
 `run_pinned_behavior`. The new plan domain /3 binds all three request digests,
 the same oracle and the complete optional execution order. Existing two-arm
-callers and plan digests are unchanged; standalone offline scoring remains
-paired.
+callers and plan digests are unchanged.
+
+For offline scoring of host-supplied observations, call the existing
+`compare_pinned_behavior` with `include_text_control=True` and
+`text_control_observations` (the same case-keyed request-digest/response
+mapping as the other two arms). Use the original independently retained
+plan digest and execution order. Controlled offline cases must explicitly
+pin their `offered_choices`; without request envelopes the scorer cannot
+recover the offered labels. An empty mapping represents entirely missing
+control observations. Omitting the mapping is rejected in controlled mode.
+This path returns the same three aggregate comparisons without adapter
+counts or claims about actual execution. No network, persistence or
+authorization is provided by offline scoring.
 
 The runner preflights all requests before invoking the host and dispatches each
 approved wire once, sharing the resulting observations across three comparisons:
