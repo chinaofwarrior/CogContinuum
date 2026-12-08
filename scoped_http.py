@@ -10,7 +10,7 @@ from starlette.responses import JSONResponse
 
 from .cognitive_continuity import charter
 from .cognitive_store import CognitiveIntegrityError
-from .context_compiler import compile_context
+from .context_compiler import ContextBudgetError, compile_context
 
 PROJECT_ENV = "MEMERY_HTTP_PROJECT_ID"
 
@@ -39,16 +39,27 @@ def build_scoped_app(db, store, scope, *, host, port, path,
     def allowed(requested_name):
         if requested_name != project_name:
             return False
-        current = db.get_project(project_id)
-        return current is not None and current["name"] == project_name
+        try:
+            current = db.get_project(project_id)
+            return current is not None and current["name"] == project_name
+        except Exception:
+            # A failed grant lookup cannot authorize disclosure.
+            return False
 
-    def scoped_read(requested_name, read, expected_error):
+    def scoped_read(requested_name, read):
         if not allowed(requested_name):
             return {"error": "Project access denied"}
         try:
             result = read()
-        except expected_error as exc:
-            result = {"error": str(exc)}
+        except ContextBudgetError:
+            result = {"error": "Required cognitive context exceeds byte budget"}
+        except CognitiveIntegrityError:
+            result = {"error": "Cognitive integrity check failed"}
+        except ValueError:
+            result = {"error": "Invalid cognitive read request"}
+        except Exception:
+            # Never forward internal exception text to a scoped reader.
+            result = {"error": "Cognitive read failed"}
         # A project can be renamed or deleted while a read is in progress.
         # Discard its result if the original grant no longer matches.
         if not allowed(requested_name):
@@ -62,8 +73,7 @@ def build_scoped_app(db, store, scope, *, host, port, path,
     @service.tool()
     def recall_cognitive_assets(project_name: str, task: str, limit: int = 10) -> dict:
         """Read current cognition only within the host-authorized project."""
-        return scoped_read(project_name, lambda: store.recall(project_id, task, limit),
-                           CognitiveIntegrityError)
+        return scoped_read(project_name, lambda: store.recall(project_id, task, limit))
 
     @service.tool()
     def compile_cognitive_context(project_name: str, task: str, max_bytes: int = 16384,
@@ -74,8 +84,7 @@ def build_scoped_app(db, store, scope, *, host, port, path,
             project_name,
             lambda: compile_context(store, project_id, task, max_bytes=max_bytes,
                                     candidate_limit=candidate_limit,
-                                    output_format=output_format),
-            ValueError)
+                                    output_format=output_format))
 
     @service.tool()
     def get_cognitive_charter() -> dict:

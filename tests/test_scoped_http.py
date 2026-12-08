@@ -138,6 +138,59 @@ def run(app, **kwargs):
                     server.db.conn.execute("UPDATE projects SET name=?, slug=? WHERE id=?",
                                            ("allowed-project", "allowed-project", p))
 
+        # Fault injection exercises the actual MCP response, not just the
+        # internal helper. No exception text may cross the scoped boundary.
+        from memory_server.cognitive_store import CognitiveIntegrityError
+        from memory_server.context_compiler import ContextBudgetError
+        for name in ("recall_cognitive_assets", "compile_cognitive_context"):
+            for kind, expected in (
+                (RuntimeError, "Cognitive read failed"),
+                (ValueError, "Invalid cognitive read request"),
+                (CognitiveIntegrityError, "Cognitive integrity check failed"),
+                (ContextBudgetError, "Required cognitive context exceeds byte budget"),
+            ):
+                def fail_read(*args, **kwargs):
+                    raise kind("PRIVATE_EXCEPTION_SENTINEL")
+                server.cognitive_store.recall = fail_read
+                try:
+                    response = json.dumps(call(name, project_name="allowed-project", task="rule"))
+                    assert expected in response
+                    assert "PRIVATE_EXCEPTION_SENTINEL" not in response
+                finally:
+                    server.cognitive_store.recall = original_recall
+
+            original_get_project = server.db.get_project
+            for fail_at in (1, 2):
+                checks, reads = [], []
+                def fail_grant(pid):
+                    checks.append(pid)
+                    if len(checks) == fail_at:
+                        raise RuntimeError("PRIVATE_GRANT_SENTINEL")
+                    return original_get_project(pid)
+                def tracked_read(*args, **kwargs):
+                    reads.append(True)
+                    return original_recall(*args, **kwargs)
+                server.db.get_project = fail_grant
+                server.cognitive_store.recall = tracked_read
+                try:
+                    denied = json.dumps(call(name, project_name="allowed-project", task="rule"))
+                    assert "Project access denied" in denied
+                    assert "PRIVATE_GRANT_SENTINEL" not in denied
+                    assert "ALLOWED_SYNTHETIC" not in denied
+                    assert "LOCAL_QUOTE_SENTINEL" not in denied
+                    assert reads == ([] if fail_at == 1 else [True])
+                finally:
+                    server.db.get_project = original_get_project
+                    server.cognitive_store.recall = original_recall
+
+        # Normal validation and required-context budget failures remain distinct.
+        invalid = json.dumps(call("compile_cognitive_context",
+                                  project_name="allowed-project", task="rule", max_bytes=0))
+        assert "Invalid cognitive read request" in invalid
+        budget = json.dumps(call("compile_cognitive_context",
+                                 project_name="allowed-project", task="rule", max_bytes=1))
+        assert "Required cognitive context exceeds byte budget" in budget
+
         # A valid session and token must not follow a recycled project name.
         with server.db.conn:
             server.db.conn.execute("UPDATE projects SET name=?, slug=? WHERE id=?",
