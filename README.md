@@ -566,6 +566,44 @@ report includes all three contrasts; an unusable observation in any contrast
 returns exit code 3, while a transport failure retains exit code 1. The fixture
 remains a smoke test, not a held-out benchmark.
 
+### Host-authored holdout partitions
+
+For a separately authored development plan and a held-out evaluation plan,
+use the existing preparation and private plan pins for both. Each dictionary
+has the same fields as `run_pinned_behavior` (except `execute`). Then bind
+the partition roles before any holdout execution:
+
+```python
+from memory_server.cognitive_replay import pin_behavior_holdout, run_pinned_holdout
+
+# Keep this pin and both independently reviewed plans in trusted private storage.
+approved_split = pin_behavior_holdout(development_plan, holdout_plan)
+# Later, with the previously retained pin and a separately authorized adapter:
+report = run_pinned_holdout(
+    development_plan, holdout_plan,
+    expected_holdout_digest=approved_split, execute=host_adapter,
+)
+```
+
+Both plans undergo the same full request preflight as ordinary replay. The
+split rejects identical question text across partitions after NFKC
+normalization, case folding and whitespace normalization, even if case IDs
+or answer options change. The control mode must match. Only the holdout
+requests are dispatched, from the validated frozen snapshot; development
+requests and the oracle never enter the adapter. The aggregate report counts
+trials separately from distinct normalized questions in each partition, not
+case IDs or question texts. Keep input objects stable during preflight.
+
+This is a conservative duplicate-question guard, not proof of independent
+authorship, unseen templates, paraphrase separation, temporal preregistration
+or lack of prior model exposure. Shared cognitive context is permitted.
+The host must choose genuinely independent tasks and keep holdout results
+out of development and tuning. No new network client, persistent storage,
+permissions or automatic model execution is introduced. Do not publish the
+split digest or the private plans. The public synthetic fixtures are still
+only smoke workloads; no actual held-out corpus is supplied here.
+
+
 ### Public synthetic transfer workload
 
 From an installed checkout, the example `examples/synthetic_transfer.py`
