@@ -20,3 +20,15 @@ Mission: evolve the existing local-first cognition infrastructure into a cogniti
 7. Pilot on a bounded engineering task before expanding to GridRule production. No live trading actions or claims of profitability from this pilot.
 
 At each step inspect current code for existing equivalents, implement the smallest complete vertical slice, add regression tests, check actual integration and report commit and remaining blockers. Do not claim a step complete on documentation alone.
+
+
+## Distributed and universal AI access
+The runtime must be model-neutral and federated, with local-first operation preserved. Support MCP clients, a versioned authenticated HTTP API and provider adapters for hosted and local models; no provider-specific semantics in the cognitive kernel. Clients lacking tools require an explicit host bridge. Do not claim universal compatibility without interoperability tests.
+
+- Each cognitive subject has a stable identity, project-scoped authority, explicit membership and revocable credentials. Separate identities and tenants; never pool private memories by default.
+- Reuse existing exact revision identities, Passport and evidence commitments. Replicate immutable events idempotently with causal parents, origin identity, signatures and schema validation. Signatures establish origin, not truth. Preserve conflicting revisions for review; never use last-write-wins for authoritative cognition.
+- Start with one authoritative writer per subject and read replicas. Use transactional compare-and-swap and fencing epochs for execution ownership; fail closed on stale authority or partition. Do not implement ad hoc consensus; use a proven consensus-backed coordinator if automatic failover is required.
+- Parallel inference and read-only research are allowed. A single current task owner commits authoritative changes and external effects. Use durable action IDs, outbox and reconciliation; do not promise exactly-once effects on arbitrary external tools.
+- Keep private content local unless explicit scoped disclosure authorizes transfer. Enforce TLS, authentication, authorization, audit, quotas and revocation before remote exposure. Preserve existing local MCP boundaries.
+- Delivery sequence: first complete local vertical slice in steps 1–5 above; then versioned remote protocol and two-node replication, partition/restart/conflict tests, fenced execution handoff, and real cross-provider interoperability. Do not introduce distributed complexity into the existing store until the local contracts are proven.
+- Acceptance: two independent nodes converge on authorized immutable history; stale writers cannot commit; network partitions cannot create two authoritative owners; replay and duplicate delivery do not duplicate commitments; unauthorized peers cannot read or write; model handoff restores the same active goal, exact constraints and unfinished responsibility. Validate actual execution separately from structural replay.
