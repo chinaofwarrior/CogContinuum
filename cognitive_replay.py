@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 import hashlib
 import json
 import re
+import unicodedata
 
 from .cognitive_continuity import charter, digest
 from .cognitive_store import CognitiveIntegrityError
@@ -1198,17 +1199,10 @@ def compare_pinned_behavior(cases, approved_request_digests,
     return report
 
 
-def run_pinned_behavior(cases, approved_request_digests, prepared_pairs, *,
-                        expected_plan_digest, execute, execution_order=None,
+def _preflight_behavior(cases, approved_request_digests, prepared_pairs, *,
+                        expected_plan_digest, execution_order=None,
                         include_text_control=False):
-    """Run a frozen paired or three-arm plan through an explicitly supplied host adapter.
-
-    The host must approve every exact request for disclosure and ensure
-    equivalent independent sessions. The adapter receives only the frozen
-    serialized messages, not the oracle, and returns raw response text.
-    No default adapter, credentials, network client, retry or persistence
-    is provided. Adapter failures are counted without exposing exceptions.
-    """
+    """Verify and detach the exact plan without invoking any adapter."""
     # Detach the order before verifying the digest or invoking the adapter.
     arms = _behavior_arms(include_text_control)
     cases, pins = _approved_behavior_pins(cases, approved_request_digests, arms)
@@ -1219,14 +1213,14 @@ def run_pinned_behavior(cases, approved_request_digests, prepared_pairs, *,
     cases, pins = _verify_behavior_plan(cases, frozen_approval,
                                         expected_plan_digest, order, arms)
     ids = {case.case_id for case in cases}
-    if (not callable(execute) or not isinstance(prepared_pairs, dict)
-            or set(prepared_pairs) != ids):
+    if (not isinstance(prepared_pairs, dict) or set(prepared_pairs) != ids):
         raise ValueError("Invalid prepared behavior execution scope")
 
     # Validate and detach every request before the first adapter invocation.
     # A malformed later pair must never cause partial disclosure of an earlier one.
     scheduled = []
     scoring_cases = {}
+    questions = set()
     try:
         for case in sorted(cases, key=lambda item: item.case_id):
             key = case.case_id
@@ -1274,6 +1268,11 @@ def run_pinned_behavior(cases, approved_request_digests, prepared_pairs, *,
                     or prompt != _behavior_question_prompt(
                         case, prompt.get("question"), prompt.get("options"))):
                 raise ValueError("Invalid question contract")
+            # Conservative overlap key: ignore case IDs, answer labels,
+            # option order, capitalization and whitespace. This does not
+            # establish semantic independence or detect paraphrases.
+            questions.add(" ".join(unicodedata.normalize(
+                "NFKC", prompt["question"]).casefold().split()))
             # Even legacy oracles without explicit offered_choices have an
             # exact option set in the approved request. Use it for dispatch
             # scoring, without changing the original plan digest or offline API.
@@ -1294,6 +1293,13 @@ def run_pinned_behavior(cases, approved_request_digests, prepared_pairs, *,
         by_identity = {(item[0], item[1]): item for item in scheduled}
         scheduled = [by_identity[key] for key in order]
 
+    effective_cases = tuple(scoring_cases[case.case_id] for case in cases)
+    return effective_cases, pins, order, tuple(scheduled), frozenset(questions)
+
+
+def _dispatch_behavior(frozen, execute, *, include_text_control):
+    effective_cases, pins, order, scheduled, _ = frozen
+    arms = _behavior_arms(include_text_control)
     observations = {arm: {} for arm in arms}
     counts = {arm: {"returned": 0, "adapter_failed": 0}
               for arm in observations}
@@ -1309,8 +1315,6 @@ def run_pinned_behavior(cases, approved_request_digests, prepared_pairs, *,
 
     # Reuse the paired scorer for every contrast on the same observations.
     # Do not dispatch the common baseline twice or drop incomplete cases.
-    effective_cases = tuple(scoring_cases[case.case_id] for case in cases)
-
     report = _compare_behavior_arms(effective_cases, pins, observations,
                                     include_text_control=include_text_control)
     report["scope"] = ("local_host_adapter_controlled_behavior_only"
@@ -1318,6 +1322,96 @@ def run_pinned_behavior(cases, approved_request_digests, prepared_pairs, *,
     report["adapter_calls"] = counts
     if order is not None:
         report["execution_order"] = "explicit_plan_pinned"
+    return report
+
+
+def run_pinned_behavior(cases, approved_request_digests, prepared_pairs, *,
+                        expected_plan_digest, execute, execution_order=None,
+                        include_text_control=False):
+    """Run a frozen paired or three-arm plan through an explicitly supplied host adapter.
+
+    The host must approve every exact request for disclosure and ensure
+    equivalent independent sessions. The adapter receives only the frozen
+    serialized messages, not the oracle, and returns raw response text.
+    No default adapter, credentials, network client, retry or persistence
+    is provided. Adapter failures are counted without exposing exceptions.
+    """
+    if not callable(execute):
+        raise ValueError("Invalid prepared behavior execution scope")
+    frozen = _preflight_behavior(
+        cases, approved_request_digests, prepared_pairs,
+        expected_plan_digest=expected_plan_digest, execution_order=execution_order,
+        include_text_control=include_text_control)
+    return _dispatch_behavior(frozen, execute, include_text_control=include_text_control)
+
+
+def _preflight_holdout(development, holdout):
+    """Validate both private plans before scoring or dispatching either."""
+    required = {"cases", "approved_request_digests", "prepared_pairs",
+                "expected_plan_digest"}
+    optional = {"execution_order", "include_text_control"}
+    frozen = []
+    for plan in (development, holdout):
+        if (not isinstance(plan, dict) or not required <= set(plan)
+                or set(plan) - required - optional):
+            raise ValueError("Invalid behavior holdout plan")
+        # Freeze the outer parameters; preflight detaches the approved wires,
+        # order and effective scoring cases. Hosts must synchronize mutation
+        # of inputs during preflight.
+        local = dict(plan)
+        mode = local.get("include_text_control", False)
+        snapshot = _preflight_behavior(**local)
+        frozen.append((local["expected_plan_digest"], mode, snapshot))
+    (dev_digest, dev_mode, dev), (test_digest, test_mode, test) = frozen
+    if dev_mode != test_mode:
+        raise ValueError("Behavior holdout requires the same control mode")
+    if dev[4] & test[4]:
+        raise ValueError("Behavior holdout question overlap")
+    # Bind partition roles and both independently approved plans. Only the
+    # caller receives this private digest, never the adapter or report.
+    split_digest = digest(["cogcontinuum/behavior-holdout/1", dev_digest, test_digest])
+    counts = {
+        "development_trials": len(dev[0]),
+        "development_distinct_questions": len(dev[4]),
+        "holdout_trials": len(test[0]),
+        "holdout_distinct_questions": len(test[4]),
+        "overlap_check": "normalized_question_text_only",
+        "semantic_independence": "not_assessed",
+    }
+    return split_digest, counts, test_mode, test
+
+
+def pin_behavior_holdout(development, holdout):
+    """Pin a host-authored development/holdout partition in private storage.
+
+    Both arguments use the run_pinned_behavior plan fields (without execute).
+    Reject normalized question-text overlap, even with changed IDs or answer
+    order. Repeated trials within a partition are allowed and counted
+    separately. Shared context is allowed; paraphrases, template leakage,
+    actual prior model exposure and independent authorship are not assessed.
+    This digest is not consent, a signature or proof of preregistration.
+    No persistence, network access or model invocation occurs.
+    """
+    split_digest, _, _, _ = _preflight_holdout(development, holdout)
+    return split_digest
+
+
+def run_pinned_holdout(development, holdout, *, expected_holdout_digest, execute):
+    """Execute only the frozen holdout through a separately approved adapter.
+
+    Keep the development and holdout plans and pins private. The host must
+    independently approve the destination, requests and scoring oracle.
+    Reuses the existing preflight, execution and aggregate scoring chain;
+    development requests are never dispatched here.
+    """
+    if (not callable(execute) or not isinstance(expected_holdout_digest, str)
+            or re.fullmatch(r"[0-9a-f]{64}", expected_holdout_digest) is None):
+        raise ValueError("Invalid approved behavior holdout")
+    split_digest, counts, mode, test = _preflight_holdout(development, holdout)
+    if split_digest != expected_holdout_digest:
+        raise ValueError("Behavior holdout does not match approved digest")
+    report = _dispatch_behavior(test, execute, include_text_control=mode)
+    report["holdout_partition"] = counts
     return report
 
 
