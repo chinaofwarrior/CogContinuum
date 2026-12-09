@@ -1396,6 +1396,16 @@ def pin_behavior_holdout(development, holdout):
     return split_digest
 
 
+def _verified_holdout(development, holdout, expected_holdout_digest):
+    if (not isinstance(expected_holdout_digest, str)
+            or re.fullmatch(r"[0-9a-f]{64}", expected_holdout_digest) is None):
+        raise ValueError("Invalid approved behavior holdout")
+    split_digest, counts, mode, test = _preflight_holdout(development, holdout)
+    if split_digest != expected_holdout_digest:
+        raise ValueError("Behavior holdout does not match approved digest")
+    return counts, mode, test
+
+
 def run_pinned_holdout(development, holdout, *, expected_holdout_digest, execute):
     """Execute only the frozen holdout through a separately approved adapter.
 
@@ -1404,13 +1414,33 @@ def run_pinned_holdout(development, holdout, *, expected_holdout_digest, execute
     Reuses the existing preflight, execution and aggregate scoring chain;
     development requests are never dispatched here.
     """
-    if (not callable(execute) or not isinstance(expected_holdout_digest, str)
-            or re.fullmatch(r"[0-9a-f]{64}", expected_holdout_digest) is None):
+    if not callable(execute):
         raise ValueError("Invalid approved behavior holdout")
-    split_digest, counts, mode, test = _preflight_holdout(development, holdout)
-    if split_digest != expected_holdout_digest:
-        raise ValueError("Behavior holdout does not match approved digest")
+    counts, mode, test = _verified_holdout(development, holdout, expected_holdout_digest)
     report = _dispatch_behavior(test, execute, include_text_control=mode)
+    report["holdout_partition"] = counts
+    return report
+
+
+def compare_pinned_holdout(development, holdout, observations, *,
+                           expected_holdout_digest):
+    """Score independently collected holdout observations without model calls.
+
+    Both complete private plans and their previously retained split pin
+    must still verify. Supply a dictionary with exactly the approved arm
+    names; each arm maps holdout case IDs to request_digest/response objects.
+    Empty arm mappings mean missing observations, not excluded trials.
+    Effective offered choices come from the verified request envelopes.
+    No development observations, raw responses or private pins are returned.
+    Request bindings do not authenticate execution, order or session isolation.
+    """
+    counts, mode, test = _verified_holdout(development, holdout, expected_holdout_digest)
+    if not isinstance(observations, dict) or set(observations) != set(_behavior_arms(mode)):
+        raise ValueError("Invalid holdout observation arms")
+    cases, pins, _, _, _ = test
+    report = _compare_behavior_arms(cases, pins, observations, include_text_control=mode)
+    report["scope"] = ("local_holdout_pinned_controlled_behavior_only"
+                       if mode else "local_holdout_pinned_paired_behavior_only")
     report["holdout_partition"] = counts
     return report
 
