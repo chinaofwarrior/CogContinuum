@@ -1414,3 +1414,104 @@ def test_controlled_offline_scoring_preserves_shared_observations_and_private_pl
     with pytest.raises(ValueError, match="Unexpected text control observations"):
         compare_pinned_behavior(cases, paired, baseline, inherited,
                                 expected_plan_digest=paired_pin, text_control_observations={})
+
+
+@pytest.mark.parametrize("controlled", [False, True])
+def test_pinned_holdout_rejects_overlap_and_dispatches_only_frozen_evaluation(migrated, controlled):
+    from copy import deepcopy
+    from memory_server.cognitive_replay import (
+        BehaviorCase, pin_behavior_plan, prepare_behavior_pair,
+        pin_behavior_holdout, run_pinned_holdout,
+    )
+    from memory_server.context_compiler import compile_context
+
+    store, project, rule, _, current, conflict = migrated
+    compiled = compile_context(store, project, "target")
+    arms = ("baseline", "text_control", "inherited") if controlled else (
+        "baseline", "inherited")
+
+    def plan(specs, *, text_control=controlled):
+        selected = ("baseline", "text_control", "inherited") if text_control else (
+            "baseline", "inherited")
+        cases, pairs = [], {}
+        for key, question, swap in specs:
+            options = (("A", "Old"), ("B", "Corrected")) if swap else (
+                ("A", "Corrected"), ("B", "Old"))
+            case = BehaviorCase(key, "application", "B" if swap else "A",
+                                "apply", (current,), offered_choices=("A", "B"))
+            structural = ReplayCase(key, "target", (rule,), (current,), (conflict,))
+            pairs[key] = prepare_behavior_pair(
+                case, question, options, structural, compiled,
+                expected_context_digest=compiled["digest"],
+                text_control="Synthetic private prose" if text_control else None)
+            cases.append(case)
+        pins = {key: {arm: pair[arm]["digest"] for arm in selected}
+                for key, pair in pairs.items()}
+        order = tuple((case.case_id, arm) for case in cases for arm in selected)
+        return dict(cases=tuple(cases), prepared_pairs=pairs,
+                    approved_request_digests=pins, execution_order=order,
+                    expected_plan_digest=pin_behavior_plan(
+                        cases, pins, execution_order=order,
+                        include_text_control=text_control),
+                    include_text_control=text_control)
+
+    dev = plan([("dev-1", "Development PRIVATE_QUESTION?", False)])
+    evaluation = plan([("test-1", "Holdout PRIVATE_QUESTION?", False),
+                       ("test-2", "Holdout PRIVATE_QUESTION?", False)])
+    overlap = plan([("renamed", "  DEVELOPMENT  private_question? ", True)])
+    calls = []
+    with pytest.raises(ValueError, match="question overlap"):
+        pin_behavior_holdout(dev, overlap)
+    with pytest.raises(ValueError, match="same control mode"):
+        pin_behavior_holdout(dev, plan([("other", "Different?", False)],
+                                      text_control=not controlled))
+
+    approved = pin_behavior_holdout(dev, evaluation)
+    assert pin_behavior_holdout(evaluation, dev) != approved
+    with pytest.raises(ValueError, match="does not match approved digest"):
+        run_pinned_holdout(evaluation, dev, expected_holdout_digest=approved,
+                           execute=calls.append)
+    altered = plan([("test-1", "Changed question?", False)])
+    with pytest.raises(ValueError, match="does not match approved digest"):
+        run_pinned_holdout(dev, altered, expected_holdout_digest=approved,
+                           execute=calls.append)
+    for partition in ("development", "holdout"):
+        left, right = deepcopy(dev), deepcopy(evaluation)
+        broken = left if partition == "development" else right
+        key = broken["cases"][0].case_id
+        broken["prepared_pairs"][key]["baseline"]["serialized_messages"] += " "
+        with pytest.raises(ValueError, match="failed preflight"):
+            run_pinned_holdout(left, right, expected_holdout_digest=approved,
+                               execute=calls.append)
+    assert calls == []
+
+    order = evaluation["execution_order"]
+    lookup = {evaluation["prepared_pairs"][key][arm]["serialized_messages"]: (key, arm)
+              for key, arm in order}
+
+    def adapter(wire):
+        key, arm = lookup[wire]
+        calls.append((key, arm))
+        # Host mutations after preflight cannot change the approved holdout.
+        evaluation["prepared_pairs"].clear()
+        dev["prepared_pairs"].clear()
+        return _behavior_wire(key, "A" if arm != "baseline" else "B", "apply",
+                              (current,) if arm == "inherited" else ())
+
+    report = run_pinned_holdout(dev, evaluation, expected_holdout_digest=approved,
+                                execute=adapter)
+    assert calls == list(order)
+    assert report["adapter_calls"] == {
+        arm: {"returned": 2, "adapter_failed": 0} for arm in arms}
+    assert report["holdout_partition"] == {
+        "development_trials": 1, "development_distinct_questions": 1,
+        "holdout_trials": 2, "holdout_distinct_questions": 1,
+        "overlap_check": "normalized_question_text_only",
+        "semantic_independence": "not_assessed",
+    }
+    total = report["comparisons"]["total"] if controlled else report
+    assert total["overall"]["metrics"]["answer_decision"]["delta_rate"] == 1
+    serialized = json.dumps(report)
+    for private in (approved, "PRIVATE_QUESTION", "Synthetic private prose",
+                    "dev-1", "test-1", current[2]):
+        assert private not in serialized
