@@ -1686,8 +1686,10 @@ responses against compliant HTTP caches. It cannot prevent a client or
 misconfigured gateway from retaining data; the trusted gateway must also
 avoid logging or caching private bodies. Token-protected owner and scoped
 HTTP startup disables Uvicorn access logs so rejected requests containing
-sensitive paths or query strings are not copied into those logs. This does
-not redact SDK, application, proxy or external logs; never put credentials
+sensitive paths or query strings are not copied into those logs. The protected
+listeners also disable WebSocket upgrades, which are not part of streamable
+HTTP and can otherwise log rejected upgrade URLs separately from access logs.
+This does not redact SDK, application, proxy or external logs; never put credentials
 or private content in URLs. Unconfigured local HTTP and stdio remain unchanged.
 Restart with a replacement token to revoke the previous token for new
 requests (restart also terminates existing streams).
