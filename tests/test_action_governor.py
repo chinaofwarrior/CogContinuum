@@ -2,7 +2,8 @@
 import pytest
 
 from memory_server.action_governor import (
-    compile_action_context, prepare_action, preflight_action)
+    compile_action_context, prepare_action, preflight_action,
+    claim_action, read_action_claim, reconcile_action_claim)
 from memory_server.cognitive_store import CognitiveStore
 from memory_server.db import MemoryDB
 from memory_server.responsibility import ResponsibilityLedger
@@ -115,3 +116,111 @@ def test_context_digest_and_json_boundary(local):
     for args in ({1: "invalid"}, {"bad": float("nan")}, {"bad": "x" * 65536}):
         with pytest.raises(ValueError):
             prepare(store, p, args)
+
+
+def claim(store, p, result, owner="host-a", **changes):
+    host = dict(reviewed_digest=result["digest"], authorized_project_id=p,
+                authorized_scope=("inspect", "fixture"),
+                current_source_revision="a" * 40, owner_id=owner)
+    return claim_action(store, result["proposal"], **(host | changes))
+
+
+def recover(store, p, result):
+    return read_action_claim(store, authorized_project_id=p,
+                             reviewed_digest=result["digest"])
+
+
+def reconcile(store, p, result, reservation, **changes):
+    host = dict(authorized_project_id=p, reviewed_digest=result["digest"],
+                owner_id=reservation["owner_id"], epoch=reservation["epoch"],
+                disposition="host_reported_no_effect", report_digest="c" * 64)
+    return reconcile_action_claim(store, **(host | changes))
+
+
+def test_durable_claim_restart_and_reconciliation(local):
+    store, p, q, _, _, _, _ = local
+    result = prepare(store, p)
+    reserved = claim(store, p, result)
+    assert reserved["status"] == "claimed_unresolved"
+    assert reserved["execution"] == "not_performed"
+    assert reserved["disposition"] is None
+    assert recover(store, q, result) is None
+    reopened = MemoryDB(store.db.db_path)
+    try:
+        new_store = CognitiveStore(reopened)
+        row = recover(new_store, p, result)
+        assert row["epoch"] == reserved["epoch"]
+        assert "action" not in row
+        assert row["disposition"] is None
+        with pytest.raises(ValueError, match="consumed"):
+            claim(new_store, p, result)
+        different = prepare(new_store, p, {"limit": 2})
+        with pytest.raises(ValueError, match="reconciliation"):
+            claim(new_store, p, different)
+        for changes in ({"owner_id": "host-b"}, {"epoch": row["epoch"] + 1},
+                        {"authorized_project_id": q}, {"disposition": "unknown"}):
+            with pytest.raises(ValueError):
+                reconcile(new_store, p, result, reserved, **changes)
+        assert recover(new_store, p, result)["disposition"] is None
+        terminal = reconcile(new_store, p, result, reserved)
+        assert terminal["disposition"] == "host_reported_no_effect"
+        assert terminal["report_digest"] == "c" * 64
+        with pytest.raises(ValueError):
+            reconcile(new_store, p, result, reserved)
+        with pytest.raises(ValueError, match="consumed"):
+            claim(new_store, p, result)
+        assert claim(new_store, p, different)["epoch"] > row["epoch"]
+    finally:
+        reopened.close()
+
+
+def test_invalid_claim_rolls_back_and_preserves_caller_transaction(local):
+    store, p, _, _, _, _, _ = local
+    result = prepare(store, p)
+    with pytest.raises(ValueError, match="scope"):
+        claim(store, p, result, authorized_scope=("inspect", "other"))
+    assert recover(store, p, result) is None
+    conn = store.db.conn
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        with pytest.raises(ValueError, match="own transaction"):
+            claim(store, p, result)
+        assert conn.in_transaction
+    finally:
+        conn.rollback()
+    assert claim(store, p, result)["disposition"] is None
+
+
+def test_stale_claim_rejected_even_after_point_in_time_preflight(local):
+    store, p, _, ledger, fields, record, _ = local
+    result = prepare(store, p)
+    check(store, p, result)
+    ledger.commit(p, expected_digest=record["digest"],
+                  **(fields | {"next_action": "Different fixture"}))
+    with pytest.raises(ValueError, match="changed"):
+        claim(store, p, result)
+    assert recover(store, p, result) is None
+
+
+def test_concurrent_claims_serialize_across_connections(local):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    store, p, _, _, _, _, _ = local
+    proposals = [prepare(store, p, {"limit": i}) for i in (1, 2)]
+    barrier = Barrier(2, timeout=10)
+
+    def compete(i):
+        barrier.wait()
+        try:
+            return claim(store, p, proposals[i], owner=f"host-{i}")
+        except ValueError as exc:
+            return str(exc)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(compete, range(2)))
+    assert sum(isinstance(row, dict) for row in results) == 1
+    assert sum(isinstance(row, str) and "reconciliation" in row
+               for row in results) == 1
+    assert sum(recover(store, p, proposal) is not None
+               for proposal in proposals) == 1
