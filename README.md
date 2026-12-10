@@ -1972,8 +1972,33 @@ The host must independently authorize the actual resolved resource, including
 any argument-dependent access, and confirm the current source revision.
 A digest is neither consent nor an authenticated identity.
 
-This is point-in-time preflight, not a durable grant, lock, lease, replay
-guard, actual dispatch or execution receipt. A later concurrent state change
-can invalidate the result. The trusted host loop must address that gap and
-coordinate external effects before dispatch. No new MCP/HTTP endpoint,
-external tool, model client, permission or data disclosure is provided.
+Preflight alone is still point-in-time verification. For durable local
+admission, use `claim_action` from the same module with the same independently
+reviewed proposal and host authorization arguments, plus a host-established
+`owner_id`. It reuses preflight inside a single SQLite BEGIN IMMEDIATE
+transaction, consumes the exact proposal digest once, and allows only one
+unresolved claim per project. The returned epoch is a local sequence, not an
+identity credential. The host must independently authorize every call.
+
+`read_action_claim(store, authorized_project_id=host_project_id)` recovers the
+unresolved metadata after a restart; optionally supply the reviewed digest to
+inspect a historical claim. Only project-local metadata is stored: proposal
+digest, owner ID, epoch and optional report digest and disposition. No action
+arguments, context contents or report contents are stored by this ledger.
+
+`reconcile_action_claim` requires the exact project, proposal digest, owner,
+epoch and independently reviewed report digest. Accepted dispositions are
+`host_reported_effect` and `host_reported_no_effect`. These are host
+declarations, not authenticated evidence of a successful effect or acceptance
+of an engineering outcome. Unknown outcomes remain unresolved, blocking new
+claims. Never infer no effect from a timeout or crash. There is no automatic
+retry, expiry or takeover; even a reconciled proposal remains consumed.
+
+This is atomic local admission, not atomic external execution. The host must
+coordinate state changes after commit, prevent an old owner from dispatching
+after reconciliation, and use downstream idempotency/fencing where supported.
+The ledger does not enforce fencing on external tools, prove Git provenance,
+or protect against database deletion, rollback or a privileged database
+writer. Do not treat a claim as a durable permission grant. No new MCP/HTTP
+endpoint, external tool, model client, permission or data disclosure is
+provided.
