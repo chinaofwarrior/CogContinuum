@@ -150,6 +150,8 @@ def test_durable_claim_restart_and_reconciliation(local):
         new_store = CognitiveStore(reopened)
         row = recover(new_store, p, result)
         assert row["epoch"] == reserved["epoch"]
+        assert read_action_claim(new_store, authorized_project_id=p) == row
+        assert read_action_claim(new_store, authorized_project_id=q) is None
         assert "action" not in row
         assert row["disposition"] is None
         with pytest.raises(ValueError, match="consumed"):
