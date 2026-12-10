@@ -2365,7 +2365,7 @@ class CognitiveStore:
 
     def recall(self, project_id, task, limit=10, *, include_dependencies=False, network_depth=None,
                include_review=False, formal_refs=None, verify_local_reviews=False,
-               include_responsibility=False):
+               include_responsibility=False, _conn=None):
         """Optionally check candidates and their exact declared dependency closure.
 
         This is a local integrity guard, not semantic validation or a claim
@@ -2391,12 +2391,19 @@ class CognitiveStore:
             raise ValueError("Invalid network_depth")
         if network_depth is not None and not include_dependencies:
             raise ValueError("Network projection requires include_dependencies")
-        self._init()
+        # Only the local governor supplies its own active write transaction.
+        # Preserve the ordinary recall transaction contract by default.
+        from contextlib import nullcontext
         conn = self.db.conn
-        # One snapshot for revisions, conflict identities and evidence. Do not
-        # commit or roll back a transaction owned by the calling host.
-        with conn:
-            conn.execute("BEGIN")
+        if _conn is None:
+            self._init()
+        elif _conn is not conn or not conn.in_transaction or not include_responsibility:
+            raise ValueError("Invalid local responsibility transaction")
+        else:
+            self._init_schema(conn)
+        with conn if _conn is None else nullcontext():
+            if _conn is None:
+                conn.execute("BEGIN")
             if include_responsibility:
                 # Local import avoids a module cycle. Reuse the ledger verifier
                 # with this recall's exact revision index, not restore()'s separate transaction.
