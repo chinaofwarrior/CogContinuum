@@ -2074,3 +2074,42 @@ disposition, a test pass or a hash alone cannot automatically promote any
 stage. The host integration for independent artifact verification and actual
 target execution is still required. No new MCP/HTTP/Passport exposure, automatic
 tool dispatch or external data transfer is introduced.
+
+
+### Minimal model-neutral local host turn
+
+The reference participant in `memory_server.local_host` restores the mandatory
+action context, exact responsibility, current acceptance prefix and local action
+claims in one database transaction. It never automatically contacts a model.
+
+1. Call `prepare_local_turn(store, authorized_project_id=...,
+   current_source_revision=...)` with host-owned authority and verified source
+   identity. A ready result contains the exact wire and its SHA-256 digest.
+   Unresolved claims and already consumed identical inspections block dispatch
+   without returning any wire. A consumed claim is not a success receipt.
+2. Independently inspect the entire wire and confirm the chosen adapter's
+   destination, data handling, disclosure authorization and source identity.
+   Only then call `propose_local_turn` with the same host-owned project/source,
+   the independently approved wire digest and a trusted callable adapter.
+   The one-message wire is compatible with the existing opt-in local chat
+   adapter; its own approval and single-use transport policy remain required.
+   The synthetic integration tests use a deterministic callable instead.
+3. The model can return exactly `inspect` or `stop`. Before and after the
+   single adapter call, the host turn is recompiled and compared with the
+   approved wire. Unsupported outputs and stale turns are rejected.
+   An inspection decision returns the existing governor's proposal, not an
+   executed action. Independently review its exact digest and scope before
+   using `execute_local_inspection`. Recover an observation via
+   `read_local_inspection`; do not infer success from a consumed claim.
+   A stop decision does not accept or close a responsibility.
+
+No database transaction is held across inference. Concurrent changes during
+transmission cannot undo disclosure; the caller must coordinate the adapter
+and source identity. This reference does not provide durable single-use
+inference authorization (the adapter enforces its own transport policy),
+external execution fencing, independent evidence verification, actual Git
+verification or a production service endpoint. The inspection itself is
+read-only and the existing governor revalidates the exact responsibility at
+execution; later acceptance changes do not confer new execution authority.
+Acceptance remains host-attested and cannot be advanced by a model response.
+No provider, credential, remote access or new permission is added.
