@@ -2029,3 +2029,48 @@ historical after cognition or responsibility changes; it is not permission
 to execute again, independent Git evidence or acceptance of an engineering
 outcome. It cannot protect against privileged database rewriting or deletion.
 No MCP/HTTP/Passport exposure or new permission is introduced.
+
+
+### Evidence-gated local engineering acceptance
+
+The trusted-host API in `memory_server.acceptance` stores a prefix of four
+distinct engineering acceptance stages for the exact current action context,
+responsibility and source revision:
+
+| Stage | Required evidence kind |
+| --- | --- |
+| code_complete | source_review |
+| production_integrated | production_call_trace |
+| runtime_observed | target_runtime_observation |
+| outcome_verified | independent_outcome_review |
+
+Use `prepare_acceptance_receipt(project_id, context, stage=..., evidence_kind=...,
+artifact_digest=..., producer_id=..., reviewer_id=..., previous_digest=...)`
+with the existing `compile_action_context` output. The previous digest is
+None only for the first stage; subsequent stages require the preceding receipt.
+Preparation does not grant acceptance. The trusted host must independently
+obtain and check the actual artifact, its relevance to the claimed stage and
+source revision, and the reviewer's identity and authority; a separate reviewer
+must actually perform the review. Then the host can call
+`record_acceptance(store, receipt, authorized_project_id=...,
+authorized_reviewer_id=..., reviewed_digest=..., verified_artifact_digest=...,
+current_source_revision=...)` using its own reviewed values, never values
+automatically copied from untrusted model output.
+
+The append transaction reuses the existing mandatory action context and
+structural review, rejects changed bindings, skipped or repeated stages,
+reused artifact digests and an invalid predecessor, and stores only the receipt
+metadata and digests, not the actual artifact. `read_acceptance` requires
+the independently verified current source revision and projects only the
+current exact context's prefix. Relevant changes require renewed review;
+historical prefixes remain available by exact context digest through
+`read_acceptance_history` with explicit project authority and no freshness claim.
+
+The result is labeled `host_attested`: the library enforces ordering, binding,
+local integrity and separation of declared reviewer/producer IDs, but does not
+authenticate identities, verify Git or external artifacts, guarantee reviewer
+independence, or prove semantic correctness. A local inspection, a claim
+disposition, a test pass or a hash alone cannot automatically promote any
+stage. The host integration for independent artifact verification and actual
+target execution is still required. No new MCP/HTTP/Passport exposure, automatic
+tool dispatch or external data transfer is introduced.
