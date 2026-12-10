@@ -226,14 +226,24 @@ def claim_action(store, proposal, *, reviewed_digest, authorized_project_id,
                     execution="not_performed", semantic_validity="not_assessed")
 
 
-def read_action_claim(store, *, authorized_project_id, reviewed_digest):
-    """Recover local metadata; never return action arguments or authorize retry."""
+def read_action_claim(store, *, authorized_project_id, reviewed_digest=None):
+    """Recover local metadata; omit digest to discover the unresolved claim.
+
+    The caller establishes project authority. No action arguments or retry
+    authorization are returned.
+    """
     project_id = _text(authorized_project_id, 128)
-    digest = _digest_text(reviewed_digest)
+    digest = None if reviewed_digest is None else _digest_text(reviewed_digest)
     conn = _claim_conn(store)
     with conn:
         conn.execute("BEGIN")
         _claim_schema(conn)
+        if digest is None:
+            row = conn.execute(
+                "SELECT epoch,proposal_digest,owner_id,disposition,report_digest "
+                "FROM cognitive_action_claims WHERE project_id=? AND disposition IS NULL",
+                (project_id,)).fetchone()
+            return None if row is None else dict(row)
         return _claim_row(conn, project_id, digest)
 
 
