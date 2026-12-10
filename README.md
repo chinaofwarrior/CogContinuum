@@ -1934,6 +1934,46 @@ An insufficient budget fails rather than omitting required material. Existing
 context schemas remain unchanged by default. Detached historical snapshots cannot
 be mixed into this responsibility context: they use a separate transaction.
 The compiler does not expose this option through MCP/HTTP or transfer it to a
-model. Execution governance, trusted host loop and network synchronization remain
-separate milestones; no completion or actual execution is inferred from a
+model. The action preflight below is a separate local opt-in; the trusted host loop
+and network synchronization remain separate milestones. No completion or actual execution is inferred from a
 commitment. Never export private ledger data without separate explicit consent.
+
+
+### Local host action preflight
+
+A trusted local host can use the fixed, mandatory-cognition-only context
+profile and exact action proposal in `memory_server.action_governor`:
+
+```python
+context = compile_action_context(store, project_id)
+candidate = prepare_action(project_id, context, operation="inspect",
+                           resource="fixture", arguments={"limit": 1})
+# The trusted host independently inspects the context and actual proposal,
+# then retains its approved digest and supplies its own exact authority.
+checked = preflight_action(
+    store, candidate["proposal"], reviewed_digest=approved_digest,
+    authorized_project_id=host_project_id,
+    authorized_scope=("inspect", "fixture"),
+    current_source_revision=host_verified_git_revision,
+)
+```
+
+Import these three functions from `memory_server.action_governor`. The
+host-owned values above are not model outputs. The profile includes all
+current constraints, mandatory exact cognitive bindings, dependency review
+and local review receipt checks; it does not discover all relevant cognition.
+The proposal binds the exact project, task, responsibility, source revision,
+context bytes and operation/resource/arguments. Preflight recompiles in a
+fresh verified snapshot and rejects changed bindings, current declared
+challenges, truncated/stale/unresolved dependencies and evidence integrity
+alerts. Ordinary unresolved external evidence and historical challenges
+still require independent host review; semantic validity is not assessed.
+The host must independently authorize the actual resolved resource, including
+any argument-dependent access, and confirm the current source revision.
+A digest is neither consent nor an authenticated identity.
+
+This is point-in-time preflight, not a durable grant, lock, lease, replay
+guard, actual dispatch or execution receipt. A later concurrent state change
+can invalidate the result. The trusted host loop must address that gap and
+coordinate external effects before dispatch. No new MCP/HTTP endpoint,
+external tool, model client, permission or data disclosure is provided.
