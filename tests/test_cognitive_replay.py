@@ -1421,7 +1421,7 @@ def test_pinned_holdout_rejects_overlap_and_dispatches_only_frozen_evaluation(mi
     from copy import deepcopy
     from memory_server.cognitive_replay import (
         BehaviorCase, pin_behavior_plan, prepare_behavior_pair,
-        pin_behavior_holdout, run_pinned_holdout,
+        pin_behavior_holdout, run_pinned_holdout, compare_pinned_holdout,
     )
     from memory_server.context_compiler import compile_context
 
@@ -1489,6 +1489,49 @@ def test_pinned_holdout_rejects_overlap_and_dispatches_only_frozen_evaluation(mi
     lookup = {evaluation["prepared_pairs"][key][arm]["serialized_messages"]: (key, arm)
               for key, arm in order}
 
+    # Offline review verifies both original plans, including the exact wires.
+    # It neither dispatches a model nor requires an adapter.
+    observed = {
+        arm: {
+            key: {"request_digest": evaluation["approved_request_digests"][key][arm],
+                  "response": _behavior_wire(
+                      key, "A" if arm != "baseline" else "B", "apply",
+                      (current,) if arm == "inherited" else ())}
+            for key in ("test-1", "test-2")}
+        for arm in arms}
+    offline = compare_pinned_holdout(dev, evaluation, observed,
+                                    expected_holdout_digest=approved)
+    assert offline["scope"] == (
+        "local_holdout_pinned_controlled_behavior_only" if controlled
+        else "local_holdout_pinned_paired_behavior_only")
+    assert "adapter_calls" not in offline
+    for invalid in ({**observed, "other": {}},
+                    {arm: observed[arm] for arm in arms if arm != "baseline"}):
+        with pytest.raises(ValueError, match="Invalid holdout observation arms"):
+            compare_pinned_holdout(dev, evaluation, invalid,
+                                  expected_holdout_digest=approved)
+    foreign = deepcopy(observed)
+    foreign["baseline"]["dev-1"] = {"request_digest":
+        dev["approved_request_digests"]["dev-1"]["baseline"], "response": "private"}
+    with pytest.raises(ValueError, match="Unexpected behavior observation scope"):
+        compare_pinned_holdout(dev, evaluation, foreign,
+                              expected_holdout_digest=approved)
+    with pytest.raises(ValueError, match="does not match approved digest"):
+        compare_pinned_holdout(evaluation, dev, observed,
+                              expected_holdout_digest=approved)
+    incomplete = deepcopy(observed)
+    incomplete["baseline"].clear()
+    incomplete["inherited"]["test-1"]["request_digest"] = (
+        dev["approved_request_digests"]["dev-1"]["baseline"])
+    missing = compare_pinned_holdout(dev, evaluation, incomplete,
+                                    expected_holdout_digest=approved)
+    total_missing = missing["comparisons"]["total"] if controlled else missing
+    assert total_missing["request_bindings"] == {
+        "baseline": {"bound": 0, "missing": 2, "invalid_binding": 0},
+        "inherited": {"bound": 1, "missing": 0, "invalid_binding": 1}}
+    if controlled:
+        assert missing["complete_triples"]["overall"]["valid_triples"] == 0
+
     def adapter(wire):
         key, arm = lookup[wire]
         calls.append((key, arm))
@@ -1511,7 +1554,12 @@ def test_pinned_holdout_rejects_overlap_and_dispatches_only_frozen_evaluation(mi
     }
     total = report["comparisons"]["total"] if controlled else report
     assert total["overall"]["metrics"]["answer_decision"]["delta_rate"] == 1
-    serialized = json.dumps(report)
+    # Both paths use the same effective cases and aggregation engine.
+    online_metrics = {k: v for k, v in report.items()
+                      if k not in ("scope", "adapter_calls", "execution_order")}
+    offline_metrics = {k: v for k, v in offline.items() if k != "scope"}
+    assert online_metrics == offline_metrics
+    serialized = json.dumps([report, offline, missing])
     for private in (approved, "PRIVATE_QUESTION", "Synthetic private prose",
                     "dev-1", "test-1", current[2]):
         assert private not in serialized

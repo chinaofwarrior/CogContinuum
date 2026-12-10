@@ -594,6 +594,31 @@ requests and the oracle never enter the adapter. The aggregate report counts
 trials separately from distinct normalized questions in each partition, not
 case IDs or question texts. Keep input objects stable during preflight.
 
+For independent offline review of already collected observations, use the
+same private plans and previously retained split pin:
+
+```python
+from memory_server.cognitive_replay import compare_pinned_holdout
+
+report = compare_pinned_holdout(
+    development_plan, holdout_plan, observations,
+    expected_holdout_digest=approved_split,
+)
+```
+
+The observation dictionary must contain exactly the approved arm names
+(`baseline`, `inherited`, and `text_control` for controlled replay).
+Each arm maps holdout case IDs to dictionaries containing
+`request_digest` and `response`. Missing entries and mismatched request
+bindings retain their scheduled denominator; unexpected arms or case IDs
+are rejected. Both original request plans are fully revalidated, and
+effective offered choices come from the approved wires. This reuses the
+online holdout scorer without calling a model or providing an adapter.
+The aggregate result does not expose the split pin, case IDs, wires or
+raw responses. Observation metadata does not authenticate execution,
+actual order, provider identity, or session isolation. Keep the plans,
+pin and collected observations private.
+
 This is a conservative duplicate-question guard, not proof of independent
 authorship, unseen templates, paraphrase separation, temporal preregistration
 or lack of prior model exposure. Shared cognitive context is permitted.
