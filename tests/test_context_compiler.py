@@ -409,3 +409,90 @@ def test_review_projection_only_accepts_structural_signals(projects, monkeypatch
         compile_context(store, p, "root", include_review=True)
     with pytest.raises(ValueError, match="boolean"):
         compile_context(store, p, "root", **{**kwargs, "include_review": 1})
+
+
+def _local_commit(store, p, refs=()):
+    from memory_server.responsibility import ResponsibilityLedger
+    return ResponsibilityLedger(store).commit(
+        p, expected_digest=None, task_id="synthetic-task",
+        goal="Synthetic private goal", next_action="Synthetic next action",
+        blockers=["Synthetic blocker"], source_revision="a" * 40,
+        cognitive_refs=sorted(refs))
+
+
+@pytest.mark.parametrize("fmt", ["json", "chat_messages"])
+def test_responsibility_context_mandatory_exact_bindings(projects, fmt):
+    store, p, q = projects
+    asset = put(store, p, "bound", "Unmatched required premise")
+    rule = put(store, p, "rule", "Required constraint", "constraint")
+    ref = lambda a: "cognitive:{asset_id}@{revision}:{digest}".format(**a)
+    record = _local_commit(store, p, [ref(asset), ref(rule)])
+    put(store, p, "optional", "keyword optional")
+    put(store, p, "challenge", "Unmatched challenge", "counterexample", [ref(asset)])
+    _local_commit(store, q)
+    result = compile_context(store, p, "keyword", candidate_limit=0,
+                             output_format=fmt, include_responsibility=True)
+    data = decode(result)
+    assert data["schema"] == "cogcontinuum/context/7"
+    assert data["responsibility"] == record
+    assert [a["asset_id"] for a in data["context"]] == ["bound"]
+    assert [a["asset_id"] for a in data["constraints"]] == ["rule"]
+    assert data["conflicts"][0]["status"] == "declared_challenge"
+    assert data["omitted_due_to_budget"] == 0
+    assert compile_context(store, p, "keyword", candidate_limit=0, output_format=fmt,
+                           include_responsibility=True, max_bytes=result["bytes"]) == result
+    with pytest.raises(ContextBudgetError):
+        compile_context(store, p, "keyword", candidate_limit=0, output_format=fmt,
+                        include_responsibility=True, max_bytes=result["bytes"] - 1)
+    regular = decode(compile_context(store, p, "keyword", candidate_limit=0))
+    assert "responsibility" not in regular and regular["context"] == []
+
+
+@pytest.mark.parametrize("change", ["revision", "constraint", "damage"])
+def test_responsibility_context_rejects_changed_or_damaged_state(projects, change):
+    store, p, q = projects
+    asset = put(store, p, "bound", "Original premise")
+    _local_commit(store, p, ["cognitive:{asset_id}@{revision}:{digest}".format(**asset)])
+    if change == "revision":
+        store.put(p, "bound", "method", "Revised premise", "Synthetic rationale",
+                  ["synthetic-reference"], expected_revision=1)
+    elif change == "constraint":
+        put(store, p, "rule", "New constraint", "constraint")
+    else:
+        with store.db.conn:
+            store.db.conn.execute("UPDATE cognitive_responsibility_head SET digest=? WHERE project_id=?",
+                                  ("0" * 64, p))
+    with pytest.raises(CognitiveIntegrityError if change == "damage" else ValueError):
+        compile_context(store, p, "task", include_responsibility=True)
+    with pytest.raises(ValueError, match="No active responsibility"):
+        compile_context(store, q, "task", include_responsibility=True)
+    assert "responsibility" not in decode(compile_context(store, p, "task"))
+
+
+def test_responsibility_context_uses_one_verified_snapshot(projects, monkeypatch):
+    from memory_server import cognitive_store, responsibility
+    store, p, _ = projects
+    _local_commit(store, p)
+    snapshots = []
+    original = cognitive_store._verified_history
+    verify = responsibility._verify
+
+    def history(conn, project_id, *args, **kwargs):
+        assert conn.in_transaction
+        snapshots.append(kwargs["revision_index"])
+        return original(conn, project_id, *args, **kwargs)
+
+    def ledger(conn, project_id, index):
+        assert conn.in_transaction and len(snapshots) == 1 and index is snapshots[0]
+        return verify(conn, project_id, index)
+
+    monkeypatch.setattr(cognitive_store, "_verified_history", history)
+    monkeypatch.setattr(responsibility, "_verify", ledger)
+    result = compile_context(store, p, "task", include_responsibility=True)
+    assert decode(result)["responsibility"]["sequence"] == 1
+    assert len(snapshots) == 1 and not store.db.conn.in_transaction
+    with pytest.raises(ValueError, match="boolean"):
+        compile_context(store, p, "task", include_responsibility=1)
+    with pytest.raises(ValueError, match="detached historical"):
+        compile_context(store, p, "task", include_responsibility=True, historical_digests=["a"*64],
+                        disclose_history=True)
