@@ -1923,7 +1923,17 @@ The existing task snapshots remain descriptive and unchanged. This API is
 local-only: it is not exposed by MCP, Passport or HTTP, does not grant action
 permissions and does not verify source revisions against Git. The trusted
 host must authorize access, independently verify source provenance and
-review stale bindings. Compiler integration, execution governance and
-network synchronization are separate milestones; no completion or actual
-execution is inferred from a commitment. Never export private ledger data
-without separate explicit consent.
+review stale bindings. Trusted local hosts may explicitly call
+`compile_context(store, project_id, task, include_responsibility=True)`
+to compile context schema 7 in the same verified SQLite snapshot as the ledger.
+It requires an active commitment, rejects stale cognitive references or changed
+constraints until an explicit responsibility review/commit, and includes every
+bound current asset, all current constraints, and relevant conflict notices
+before byte budgeting. Bound assets do not consume the optional candidate limit.
+An insufficient budget fails rather than omitting required material. Existing
+context schemas remain unchanged by default. Detached historical snapshots cannot
+be mixed into this responsibility context: they use a separate transaction.
+The compiler does not expose this option through MCP/HTTP or transfer it to a
+model. Execution governance, trusted host loop and network synchronization remain
+separate milestones; no completion or actual execution is inferred from a
+commitment. Never export private ledger data without separate explicit consent.
