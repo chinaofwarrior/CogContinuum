@@ -2002,3 +2002,30 @@ or protect against database deletion, rollback or a privileged database
 writer. Do not treat a claim as a durable permission grant. No new MCP/HTTP
 endpoint, external tool, model client, permission or data disclosure is
 provided.
+
+### Bounded local responsibility observation
+
+A trusted local host can exercise the existing governor without granting a
+model or arbitrary callback access to tools. Prepare an exact action with
+`operation="inspect", resource="responsibility", arguments={}` and independently
+review its proposal digest and authority as above. Call
+`execute_local_inspection` from `memory_server.action_governor` with the same
+host-owned arguments as `claim_action` and the exact scope
+`("inspect", "responsibility")`.
+
+The implementation reuses transactional claim admission, reads the verified
+persisted responsibility head, stores a canonical observation receipt, and
+resolves the claim with `host_reported_no_effect` (no external effect) in
+one SQLite write transaction. Failure rolls back all three changes. No
+arbitrary action, model inference, network request or filesystem operation
+is permitted. The receipt contains only project, owner, epoch, proposal,
+context, source and responsibility identities and the observed sequence.
+
+Use `read_local_inspection(store, authorized_project_id=host_project_id,
+reviewed_digest=approved_digest)` to recover a historical receipt and verify
+its canonical payload and linkage to the claim's report digest. An absent
+receipt is not proof of execution or non-execution. A receipt remains
+historical after cognition or responsibility changes; it is not permission
+to execute again, independent Git evidence or acceptance of an engineering
+outcome. It cannot protect against privileged database rewriting or deletion.
+No MCP/HTTP/Passport exposure or new permission is introduced.
