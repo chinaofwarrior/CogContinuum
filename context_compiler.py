@@ -187,7 +187,7 @@ def compile_context(store, project_id, task, *, max_bytes=16384,
                     candidate_limit=100, output_format="json", include_dependencies=False,
                     network_depth=None, include_review=False, formal_refs=None,
                     verify_local_reviews=False, historical_digests=None,
-                    disclose_history=False, include_responsibility=False):
+                    disclose_history=False, include_responsibility=False, _conn=None):
     """Compile one verified, project-scoped recall into bounded UTF-8 JSON.
 
     No network calls, credentials, provider SDKs or permission changes.
@@ -202,6 +202,9 @@ def compile_context(store, project_id, task, *, max_bytes=16384,
     # exposed by the existing MCP or HTTP interfaces.
     if type(include_responsibility) is not bool:
         raise ValueError("include_responsibility must be boolean")
+    if _conn is not None and (not include_responsibility or _conn is not store.db.conn
+                              or not _conn.in_transaction):
+        raise ValueError("Invalid local responsibility transaction")
     if include_responsibility and historical_digests is not None:
         raise ValueError("Responsibility context cannot mix detached historical snapshots")
     if type(max_bytes) is not int or not 1 <= max_bytes <= 1048576:
@@ -240,6 +243,8 @@ def compile_context(store, project_id, task, *, max_bytes=16384,
         kwargs["verify_local_reviews"] = True
     if include_responsibility:
         kwargs["include_responsibility"] = True
+    if _conn is not None:
+        kwargs["_conn"] = _conn
     recall = store.recall(project_id, task, candidate_limit, **kwargs)
     constraints = [_project_asset(a, include_dependencies, network_depth, include_review) for a in recall["constraints"]]
     candidates = [_project_asset(a, include_dependencies, network_depth, include_review) for a in recall["context"]]
