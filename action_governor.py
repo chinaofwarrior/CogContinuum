@@ -1,7 +1,8 @@
 """Local action preflight and durable single-use claim for a trusted host.
 
-Claims serialize local admission, not external effects or permission. No
-network access, actual dispatch or independent execution evidence is provided.
+Claims serialize local admission, not external effects or permission. The
+bounded local inspection also records a transaction-local observation; no
+network dispatch or independent external execution evidence is provided.
 """
 import hashlib
 import json
@@ -207,23 +208,30 @@ def claim_action(store, proposal, *, reviewed_digest, authorized_project_id,
     conn = _claim_conn(store)
     with conn:
         conn.execute("BEGIN IMMEDIATE")
-        checked = preflight_action(
-            store, proposal, reviewed_digest=digest,
-            authorized_project_id=project_id, authorized_scope=authorized_scope,
-            current_source_revision=current_source_revision, _conn=conn)
-        _claim_schema(conn)
-        if _claim_row(conn, project_id, digest) is not None:
-            raise ValueError("Action proposal already consumed")
-        if conn.execute("SELECT 1 FROM cognitive_action_claims "
-                        "WHERE project_id=? AND disposition IS NULL",
-                        (project_id,)).fetchone() is not None:
-            raise ValueError("Unresolved action claim requires reconciliation")
-        conn.execute("INSERT INTO cognitive_action_claims "
-                     "(project_id,proposal_digest,owner_id) VALUES (?,?,?)",
-                     (project_id, digest, owner_id))
-        row = _claim_row(conn, project_id, digest)
-        return dict(row, status="claimed_unresolved", action=checked["action"],
-                    execution="not_performed", semantic_validity="not_assessed")
+        return _claim_in_transaction(
+            store, conn, proposal, digest, project_id, authorized_scope,
+            current_source_revision, owner_id)
+
+
+def _claim_in_transaction(store, conn, proposal, digest, project_id,
+                          authorized_scope, current_source_revision, owner_id):
+    checked = preflight_action(
+        store, proposal, reviewed_digest=digest,
+        authorized_project_id=project_id, authorized_scope=authorized_scope,
+        current_source_revision=current_source_revision, _conn=conn)
+    _claim_schema(conn)
+    if _claim_row(conn, project_id, digest) is not None:
+        raise ValueError("Action proposal already consumed")
+    if conn.execute("SELECT 1 FROM cognitive_action_claims "
+                    "WHERE project_id=? AND disposition IS NULL",
+                    (project_id,)).fetchone() is not None:
+        raise ValueError("Unresolved action claim requires reconciliation")
+    conn.execute("INSERT INTO cognitive_action_claims "
+                 "(project_id,proposal_digest,owner_id) VALUES (?,?,?)",
+                 (project_id, digest, owner_id))
+    row = _claim_row(conn, project_id, digest)
+    return dict(row, status="claimed_unresolved", action=checked["action"],
+                execution="not_performed", semantic_validity="not_assessed")
 
 
 def read_action_claim(store, *, authorized_project_id, reviewed_digest=None):
@@ -276,3 +284,127 @@ def reconcile_action_claim(store, *, authorized_project_id, reviewed_digest,
         if changed.rowcount != 1:
             raise ValueError("No matching unresolved owned action claim")
         return _claim_row(conn, project_id, digest)
+
+
+_LOCAL_INSPECTION_SCHEMA = "cogcontinuum/local-inspection/1"
+_LOCAL_INSPECTION_SCOPE = ("inspect", "responsibility")
+
+
+def _inspection_schema(conn):
+    conn.execute("""CREATE TABLE IF NOT EXISTS cognitive_local_inspections (
+        project_id TEXT NOT NULL,
+        proposal_digest TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        PRIMARY KEY(project_id, proposal_digest),
+        FOREIGN KEY(project_id, proposal_digest) REFERENCES
+            cognitive_action_claims(project_id, proposal_digest) ON DELETE CASCADE)""")
+
+
+def execute_local_inspection(store, proposal, *, reviewed_digest,
+                             authorized_project_id, authorized_scope,
+                             current_source_revision, owner_id):
+    """Execute one bounded local read and persist its observation atomically.
+
+    Only inspect/ responsibility with empty arguments is supported. All
+    authority inputs are independently host-owned. The observed head is
+    local database state, not verified Git state or semantic task completion.
+    No arbitrary callback, network, filesystem or model execution is allowed.
+    """
+    owner_id = _text(owner_id, 128)
+    project_id = _text(authorized_project_id, 128)
+    digest = _digest_text(reviewed_digest)
+    frozen, _ = _freeze(proposal)
+    if (type(frozen) is not dict or frozen.get("action") != {
+            "operation": "inspect", "resource": "responsibility", "arguments": {}}
+            or type(authorized_scope) not in (list, tuple)
+            or tuple(authorized_scope) != _LOCAL_INSPECTION_SCOPE):
+        raise ValueError("Only the bounded responsibility inspection is supported")
+    conn = _claim_conn(store)
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        claim = _claim_in_transaction(
+            store, conn, frozen, digest, project_id, _LOCAL_INSPECTION_SCOPE,
+            current_source_revision, owner_id)
+        # Preflight verified the full responsibility history on this same
+        # connection. Observe the authoritative persisted head, not a model
+        # assertion or a caller-provided result.
+        head = conn.execute(
+            "SELECT sequence,digest FROM cognitive_responsibility_head WHERE project_id=?",
+            (project_id,)).fetchone()
+        if head is None or head["digest"] != frozen["responsibility_digest"]:
+            raise ValueError("Inspection responsibility head changed")
+        receipt, report_digest = _freeze({
+            "schema": _LOCAL_INSPECTION_SCHEMA,
+            "project_id": project_id, "proposal_digest": digest,
+            "owner_id": owner_id, "epoch": claim["epoch"],
+            "context_digest": frozen["context_digest"],
+            "source_revision": frozen["source_revision"],
+            "responsibility_digest": head["digest"],
+            "responsibility_sequence": head["sequence"],
+        })
+        _inspection_schema(conn)
+        conn.execute("INSERT INTO cognitive_local_inspections VALUES (?,?,?)",
+                     (project_id, digest, canonical(receipt)))
+        # This operation has no external effect. The claim and observation
+        # commit together; a rollback leaves neither a claim nor a receipt.
+        changed = conn.execute(
+            "UPDATE cognitive_action_claims SET disposition=?,report_digest=? "
+            "WHERE project_id=? AND proposal_digest=? AND owner_id=? "
+            "AND epoch=? AND disposition IS NULL",
+            ("host_reported_no_effect", report_digest, project_id, digest,
+             owner_id, claim["epoch"]))
+        if changed.rowcount != 1:
+            raise ValueError("No matching unresolved owned action claim")
+        return {"receipt": receipt, "digest": report_digest,
+                "execution": "local_inspection_observed",
+                "semantic_validity": "not_assessed"}
+
+
+def read_local_inspection(store, *, authorized_project_id, reviewed_digest):
+    """Read and verify a historical local observation against its claim.
+
+    No receipt means no local observation is established. A valid receipt
+    proves local structural consistency only; it does not establish current
+    freshness, independent source authenticity or engineering acceptance.
+    """
+    project_id = _text(authorized_project_id, 128)
+    digest = _digest_text(reviewed_digest)
+    conn = _claim_conn(store)
+    with conn:
+        conn.execute("BEGIN")
+        _claim_schema(conn)
+        _inspection_schema(conn)
+        row = conn.execute(
+            "SELECT payload FROM cognitive_local_inspections "
+            "WHERE project_id=? AND proposal_digest=?", (project_id, digest)).fetchone()
+        if row is None:
+            return None
+        claim = _claim_row(conn, project_id, digest)
+        try:
+            receipt, report_digest = _freeze(json.loads(row["payload"]))
+            if (type(receipt) is not dict or set(receipt) != {
+                    "schema", "project_id", "proposal_digest", "owner_id", "epoch",
+                    "context_digest", "source_revision", "responsibility_digest",
+                    "responsibility_sequence"}
+                    or canonical(receipt) != row["payload"]
+                    or receipt["schema"] != _LOCAL_INSPECTION_SCHEMA
+                    or receipt["project_id"] != project_id
+                    or receipt["proposal_digest"] != digest
+                    or claim is None
+                    or receipt["owner_id"] != claim["owner_id"]
+                    or type(receipt["epoch"]) is not int
+                    or receipt["epoch"] != claim["epoch"]
+                    or claim["disposition"] != "host_reported_no_effect"
+                    or claim["report_digest"] != report_digest
+                    or type(receipt["responsibility_sequence"]) is not int
+                    or receipt["responsibility_sequence"] < 1
+                    or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})",
+                                        receipt["source_revision"])):
+                raise ValueError
+            _digest_text(receipt["context_digest"])
+            _digest_text(receipt["responsibility_digest"])
+        except (ValueError, TypeError, RecursionError, OverflowError):
+            raise ValueError("Local inspection receipt integrity check failed") from None
+        return {"receipt": receipt, "digest": report_digest,
+                "execution": "local_inspection_observed",
+                "semantic_validity": "not_assessed"}
