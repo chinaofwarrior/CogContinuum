@@ -189,5 +189,6 @@ def read_acceptance_history(store, *, authorized_project_id, context_digest):
     with conn:
         conn.execute("BEGIN")
         _schema(conn)
-        return {"receipts": _history(conn, project_id, context_digest),
-                "freshness": "not_checked", "evidence_status": "host_attested"}
+        history = _history(conn, project_id, context_digest)
+        return {"receipts": history, "freshness": "not_checked",
+                "evidence_status": "host_attested" if history else "none"}
