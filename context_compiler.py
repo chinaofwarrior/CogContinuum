@@ -187,7 +187,7 @@ def compile_context(store, project_id, task, *, max_bytes=16384,
                     candidate_limit=100, output_format="json", include_dependencies=False,
                     network_depth=None, include_review=False, formal_refs=None,
                     verify_local_reviews=False, historical_digests=None,
-                    disclose_history=False):
+                    disclose_history=False, include_responsibility=False):
     """Compile one verified, project-scoped recall into bounded UTF-8 JSON.
 
     No network calls, credentials, provider SDKs or permission changes.
@@ -198,6 +198,12 @@ def compile_context(store, project_id, task, *, max_bytes=16384,
     or unresolved cognitive links in all recalled roots' exact dependency
     closures before budgeting; no receipt content is exported.
     """
+    # Responsibility contains private local host data. It is opt-in and not
+    # exposed by the existing MCP or HTTP interfaces.
+    if type(include_responsibility) is not bool:
+        raise ValueError("include_responsibility must be boolean")
+    if include_responsibility and historical_digests is not None:
+        raise ValueError("Responsibility context cannot mix detached historical snapshots")
     if type(max_bytes) is not int or not 1 <= max_bytes <= 1048576:
         raise ValueError("max_bytes must be an integer from 1 to 1048576")
     if type(candidate_limit) is not int or not 0 <= candidate_limit <= 100:
@@ -232,6 +238,8 @@ def compile_context(store, project_id, task, *, max_bytes=16384,
         kwargs["formal_refs"] = formal_refs
     if verify_local_reviews:
         kwargs["verify_local_reviews"] = True
+    if include_responsibility:
+        kwargs["include_responsibility"] = True
     recall = store.recall(project_id, task, candidate_limit, **kwargs)
     constraints = [_project_asset(a, include_dependencies, network_depth, include_review) for a in recall["constraints"]]
     candidates = [_project_asset(a, include_dependencies, network_depth, include_review) for a in recall["context"]]
@@ -250,15 +258,28 @@ def compile_context(store, project_id, task, *, max_bytes=16384,
         "evidence_status": recall["evidence_status"],
     }
     selected = []
+    mandatory_ids = set()
+    if include_responsibility:
+        record = recall["responsibility"]
+        refs = set(record["cognitive_refs"])
+        def reference(a):
+            return "cognitive:{asset_id}@{revision}:{digest}".format(**a)
+        if not refs.issubset({reference(a) for a in constraints + candidates}):
+            raise ValueError("Responsibility scope projection mismatch")
+        mandatory_ids = {tuple(_project_identity(a).values())
+                         for a in candidates if reference(a) in refs}
+        selected = [a for a in candidates if tuple(_project_identity(a).values()) in mandatory_ids]
+        payload.update(context=selected, omitted_due_to_budget=len(candidates) - len(selected),
+                       conflicts=_relevant_notices(recall["conflicts"], constraints + selected))
     if formal_refs is not None:
         # The formal result and ALL its explicit premises are indivisible.
         # Never emit a proof whose premises were dropped by the byte budget.
         report = recall["formal_assessment"]
         formal_ids = {tuple(_project_identity(a).values()) for a in report["selected"]}
-        selected = [a for a in candidates
-                    if tuple(_project_identity(a).values()) in formal_ids]
-        if len(selected) != len(formal_ids):
+        if not formal_ids.issubset({tuple(_project_identity(a).values()) for a in candidates}):
             raise ValueError("Formal scope projection mismatch")
+        selected = [a for a in candidates
+                    if tuple(_project_identity(a).values()) in formal_ids | mandatory_ids]
         payload.update(base_schema=payload["schema"], schema="cogcontinuum/context/5",
                        formal_assessment=report, context=selected,
                        omitted_due_to_budget=len(candidates) - len(selected),
@@ -268,6 +289,13 @@ def compile_context(store, project_id, task, *, max_bytes=16384,
         # It remains separate from current cognition and formal premises.
         payload.update(history_base_schema=payload["schema"], schema="cogcontinuum/context/6",
                        historical_snapshots=historical)
+    if include_responsibility:
+        # Only validated ledger fields, with no implicit action authorization.
+        fields = ("sequence", "digest", "task_id", "goal", "next_action", "blockers",
+                  "source_revision", "cognitive_refs", "constraint_refs", "supersession_reason",
+                  "stale_cognitive_refs", "constraints_changed", "semantic_validity")
+        payload.update(responsibility_base_schema=payload["schema"], schema="cogcontinuum/context/7",
+                       responsibility={key: record[key] for key in fields})
     encoded = _serialize(payload, output_format)
     if len(encoded) > max_bytes:
         raise ContextBudgetError("Required cognitive context exceeds byte budget")
