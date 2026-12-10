@@ -1904,3 +1904,26 @@ are included, not arbitrary source metadata, full documents, memory stamps
 or conflict review decisions. Newly imported sources start with zero source
 trust; transport does not establish source authenticity, claim entailment
 or permission for onward transfer.
+
+## Local engineering responsibility ledger
+
+Trusted local hosts can use `ResponsibilityLedger(CognitiveStore(db))` from
+`memory_server.responsibility`. `restore(project_id)` returns the latest
+unresolved responsibility, or None before the first commit. `commit()`
+requires an explicit expected_digest (None for the first commit), task_id,
+goal, next_action, blockers, source_revision (full Git hash) and sorted exact
+cognitive_refs. It snapshots every current constraint identity in the same
+transaction. Changing task_id requires a nonempty supersession_reason;
+previous commitments remain in the local append-only history. Restore flags
+stale cognitive refs and changed constraint sets without replacing their
+original identities. Digests and the local head detect inconsistency, not
+malicious rewriting of the entire database or external source authenticity.
+
+The existing task snapshots remain descriptive and unchanged. This API is
+local-only: it is not exposed by MCP, Passport or HTTP, does not grant action
+permissions and does not verify source revisions against Git. The trusted
+host must authorize access, independently verify source provenance and
+review stale bindings. Compiler integration, execution governance and
+network synchronization are separate milestones; no completion or actual
+execution is inferred from a commitment. Never export private ledger data
+without separate explicit consent.
