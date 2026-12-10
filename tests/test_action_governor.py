@@ -3,7 +3,8 @@ import pytest
 
 from memory_server.action_governor import (
     compile_action_context, prepare_action, preflight_action,
-    claim_action, read_action_claim, reconcile_action_claim)
+    claim_action, read_action_claim, reconcile_action_claim,
+    execute_local_inspection, read_local_inspection)
 from memory_server.cognitive_store import CognitiveStore
 from memory_server.db import MemoryDB
 from memory_server.responsibility import ResponsibilityLedger
@@ -226,3 +227,118 @@ def test_concurrent_claims_serialize_across_connections(local):
                for row in results) == 1
     assert sum(recover(store, p, proposal) is not None
                for proposal in proposals) == 1
+
+
+def inspection(store, p):
+    return prepare_action(p, compile_action_context(store, p),
+                          operation="inspect", resource="responsibility", arguments={})
+
+
+def inspect_local(store, p, candidate, **changes):
+    host = dict(reviewed_digest=candidate["digest"], authorized_project_id=p,
+                authorized_scope=("inspect", "responsibility"),
+                current_source_revision="a" * 40, owner_id="host-a")
+    return execute_local_inspection(store, candidate["proposal"], **(host | changes))
+
+
+def read_inspection(store, p, candidate):
+    return read_local_inspection(store, authorized_project_id=p,
+                                 reviewed_digest=candidate["digest"])
+
+
+def test_local_inspection_observation_restart_and_single_use(local):
+    store, p, q, ledger, fields, record, _ = local
+    candidate = inspection(store, p)
+    result = inspect_local(store, p, candidate)
+    receipt = result["receipt"]
+    assert result["execution"] == "local_inspection_observed"
+    assert result["semantic_validity"] == "not_assessed"
+    assert receipt["responsibility_digest"] == record["digest"]
+    assert receipt["responsibility_sequence"] == record["sequence"]
+    assert receipt["context_digest"] == candidate["proposal"]["context_digest"]
+    assert receipt["source_revision"] == fields["source_revision"]
+    assert receipt["proposal_digest"] == candidate["digest"]
+    reservation = recover(store, p, candidate)
+    assert reservation["epoch"] == receipt["epoch"]
+    assert reservation["disposition"] == "host_reported_no_effect"
+    assert reservation["report_digest"] == result["digest"]
+    assert read_action_claim(store, authorized_project_id=p) is None
+    assert read_inspection(store, q, candidate) is None
+    with pytest.raises(ValueError, match="consumed"):
+        inspect_local(store, p, candidate)
+    reopened = MemoryDB(store.db.db_path)
+    try:
+        assert read_inspection(CognitiveStore(reopened), p, candidate) == result
+    finally:
+        reopened.close()
+    # Historical observation remains available after a revision, but it
+    # does not authorize another execution or assert current freshness.
+    ledger.commit(p, expected_digest=record["digest"],
+                  **(fields | {"next_action": "Different fixture"}))
+    assert read_inspection(store, p, candidate) == result
+    with pytest.raises(ValueError):
+        inspect_local(store, p, candidate)
+
+
+def test_local_inspection_rejects_unreviewed_or_unsupported_action(local):
+    store, p, q, _, _, _, _ = local
+    candidate = inspection(store, p)
+    for changes in ({"reviewed_digest": "0" * 64},
+                    {"authorized_project_id": q},
+                    {"authorized_scope": ("inspect", "*")},
+                    {"current_source_revision": "b" * 40}):
+        with pytest.raises(ValueError):
+            inspect_local(store, p, candidate, **changes)
+    unsupported = prepare(store, p)
+    with pytest.raises(ValueError, match="bounded"):
+        inspect_local(store, p, unsupported, authorized_scope=("inspect", "fixture"))
+    assert recover(store, p, candidate) is None
+    assert read_inspection(store, p, candidate) is None
+    assert recover(store, p, unsupported) is None
+    assert inspect_local(store, p, candidate)["receipt"]["project_id"] == p
+
+
+def test_local_inspection_preserves_unresolved_claim(local):
+    store, p, _, _, _, _, _ = local
+    other = prepare(store, p)
+    claim(store, p, other)
+    candidate = inspection(store, p)
+    with pytest.raises(ValueError, match="reconciliation"):
+        inspect_local(store, p, candidate)
+    assert recover(store, p, other)["disposition"] is None
+    assert recover(store, p, candidate) is None
+    assert read_inspection(store, p, candidate) is None
+
+
+def test_local_inspection_rollback_after_claim(local, monkeypatch):
+    from memory_server import action_governor
+
+    store, p, _, _, _, _, _ = local
+    candidate = inspection(store, p)
+    def fail(_conn):
+        raise RuntimeError("Synthetic receipt persistence failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(action_governor, "_inspection_schema", fail)
+        with pytest.raises(RuntimeError, match="Synthetic"):
+            inspect_local(store, p, candidate)
+    assert recover(store, p, candidate) is None
+    assert read_inspection(store, p, candidate) is None
+    assert inspect_local(store, p, candidate)["execution"] == "local_inspection_observed"
+
+
+@pytest.mark.parametrize("target", ["payload", "report"])
+def test_local_inspection_receipt_corruption(local, target):
+    store, p, _, _, _, _, _ = local
+    candidate = inspection(store, p)
+    inspect_local(store, p, candidate)
+    conn = store.db.conn
+    with conn:
+        if target == "payload":
+            conn.execute("UPDATE cognitive_local_inspections SET payload=? "
+                         "WHERE project_id=?", ("{}", p))
+        else:
+            conn.execute("UPDATE cognitive_action_claims SET report_digest=? "
+                         "WHERE project_id=?", ("0" * 64, p))
+    with pytest.raises(ValueError, match="integrity"):
+        read_inspection(store, p, candidate)
