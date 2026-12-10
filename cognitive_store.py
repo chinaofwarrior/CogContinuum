@@ -2364,12 +2364,17 @@ class CognitiveStore:
             return graph
 
     def recall(self, project_id, task, limit=10, *, include_dependencies=False, network_depth=None,
-               include_review=False, formal_refs=None, verify_local_reviews=False):
+               include_review=False, formal_refs=None, verify_local_reviews=False,
+               include_responsibility=False):
         """Optionally check candidates and their exact declared dependency closure.
 
         This is a local integrity guard, not semantic validation or a claim
         that every candidate has a local receipt. No receipt data is projected.
+        Responsibility is an explicit trusted-host opt-in, never an authorization.
+        Its current exact bindings are mandatory, outside the optional limit.
         """
+        if type(include_responsibility) is not bool:
+            raise ValueError("include_responsibility must be boolean")
         if type(verify_local_reviews) is not bool:
             raise ValueError("verify_local_reviews must be boolean")
         if formal_refs is not None:
@@ -2392,20 +2397,38 @@ class CognitiveStore:
         # commit or roll back a transaction owned by the calling host.
         with conn:
             conn.execute("BEGIN")
+            if include_responsibility:
+                # Local import avoids a module cycle. Reuse the ledger verifier
+                # with this recall's exact revision index, not restore()'s separate transaction.
+                from .responsibility import _schema, _verify, _projection, _ref, _require_project
+                _require_project(conn, project_id)
+                _schema(conn)
             revision_index = {}
             latest = _verified_history(conn, project_id, revision_index=revision_index)
             assets = list(latest.values())
             required = sorted((a for a in assets if a["kind"]=="constraint"),key=lambda a:a["asset_id"])
+            responsibility = None
+            mandatory = []
+            if include_responsibility:
+                responsibility = _projection(_verify(conn, project_id, revision_index), latest)
+                if responsibility is None:
+                    raise ValueError("No active responsibility")
+                if responsibility["stale_cognitive_refs"] or responsibility["constraints_changed"]:
+                    raise ValueError("Responsibility bindings changed; explicit review required")
+                bound = set(responsibility["cognitive_refs"])
+                mandatory = sorted((a for a in assets if a["kind"] != "constraint" and _ref(a) in bound),
+                                   key=lambda a: a["asset_id"])
+            mandatory_ids = {a["asset_id"] for a in mandatory}
             query_terms = _terms(task)
             ranked = []
             for asset in assets:
-                if asset["kind"] == "constraint":
+                if asset["kind"] == "constraint" or asset["asset_id"] in mandatory_ids:
                     continue
                 score = _rank(asset, task, query_terms)
                 if score is not None:
                     ranked.append((score, asset))
             ranked.sort(key=lambda pair: (*(-n for n in pair[0]), pair[1]["asset_id"]))
-            optional = [asset for _, asset in ranked[:max(0, min(100, limit))]]
+            optional = mandatory + [asset for _, asset in ranked[:max(0, min(100, limit))]]
             selected = required + optional
             if verify_local_reviews:
                 self._require_review_dependency_closure(conn, project_id, selected, revision_index)
@@ -2448,4 +2471,6 @@ class CognitiveStore:
                       "evidence_status": "local span integrity checked; source authenticity and claim entailment are not verified"}
             if formal_refs is not None:
                 result["formal_assessment"] = formal_report
+            if include_responsibility:
+                result["responsibility"] = responsibility
             return result
