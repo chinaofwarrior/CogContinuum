@@ -2,6 +2,8 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
 import sqlite3
+import hashlib
+import json
 
 import pytest
 
@@ -12,6 +14,9 @@ from cogcontinuum_federation.ownership import CommitmentCoordinator
 from memory_server.cognitive_continuity import passport
 from memory_server.cognitive_store import CognitiveStore
 from memory_server.db import MemoryDB
+from memory_server.steelprint import MemorySteelprint
+from memory_server.cognitive_replay import ReplayCase, evaluate_replay
+from memory_server.context_compiler import compile_context
 
 
 def ref(asset):
@@ -30,8 +35,8 @@ def nodes(tmp_path):
         q = right.create_project("destination")["id"]
         other = right.create_project("unrelated")["id"]
         channel = "a" * 64
-        a.authorize(channel=channel, peer_key=public_hex(kb), project=p, direction="send")
-        b.authorize(channel=channel, peer_key=public_hex(ka), project=q, direction="receive")
+        a.authorize(sa, channel=channel, peer_key=public_hex(kb), project=p, direction="send")
+        b.authorize(sb, channel=channel, peer_key=public_hex(ka), project=q, direction="receive")
         yield ka, kb, a, b, sa, sb, p, q, other, channel
     finally:
         left.close()
@@ -43,9 +48,9 @@ def put(store, project, name="method", value="Synthetic method", revision=0):
                      ["synthetic-ref"], expected_revision=revision)
 
 
-def send(key, ledger, channel, bundle):
-    prepared = ledger.prepare_send(channel, bundle)
-    raw = ledger.publish(key, channel, bundle, approved_digest=prepared["approval"])
+def send(key, ledger, store, channel, **selection):
+    prepared = ledger.prepare_send(store, channel, **selection)
+    raw = ledger.publish(key, store, channel, approved_digest=prepared["approval"], **selection)
     return prepared, raw
 
 
@@ -55,7 +60,7 @@ def receive(ledger, raw):
 
 
 def apply(ledger, store, channel, identity):
-    prepared = ledger.prepare_apply(channel, identity)
+    prepared = ledger.prepare_apply(store, channel, identity)
     return ledger.apply(store, channel, identity, approved_digest=prepared["approval"])
 
 
@@ -64,8 +69,7 @@ def test_signed_file_exchange_restart_replay_and_scope(nodes, tmp_path):
     assert public_hex(load_private(private_bytes(ka))) == public_hex(ka)
     old = put(sa, p)
     secret = put(sa, p, "unselected")
-    bundle = passport(sa, p, asset_ids=["method"])
-    first, raw = send(ka, a, channel, bundle)
+    first, raw = send(ka, a, sa, channel, asset_ids=["method"])
     path = tmp_path / "exchange.json"
     path.write_bytes(raw)
     # New ledger objects, independently persisted files; the transport is file
@@ -85,7 +89,7 @@ def test_signed_file_exchange_restart_replay_and_scope(nodes, tmp_path):
     assert sb.recall_revision(q, ref(secret)) is None
     assert sb.recall_revision(other, ref(old)) is None
     new = put(sa, p, value="Synthetic corrected method", revision=1)
-    second, packet = send(ka, a, channel, passport(sa, p, asset_ids=["method"]))
+    second, packet = send(ka, a, sa, channel, asset_ids=["method"])
     assert second["payload"]["previous"] == first["event_id"]
     receive(b, packet)
     assert apply(b, sb, channel, second["event_id"])["import"]["inserted"] == 1
@@ -96,12 +100,12 @@ def test_tampering_unknown_peer_wrong_recipient_and_approval(nodes):
     ka, kb, a, b, sa, sb, p, q, _, channel = nodes
     put(sa, p)
     bundle = passport(sa, p, asset_ids=["method"])
-    prepared = a.prepare_send(channel, bundle)
+    prepared = a.prepare_send(sa, channel, asset_ids=["method"])
     with pytest.raises(ValueError, match="unapproved"):
-        a.publish(ka, channel, bundle, approved_digest="0"*64)
-    _, raw = send(ka, a, channel, bundle)
+        a.publish(ka, sa, channel, asset_ids=["method"], approved_digest="0"*64)
+    _, raw = send(ka, a, sa, channel, asset_ids=["method"])
     with pytest.raises(ValueError):
-        a.publish(ka, channel, bundle, approved_digest=prepared["approval"])
+        a.publish(ka, sa, channel, asset_ids=["method"], approved_digest=prepared["approval"])
     changed = deepcopy(inspect(raw))
     changed["payload"]["bundle"]["payload"]["assets"][0]["payload"]["statement"] = "Changed"
     changed["payload"]["bundle"]["digest"] = digest(changed["payload"]["bundle"]["payload"])
@@ -126,16 +130,15 @@ def test_tampering_unknown_peer_wrong_recipient_and_approval(nodes):
 def test_causal_gap_fork_and_apply_order(nodes):
     ka, kb, a, b, sa, sb, p, q, _, channel = nodes
     put(sa, p)
-    bundle = passport(sa, p, asset_ids=["method"])
-    first, raw1 = send(ka, a, channel, bundle)
+    first, raw1 = send(ka, a, sa, channel, asset_ids=["method"])
     put(sa, p, value="Revision two", revision=1)
-    second, raw2 = send(ka, a, channel, passport(sa, p, asset_ids=["method"]))
+    second, raw2 = send(ka, a, sa, channel, asset_ids=["method"])
     with pytest.raises(ValueError, match="causal parent"):
         receive(b, raw2)
     receive(b, raw1)
     receive(b, raw2)
     with pytest.raises(ValueError, match="Earlier"):
-        b.prepare_apply(channel, second["event_id"])
+        b.prepare_apply(sb, channel, second["event_id"])
     fork = make_payload(a.subject, b.subject, channel, 1, None, second["payload"]["bundle"])
     with pytest.raises(ValueError, match="Conflicting"):
         receive(b, seal(ka, fork))
@@ -146,9 +149,9 @@ def test_causal_gap_fork_and_apply_order(nodes):
 def test_revocation_is_durable_and_stops_pending_import(nodes):
     ka, kb, a, b, sa, sb, p, q, _, channel = nodes
     old = put(sa, p)
-    first, raw = send(ka, a, channel, passport(sa, p, asset_ids=["method"]))
+    first, raw = send(ka, a, sa, channel, asset_ids=["method"])
     receive(b, raw)
-    approval = b.prepare_apply(channel, first["event_id"])["approval"]
+    approval = b.prepare_apply(sb, channel, first["event_id"])["approval"]
     b.revoke(channel)
     b = FederationLedger(b.path, public_hex(kb))
     with pytest.raises(ValueError, match="No active"):
@@ -156,7 +159,7 @@ def test_revocation_is_durable_and_stops_pending_import(nodes):
     with pytest.raises(ValueError, match="No active"):
         receive(b, raw)
     with pytest.raises(ValueError, match="reuse"):
-        b.authorize(channel=channel, peer_key=public_hex(ka), project=q, direction="receive")
+        b.authorize(sb, channel=channel, peer_key=public_hex(ka), project=q, direction="receive")
     assert sb.recall_revision(q, ref(old)) is None
     a.revoke(channel)
     with pytest.raises(ValueError, match="No active"):
@@ -168,7 +171,7 @@ def test_core_conflict_rolls_back_and_keeps_disagreement(nodes):
     new = put(sa, p, "a-new")
     put(sa, p, "z-conflict", "Source version")
     local = put(sb, q, "z-conflict", "Independent local version")
-    first, raw = send(ka, a, channel, passport(sa, p, asset_ids=["a-new", "z-conflict"]))
+    first, raw = send(ka, a, sa, channel, asset_ids=["a-new", "z-conflict"])
     receive(b, raw)
     with pytest.raises(ValueError, match="revision conflict"):
         apply(b, sb, channel, first["event_id"])
@@ -180,7 +183,7 @@ def test_core_conflict_rolls_back_and_keeps_disagreement(nodes):
 def test_crash_window_recovery_reuses_idempotent_core_import(nodes):
     ka, kb, a, b, sa, sb, p, q, _, channel = nodes
     old = put(sa, p)
-    first, raw = send(ka, a, channel, passport(sa, p, asset_ids=["method"]))
+    first, raw = send(ka, a, sa, channel, asset_ids=["method"])
     receive(b, raw)
     # Force the final federation journal update to fail after the core commits.
     with sqlite3.connect(b.path) as c:
@@ -198,11 +201,10 @@ def test_crash_window_recovery_reuses_idempotent_core_import(nodes):
 def test_concurrent_outbound_approval_only_one_winner(nodes):
     ka, kb, a, b, sa, sb, p, q, _, channel = nodes
     put(sa, p)
-    bundle = passport(sa, p, asset_ids=["method"])
-    approval = a.prepare_send(channel, bundle)["approval"]
+    approval = a.prepare_send(sa, channel, asset_ids=["method"])["approval"]
     def attempt(_):
         try:
-            a.publish(ka, channel, bundle, approved_digest=approval)
+            a.publish(ka, sa, channel, asset_ids=["method"], approved_digest=approval)
             return True
         except ValueError:
             return False
@@ -228,3 +230,94 @@ def test_single_authority_fences_commitment_handoff(tmp_path):
         c.commit("task", owner=b, epoch=2, action_id="1"*64, payload_digest="5"*64)
     assert c.commit("task", owner=b, epoch=2, action_id="3"*64,
                     payload_digest="4"*64) == "committed"
+
+
+def test_authorized_export_rechecks_scope_and_approved_revision(nodes, tmp_path):
+    ka, kb, a, b, sa, sb, p, q, _, channel = nodes
+    foreign = sa.db.create_project("foreign-source")["id"]
+    put(sa, foreign, "private", "Synthetic foreign data")
+    with pytest.raises(ValueError, match="Selected asset not found"):
+        a.prepare_send(sa, channel, asset_ids=["private"])
+    with pytest.raises(ValueError, match="Unknown"):
+        a.authorize(sa, channel="c"*64, peer_key=public_hex(kb),
+                    project="missing", direction="send")
+    put(sa, p)
+    reviewed = a.prepare_send(sa, channel, asset_ids=["method"])
+    put(sa, p, value="New unapproved revision", revision=1)
+    with pytest.raises(ValueError, match="Stale or unapproved"):
+        a.publish(ka, sa, channel, asset_ids=["method"], approved_digest=reviewed["approval"])
+    fresh, raw = send(ka, a, sa, channel, asset_ids=["method"])
+    assert fresh["payload"]["sequence"] == 1
+    assert len(fresh["payload"]["bundle"]["payload"]["assets"]) == 2
+    assert str(tmp_path).encode() not in raw
+    assert b.prepare_receive(raw)["local_database"] == str(Path(sb.db.db_path).resolve())
+    receive(b, raw)
+    target = b.prepare_apply(sb, channel, fresh["event_id"])
+    # A backup can share project UUIDs, but is not the locally authorized file.
+    clone_path = tmp_path / "unapproved-clone.db"
+    with sqlite3.connect(str(clone_path)) as clone_conn:
+        sb.db.conn.backup(clone_conn)
+    clone = MemoryDB(str(clone_path))
+    try:
+        assert clone.conn.execute("SELECT 1 FROM projects WHERE id=?", (q,)).fetchone()
+        with pytest.raises(ValueError, match="bound core database"):
+            b.prepare_apply(CognitiveStore(clone), channel, fresh["event_id"])
+        with pytest.raises(ValueError, match="bound core database"):
+            b.apply(CognitiveStore(clone), channel, fresh["event_id"],
+                    approved_digest=target["approval"])
+        assert receive(b, raw)["status"] == "pending"
+        with pytest.raises(ValueError, match="bound core database"):
+            a.prepare_send(sb, channel, asset_ids=["method"])
+    finally:
+        clone.close()
+    assert apply(b, sb, channel, fresh["event_id"])["import"]["inserted"] == 2
+
+
+def identity(item):
+    return item["asset_id"], item["revision"], item["digest"]
+
+
+@pytest.mark.parametrize("fmt", ["json", "chat_messages"])
+def test_signed_evidence_revision_conflict_and_structural_replay(nodes, fmt):
+    ka, kb, a, b, sa, sb, p, q, other, channel = nodes
+    steel = MemorySteelprint(sa.db)
+    doc = "Synthetic source document"
+    quote = "Synthetic selected quotation"
+    origin = steel.register_source(p, "synthetic://signed-manual", content=doc)
+    span = steel.add_evidence(origin["id"], quote, locator="synthetic location")
+    omitted = steel.add_evidence(origin["id"], "Synthetic private quotation")
+    evidence_ref, omitted_ref = "steelprint:" + span["id"], "steelprint:" + omitted["id"]
+    rule = sa.put(p, "rule", "constraint", "Synthetic mandatory rule",
+                  "Synthetic rationale", [evidence_ref, omitted_ref])
+    old = put(sa, p, "target", "Synthetic old target")
+    challenge = sa.put(p, "challenge", "counterexample", "Synthetic dispute",
+                       "Synthetic rationale", [ref(old)])
+    current = put(sa, p, "target", "Synthetic corrected target", revision=1)
+    put(sa, p, "not-exported", "Synthetic unselected asset")
+    put(sb, other, "foreign", "Synthetic unrelated asset")
+    first, raw = send(ka, a, sa, channel, asset_ids=["rule", "target", "challenge"],
+                      evidence_ids=[span["id"]])
+    assert b"Synthetic private quotation" not in raw
+    assert b"Synthetic unselected asset" not in raw
+    receive(b, raw)
+    result = apply(b, sb, channel, first["event_id"])["import"]
+    assert result["inserted"] == 4 and result["evidence_inserted"] == 1
+    assert sb.recall_revision(q, ref(old))["current"]["digest"] == current["digest"]
+    assert sb.recall_revision(other, ref(rule)) is None
+    details = sb.recall_revision(q, ref(rule))["asset"]["evidence_details"]
+    assert {x["status"] for x in details} == {"registered_local_span", "unresolved"}
+    aid = identity(rule)
+    registered = (aid, evidence_ref, "registered_local_span", span["id"],
+                  hashlib.sha256(quote.encode()).hexdigest(),
+                  hashlib.sha256(doc.encode()).hexdigest())
+    unresolved = (aid, omitted_ref, "unresolved", None, None, None)
+    conflict = ("target_revised", ref(old), identity(challenge), identity(old), identity(current))
+    case = ReplayCase("signed-exchange", "target", (aid,), (identity(current),), (conflict,),
+                      output_format=fmt, evidence=(registered, unresolved))
+    report = evaluate_replay(sb, q, [case])
+    assert report["scope"] == "local_structural_compiler_only"
+    assert report["passed"] == 1 and report["failed"] == 0, report
+    compiled = compile_context(sb, q, "target", output_format=fmt)["serialized_context"]
+    for private in (quote, "Synthetic private quotation", "synthetic://signed-manual",
+                    "Synthetic unrelated asset", "Synthetic unselected asset"):
+        assert private not in compiled and private not in json.dumps(report)
