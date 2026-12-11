@@ -300,6 +300,7 @@ def main(argv: list[str] | None = None) -> int | None:
     )
     subparsers = parser.add_subparsers(dest="command")
     subparsers.add_parser("doctor", help="check the local Memery installation")
+    subparsers.add_parser("node-check", help="run an isolated synthetic two-database deployment check")
     serve = subparsers.add_parser(
         "serve",
         help="run one shared Streamable HTTP MCP service",
@@ -352,6 +353,9 @@ def main(argv: list[str] | None = None) -> int | None:
 
     if args.command == "doctor":
         return _doctor()
+    if args.command == "node-check":
+        from .community_check import main as community_check
+        return community_check()
     if args.command == "serve":
         from .server import main as server_main
         server_main(

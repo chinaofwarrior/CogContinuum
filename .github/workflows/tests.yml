@@ -35,3 +35,13 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install -e '.[dev]'
       - run: python -m pytest tests/test_passport_cli.py
+      - run: python -m memory_server.cli node-check
+  docker-node:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: docker build -t cogcontinuum-ci .
+      - run: docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges cogcontinuum-ci node-check

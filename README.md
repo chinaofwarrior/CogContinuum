@@ -2,6 +2,17 @@
 
 Derived from [Cognilattice](https://github.com/Fintechain/Cognilattice), Apache-2.0. Original license and notices retained. Local-first cognitive continuity infrastructure. Never commit private memory data.
 
+## Run a local node / 运行本地节点
+
+Community members can start with Python or an optional isolated Linux container. No model API key or GPU is required for the synthetic deployment check.
+
+```sh
+python -m pip install .
+memery node-check
+```
+
+See [Community deployment / 社区部署](COMMUNITY.md) and [Contributing](CONTRIBUTING.md). The check exercises authorized fictional Passport exchange between two temporary databases, not public federation or real-model behavior.
+
 ## Cognitive recall and evidence
 
 The existing `recall_cognitive_assets` and task recall use deterministic,
