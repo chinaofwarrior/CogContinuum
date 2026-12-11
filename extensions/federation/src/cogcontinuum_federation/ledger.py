@@ -1,0 +1,257 @@
+"""Local trusted-host membership, causal inbox and outbox.
+
+One immutable directional grant per channel; revoke permanently, create a
+fresh explicitly reviewed channel to reauthorize. No automatic transport.
+The core Passport validator and importer remain authoritative.
+"""
+from contextlib import contextmanager
+import re
+import sqlite3
+
+from .identity import hex_value, public_hex, subject_id
+from .protocol import digest, inspect, make_payload, seal, snapshot_bundle, verify
+
+
+def _project(value):
+    if type(value) is not str or re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", value) is None:
+        raise ValueError("Invalid local project identity")
+    return value
+
+
+def _direction(value):
+    if value not in ("send", "receive"):
+        raise ValueError("Invalid grant direction")
+    return value
+
+
+def _validate_bundle(bundle):
+    # The independently installed local core owns all v1-v5 schema semantics.
+    from memory_server.cognitive_continuity import validate_passport
+    bundle = snapshot_bundle(bundle)
+    validate_passport(bundle)
+    return bundle
+
+
+@contextmanager
+def _transaction(path):
+    conn = sqlite3.connect(path, timeout=30, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA synchronous=FULL")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield conn
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+    finally:
+        conn.close()
+
+
+class FederationLedger:
+    """Use a private, durable SQLite file distinct from all core stores.
+
+    Methods are for an authorized local host, not untrusted clients or models.
+    This database contains disclosed Passport bodies; never publish it.
+    """
+    def __init__(self, path, local_public_key):
+        self.path = str(path)
+        self.subject = subject_id(local_public_key)
+        self._local_public_key = local_public_key
+        with _transaction(self.path) as c:
+            c.execute("CREATE TABLE IF NOT EXISTS node (id INTEGER PRIMARY KEY CHECK(id=1), subject TEXT NOT NULL)")
+            c.execute("INSERT OR IGNORE INTO node VALUES (1,?)", (self.subject,))
+            if c.execute("SELECT subject FROM node WHERE id=1").fetchone()[0] != self.subject:
+                raise ValueError("Federation ledger identity mismatch")
+            c.execute("""CREATE TABLE IF NOT EXISTS grants (
+                channel TEXT PRIMARY KEY, peer_key TEXT NOT NULL, peer TEXT NOT NULL,
+                project TEXT NOT NULL, direction TEXT NOT NULL,
+                revoked INTEGER NOT NULL DEFAULT 0 CHECK(revoked IN (0,1)))""")
+            c.execute("""CREATE TABLE IF NOT EXISTS events (
+                channel TEXT NOT NULL REFERENCES grants(channel),
+                sequence INTEGER NOT NULL, event_id TEXT NOT NULL UNIQUE,
+                wire BLOB NOT NULL, approval TEXT NOT NULL,
+                applied INTEGER NOT NULL DEFAULT 0 CHECK(applied IN (0,1)),
+                PRIMARY KEY(channel,sequence))""")
+
+    def authorize(self, *, channel, peer_key, project, direction):
+        """Trusted operator explicitly pins a verified peer and local project."""
+        channel = hex_value(channel)
+        peer = subject_id(peer_key)
+        project = _project(project)
+        direction = _direction(direction)
+        if peer == self.subject:
+            raise ValueError("Self membership is not supported")
+        with _transaction(self.path) as c:
+            if c.execute("SELECT 1 FROM grants WHERE channel=?", (channel,)).fetchone():
+                raise ValueError("Channel already provisioned; never reuse or reopen")
+            c.execute("INSERT INTO grants(channel,peer_key,peer,project,direction) VALUES (?,?,?,?,?)",
+                      (channel, peer_key, peer, project, direction))
+
+    def revoke(self, channel):
+        """Local revocation is durable; cannot recall already released bytes."""
+        channel = hex_value(channel)
+        with _transaction(self.path) as c:
+            if c.execute("UPDATE grants SET revoked=1 WHERE channel=?", (channel,)).rowcount != 1:
+                raise ValueError("Unknown channel")
+
+    @staticmethod
+    def _grant(c, channel, direction):
+        row = c.execute("SELECT * FROM grants WHERE channel=? AND direction=? AND revoked=0",
+                        (hex_value(channel), _direction(direction))).fetchone()
+        if row is None:
+            raise ValueError("No active scoped grant")
+        return row
+
+    @staticmethod
+    def _head(c, channel):
+        row = c.execute("SELECT sequence,event_id FROM events WHERE channel=? ORDER BY sequence DESC LIMIT 1",
+                        (channel,)).fetchone()
+        return (1, None) if row is None else (row["sequence"] + 1, row["event_id"])
+
+    @staticmethod
+    def _approval(action, grant, event_id):
+        return digest(["cogcontinuum/federation/host-approval/1", action,
+                       grant["channel"], grant["direction"], grant["peer"],
+                       grant["project"], event_id])
+
+    def _outbound(self, c, channel, bundle):
+        g = self._grant(c, channel, "send")
+        seq, parent = self._head(c, channel)
+        p = make_payload(self.subject, g["peer"], channel, seq, parent, bundle)
+        event_id = digest(p)
+        return g, p, event_id
+
+    def prepare_send(self, channel, bundle):
+        """Review the exact bundle, local source, recipient and causal head."""
+        bundle = _validate_bundle(bundle)
+        with _transaction(self.path) as c:
+            g, p, identity = self._outbound(c, channel, bundle)
+            return {"project": g["project"], "recipient": g["peer"], "payload": p,
+                    "event_id": identity, "approval": self._approval("send", g, identity)}
+
+    def publish(self, key, channel, bundle, *, approved_digest):
+        """Persist a signed outbox event before returning its transport bytes."""
+        bundle = _validate_bundle(bundle)
+        if subject_id(public_hex(key)) != self.subject:
+            raise ValueError("Local signing key mismatch")
+        with _transaction(self.path) as c:
+            g, p, identity = self._outbound(c, channel, bundle)
+            approval = self._approval("send", g, identity)
+            if hex_value(approved_digest) != approval:
+                raise ValueError("Stale or unapproved outbound event")
+            wire = seal(key, p)
+            c.execute("INSERT INTO events(channel,sequence,event_id,wire,approval) VALUES (?,?,?,?,?)",
+                      (channel, p["sequence"], identity, wire, approval))
+        return wire
+
+    def read_outbound(self, channel, event_id, *, approved_digest):
+        """Explicitly recover the exact durable outbox; never resend automatically."""
+        event_id = hex_value(event_id)
+        with _transaction(self.path) as c:
+            g = self._grant(c, channel, "send")
+            row = c.execute("SELECT * FROM events WHERE channel=? AND event_id=?",
+                            (channel, event_id)).fetchone()
+            if row is None or hex_value(approved_digest) != self._approval("send", g, event_id):
+                raise ValueError("Unapproved outbound recovery")
+            env = verify(row["wire"], self._local_public_key)
+            # A caller with direct DB write access is trusted. Never silently
+            # return a corrupt or mismatched outbox envelope.
+            p = env["payload"]
+            if (env["event_id"] != event_id or p["origin"] != self.subject
+                    or p["recipient"] != g["peer"] or p["channel"] != channel
+                    or p["sequence"] != row["sequence"] or row["approval"] != approved_digest):
+                raise ValueError("Outbox integrity mismatch")
+            return row["wire"]
+
+    def _incoming(self, c, raw):
+        # Inspect only to find the local grant; verify with its pinned key.
+        preliminary = inspect(raw)
+        channel = preliminary["payload"]["channel"]
+        g = self._grant(c, channel, "receive")
+        env = verify(raw, g["peer_key"])
+        p = env["payload"]
+        if p["recipient"] != self.subject:
+            raise ValueError("Event recipient mismatch")
+        _validate_bundle(p["bundle"])
+        return g, env
+
+    def prepare_receive(self, raw):
+        """Authenticate the origin; return exact local import scope for review."""
+        with _transaction(self.path) as c:
+            g, env = self._incoming(c, raw)
+            return {"project": g["project"], "event": env,
+                    "approval": self._approval("receive", g, env["event_id"])}
+
+    def receive(self, raw, *, approved_digest):
+        """Journal a reviewed event. Reject gaps and forks; never last-write-wins."""
+        with _transaction(self.path) as c:
+            g, env = self._incoming(c, raw)
+            p, identity = env["payload"], env["event_id"]
+            approval = self._approval("receive", g, identity)
+            if hex_value(approved_digest) != approval:
+                raise ValueError("Unapproved inbound event")
+            existing = c.execute("SELECT * FROM events WHERE channel=? AND sequence=?",
+                                 (p["channel"], p["sequence"])).fetchone()
+            if existing is not None:
+                if (existing["event_id"] != identity or existing["wire"] != raw
+                        or existing["approval"] != approval):
+                    raise ValueError("Conflicting causal event")
+                return {"event_id": identity, "status": "applied" if existing["applied"] else "pending"}
+            seq, parent = self._head(c, p["channel"])
+            if (seq, parent) != (p["sequence"], p["previous"]):
+                raise ValueError("Missing or mismatched causal parent")
+            c.execute("INSERT INTO events(channel,sequence,event_id,wire,approval) VALUES (?,?,?,?,?)",
+                      (p["channel"], seq, identity, raw, approval))
+            return {"event_id": identity, "status": "pending"}
+
+    def _pending(self, c, channel, event_id):
+        g = self._grant(c, channel, "receive")
+        row = c.execute("SELECT * FROM events WHERE channel=? AND event_id=?",
+                        (channel, hex_value(event_id))).fetchone()
+        if row is None:
+            raise ValueError("Unknown received event")
+        _, env = self._incoming(c, row["wire"])
+        p = env["payload"]
+        if (p["channel"] != channel or p["sequence"] != row["sequence"]
+                or env["event_id"] != event_id
+                or row["approval"] != self._approval("receive", g, event_id)):
+            raise ValueError("Inbox integrity mismatch")
+        if c.execute("SELECT 1 FROM events WHERE channel=? AND sequence<? AND applied=0",
+                     (channel, row["sequence"])).fetchone():
+            raise ValueError("Earlier event remains unapplied")
+        return g, row, p
+
+    def prepare_apply(self, channel, event_id):
+        with _transaction(self.path) as c:
+            g, row, p = self._pending(c, channel, event_id)
+            return {"project": g["project"], "bundle": p["bundle"],
+                    "event_id": event_id, "already_applied": bool(row["applied"]),
+                    "approval": self._approval("apply", g, event_id)}
+
+    def apply(self, store, channel, event_id, *, approved_digest):
+        """Import through the existing atomic Passport kernel, then journal receipt.
+
+        Two separate databases are intentionally NOT described as one atomic
+        transaction. A crash after core commit leaves a pending event; explicit
+        replay uses idempotent Passport import. No external effects or automatic
+        retry. The host must bind store to the authorized local database.
+        """
+        from memory_server.cognitive_continuity import import_passport
+
+        with _transaction(self.path) as c:
+            g, row, p = self._pending(c, channel, event_id)
+            if hex_value(approved_digest) != self._approval("apply", g, event_id):
+                raise ValueError("Unapproved core import")
+            if row["applied"]:
+                return {"event_id": event_id, "status": "already_applied"}
+            bundle = p["bundle"]
+            # Core import owns its own transaction. A revision collision leaves
+            # the inbox event intact and pending, without overwriting local history.
+            result = import_passport(store, g["project"], bundle,
+                                     expected_digest=bundle["digest"])
+            c.execute("UPDATE events SET applied=1 WHERE event_id=?", (event_id,))
+            return {"event_id": event_id, "status": "applied", "import": result}
