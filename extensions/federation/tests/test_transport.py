@@ -79,7 +79,7 @@ def exchange(tmp_path):
         selection = {"asset_ids": ["rule"]}
         prepared = a.prepare_send(sa, channel, **selection)
         wire = a.publish(akey, sa, channel, approved_digest=prepared["approval"], **selection)
-        yield public_hex(akey), b, sb, q, revision, channel, wire
+        yield public_hex(akey), b, sb, q, revision, channel, wire, a, prepared["approval"]
     finally:
         ad.close()
         bd.close()
@@ -93,7 +93,7 @@ def _offer(listener, origin, wire, tls_material):
 
 
 def test_mtls_socket_delivery_then_separate_core_review(exchange, tls_material, tmp_path):
-    origin, b, sb, q, revision, channel, wire = exchange
+    origin, b, sb, q, revision, channel, wire, a, outbound = exchange
     client, server, _, _ = tls_material
     path = tmp_path / "quarantine.json"
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
@@ -104,7 +104,7 @@ def test_mtls_socket_delivery_then_separate_core_review(exchange, tls_material, 
             future = executor.submit(
                 receive_once, listener, offer, path, context=server,
                 approved_digest=prepare_receive(offer, path), timeout=10)
-            sent = send_once(wire, offer, context=client,
+            sent = send_once(a, offer, outbound_approval=outbound, context=client,
                              approved_digest=prepare_send(offer), timeout=10)
             received = future.result(timeout=12)
     assert sent["status"] == "peer_file_acknowledged"
@@ -127,7 +127,7 @@ def test_mtls_socket_delivery_then_separate_core_review(exchange, tls_material, 
 
 
 def test_peer_certificate_pin_is_mandatory(exchange, tls_material, tmp_path):
-    origin, _, _, _, _, _, wire = exchange
+    origin, _, _, _, _, _, wire, a, outbound = exchange
     client, server, _, _ = tls_material
     path = tmp_path / "blocked.json"
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
@@ -139,7 +139,7 @@ def test_peer_certificate_pin_is_mandatory(exchange, tls_material, tmp_path):
                 receive_once, listener, offer, path, context=server,
                 approved_digest=prepare_receive(offer, path), timeout=10)
             with pytest.raises((OSError, ValueError)):
-                send_once(wire, offer, context=client,
+                send_once(a, offer, outbound_approval=outbound, context=client,
                           approved_digest=prepare_send(offer), timeout=10)
             with pytest.raises(ValueError, match="certificate pin mismatch"):
                 future.result(timeout=12)
@@ -147,7 +147,7 @@ def test_peer_certificate_pin_is_mandatory(exchange, tls_material, tmp_path):
 
 
 def test_unapproved_and_nonprivate_transfer_fails_before_io(exchange, tls_material, tmp_path):
-    origin, _, _, _, _, _, wire = exchange
+    origin, _, _, _, _, _, wire, a, outbound = exchange
     client, server, client_pin, server_pin = tls_material
     with pytest.raises(ValueError, match="Public"):
         make_offer(wire, origin_key=origin, host="8.8.8.8", port=443,
@@ -158,15 +158,64 @@ def test_unapproved_and_nonprivate_transfer_fails_before_io(exchange, tls_materi
         listener.listen(1)
         offer = _offer(listener, origin, wire, tls_material)
         with pytest.raises(ValueError, match="Unapproved"):
-            send_once(wire, offer, context=client, approved_digest="0"*64)
+            send_once(a, offer, outbound_approval=outbound, context=client, approved_digest="0"*64)
         with pytest.raises(ValueError, match="Unapproved"):
             receive_once(listener, offer, path, context=server, approved_digest="0"*64)
-        with pytest.raises(ValueError, match="Invalid|digest|wire"):
-            send_once(wire + b" ", offer, context=client,
+        changed_offer = dict(offer, wire_sha256="0"*64)
+        with pytest.raises(ValueError, match="Wire differs"):
+            send_once(a, changed_offer, outbound_approval=outbound, context=client,
+                      approved_digest=prepare_send(changed_offer))
+        with pytest.raises(ValueError, match="Unapproved outbound recovery"):
+            send_once(a, offer, outbound_approval="0"*64, context=client,
+                      approved_digest=prepare_send(offer))
+        with pytest.raises(ValueError, match="Scoped federation outbox required"):
+            send_once(wire, offer, outbound_approval=outbound, context=client,
                       approved_digest=prepare_send(offer))
         insecure = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         insecure.check_hostname = False
         insecure.verify_mode = ssl.CERT_NONE
         with pytest.raises(ValueError, match="mutually authenticated"):
-            send_once(wire, offer, context=insecure, approved_digest=prepare_send(offer))
+            send_once(a, offer, outbound_approval=outbound, context=insecure, approved_digest=prepare_send(offer))
     assert not path.exists()
+
+
+def test_revoked_outbox_cannot_start_transfer(exchange, tls_material):
+    origin, _, _, _, _, channel, wire, a, outbound = exchange
+    client, _, _, _ = tls_material
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        offer = _offer(listener, origin, wire, tls_material)
+        a.revoke(channel)
+        with pytest.raises(ValueError, match="No active scoped grant"):
+            send_once(a, offer, outbound_approval=outbound, context=client,
+                      approved_digest=prepare_send(offer), timeout=1)
+        # No connection, even though the caller retained signed bytes and
+        # both previously valid approval digests.
+        listener.setblocking(False)
+        with pytest.raises(BlockingIOError):
+            listener.accept()
+
+
+def test_wrong_server_pin_releases_no_wire(exchange, tls_material):
+    origin, _, _, _, _, _, wire, a, outbound = exchange
+    client, server, _, _ = tls_material
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        offer = dict(_offer(listener, origin, wire, tls_material), server_cert="0"*64)
+
+        def observe():
+            listener.settimeout(10)
+            connection, _ = listener.accept()
+            with connection:
+                connection.settimeout(10)
+                with server.wrap_socket(connection, server_side=True) as tls:
+                    return tls.recv(4)
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(observe)
+            with pytest.raises(ValueError, match="certificate pin mismatch"):
+                send_once(a, offer, outbound_approval=outbound, context=client,
+                          approved_digest=prepare_send(offer), timeout=10)
+            assert future.result(timeout=12) == b""
