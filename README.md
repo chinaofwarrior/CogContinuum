@@ -2087,14 +2087,14 @@ claims in one database transaction. It never automatically contacts a model.
    identity. A ready result contains the exact wire and its SHA-256 digest.
    Unresolved claims and already consumed identical inspections block dispatch
    without returning any wire. A consumed claim is not a success receipt.
-   An already consumed disclosure for the same project and exact wire also
-   blocks preparation (`disclosure_already_consumed`).
+   For callers without explicit scoped grants, an already consumed disclosure
+   for the same project and exact wire also blocks preparation (`disclosure_already_consumed`).
 2. Independently inspect the entire wire and confirm the chosen adapter's
    destination, data handling, disclosure authorization and source identity.
    Only then call `propose_local_turn` with the same host-owned project/source,
    the independently approved wire digest and a trusted callable adapter.
-   The host atomically consumes the project/wire digest before calling the
-   adapter; concurrent or restarted hosts cannot consume that digest twice.
+   The host atomically consumes the applicable disclosure before calling the
+   adapter; concurrent or restarted hosts cannot consume the same approval twice.
    The one-message wire is compatible with the existing opt-in local chat
    adapter; its own approval and single-use transport policy remain required.
    The synthetic integration tests use a deterministic callable instead.
@@ -2112,8 +2112,31 @@ transmission cannot undo disclosure; the caller must coordinate the adapter
 and source identity. Consumption records only the project ID and digest, not
 prompt contents or model output. It is not proof of transmission or receipt.
 Stop, adapter errors and a crash after consumption do not restore permission.
-There is deliberately no retry/reset API for the same wire in this reference;
-a changed wire requires fresh independent review. This is a local database
+There is deliberately no retry/reset API. Legacy callers keep the one-use
+project/wire rule; a changed wire requires fresh independent review.
+
+For separately approved repeated inference (including two different models),
+the trusted host may opt into a scoped disclosure. Generate a fresh opaque
+64-hex `authorization_id` (for example, `secrets.token_hex(32)`) for each
+independent approval and compute a `destination_digest` (SHA-256 of a
+host-reviewed canonical destination and model/configuration descriptor;
+never include credentials). Pass both to `prepare_local_turn`. Independently
+review the exact wire, destination, identifier and returned
+`disclosure_digest`, then pass the same values and the separately approved
+`approved_disclosure_digest` to `propose_local_turn` alongside the existing
+approved wire digest and trusted adapter. The grant binds the project,
+source revision, wire, authorization identity and destination digest.
+It is consumed once per project and identity, even if a different wire or
+destination is later presented. The same transaction preserves the legacy
+project/wire marker. Existing consumed markers are never reset, and an
+explicit new grant does not bypass unresolved action claims or consumed
+inspection protection. Each call still requires its own transport approval.
+No prompt, response or destination descriptor is stored in the grant table.
+
+These identifiers are host attestations, not authenticated endpoint identities,
+signed credentials or permission for external transmission. Do not derive
+consent from a model response or from merely computing a new digest. This is
+a local database
 contract, not a cryptographic authorization credential, and does not protect
 against deletion or rollback of the trusted database. The host must still
 verify the adapter destination and enforce its transport policy. This reference
