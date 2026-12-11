@@ -90,6 +90,10 @@ class FederationLedger:
                 channel TEXT PRIMARY KEY, peer_key TEXT NOT NULL, peer TEXT NOT NULL,
                 project TEXT NOT NULL, core_path TEXT NOT NULL, direction TEXT NOT NULL,
                 revoked INTEGER NOT NULL DEFAULT 0 CHECK(revoked IN (0,1)))""")
+            if "core_path" not in {row[1] for row in c.execute("PRAGMA table_info(grants)")}:
+                # Prior reference ledgers did not bind grants to a database.
+                # Never infer new authority from a legacy project UUID.
+                raise ValueError("Legacy unbound federation ledger; preserve it and provision fresh channels")
             c.execute("""CREATE TABLE IF NOT EXISTS events (
                 channel TEXT NOT NULL REFERENCES grants(channel),
                 sequence INTEGER NOT NULL, event_id TEXT NOT NULL UNIQUE,

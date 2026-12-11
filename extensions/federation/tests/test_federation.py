@@ -328,3 +328,23 @@ def test_signed_evidence_revision_conflict_and_structural_replay(nodes, fmt):
     for private in (quote, "Synthetic private quotation", "synthetic://signed-manual",
                     "Synthetic unrelated asset", "Synthetic unselected asset"):
         assert private not in compiled and private not in json.dumps(report)
+
+
+def test_legacy_grants_are_never_silently_reauthorized(tmp_path):
+    key = new_key()
+    path = tmp_path / "legacy-ledger.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("""CREATE TABLE node (id INTEGER PRIMARY KEY, subject TEXT NOT NULL)""")
+        conn.execute("INSERT INTO node VALUES (1,?)", (subject_id(public_hex(key)),))
+        conn.execute("""CREATE TABLE grants (
+            channel TEXT PRIMARY KEY, peer_key TEXT NOT NULL, peer TEXT NOT NULL,
+            project TEXT NOT NULL, direction TEXT NOT NULL, revoked INTEGER NOT NULL)""")
+        peer = public_hex(new_key())
+        conn.execute("INSERT INTO grants VALUES (?,?,?,?,?,0)",
+                     ("a"*64, peer, subject_id(peer), "legacy-project", "send"))
+        original = conn.execute("SELECT * FROM grants").fetchall()
+    with pytest.raises(ValueError, match="Legacy unbound"):
+        FederationLedger(path, public_hex(key))
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("SELECT * FROM grants").fetchall() == original
+        assert "core_path" not in {row[1] for row in conn.execute("PRAGMA table_info(grants)")}

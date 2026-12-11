@@ -65,7 +65,11 @@ same project UUID is not authorized. Local paths appear only in trusted host
 reviews and private ledger/approval state, never on the signed wire. File
 location binding is not tamper-proof storage identity or rollback protection;
 database moves, replacements and restores require trusted operator
-reconciliation. The file transport
+reconciliation. Earlier reference ledgers without a core-file binding are
+rejected rather than silently granting authority. Preserve their private
+event history offline; explicitly provision a fresh ledger and fresh channel
+IDs under the new local scope. Do not reuse old channels or delete their
+history to bypass the boundary. The file transport
 is manual; use a secure authorized channel, never public GitHub issues.
 
 Import uses the original atomic Passport transaction. The federation journal
