@@ -115,7 +115,11 @@ Use the `transport` API from an already trusted host:
    `listen(1)`, and invokes `receive_once` with `server_tls` and its approved
    digest. A trusted host must close the listening socket after the attempt.
 3. Sender independently approves `prepare_send(offer)`, then invokes
-   `send_once` using `client_tls` and the exact original wire. TLS validates
+   `send_once` with the source `FederationLedger`, the original outbound
+   approval and `client_tls`. The transport obtains the exact wire from the
+   durable outbox via `read_outbound`, which rechecks the active local scoped
+   grant and original event approval before opening the socket. Caller-held
+   bytes cannot bypass this gate. TLS validates
    both certificate chains and pins; the client checks the IP SAN. The
    receiver verifies the signed event and the exact wire digest before
    atomically publishing a complete new quarantine file. The sender receives
@@ -125,8 +129,11 @@ Use the `transport` API from an already trusted host:
    `receive` / `prepare_apply` / `apply` sequence. No transport acknowledgement
    can replace those approvals. Revoked grants cannot import a received file.
 
-Both transfer functions take bounded deadlines, accept a single event and
-never retry automatically. An interrupted acknowledgement may leave a
+Both transfer functions take bounded network deadlines, accept a single event
+and never retry automatically. The outbound read is the local release decision:
+revocation blocks later reads, not already admitted in-flight transmissions
+or copies of bytes that the trusted operator previously obtained. This is
+not remote revocation propagation. An interrupted acknowledgement may leave a
 published file; reconcile explicitly rather than issuing another event.
 Certificate revocation/renewal and mapping certificate pins to operator
 identity remain trusted operator responsibilities. CI exercises a real TLS
