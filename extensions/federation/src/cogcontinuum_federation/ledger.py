@@ -5,6 +5,7 @@ fresh explicitly reviewed channel to reauthorize. No automatic transport.
 The core Passport validator and importer remain authoritative.
 """
 from contextlib import contextmanager
+from pathlib import Path
 import re
 import sqlite3
 
@@ -30,6 +31,25 @@ def _validate_bundle(bundle):
     bundle = snapshot_bundle(bundle)
     validate_passport(bundle)
     return bundle
+
+
+def _core_path(store, ledger_path):
+    """Bind a grant to the actual main file of the trusted core connection.
+
+    This is a local file-location boundary, not rollback-resistant identity.
+    Moving, replacing or restoring databases requires owner reconciliation.
+    """
+    conn = store.db.conn
+    if conn.in_transaction:
+        raise ValueError("Core operation requires its own transaction")
+    main = next((row[2] for row in conn.execute("PRAGMA database_list")
+                 if row[1] == "main"), None)
+    if not main:
+        raise ValueError("Federation requires a file-backed core database")
+    path = Path(main).resolve(strict=True)
+    if path.samefile(ledger_path):
+        raise ValueError("Federation ledger must be separate from core database")
+    return str(path)
 
 
 @contextmanager
@@ -58,7 +78,7 @@ class FederationLedger:
     This database contains disclosed Passport bodies; never publish it.
     """
     def __init__(self, path, local_public_key):
-        self.path = str(path)
+        self.path = str(Path(path).resolve())
         self.subject = subject_id(local_public_key)
         self._local_public_key = local_public_key
         with _transaction(self.path) as c:
@@ -68,7 +88,7 @@ class FederationLedger:
                 raise ValueError("Federation ledger identity mismatch")
             c.execute("""CREATE TABLE IF NOT EXISTS grants (
                 channel TEXT PRIMARY KEY, peer_key TEXT NOT NULL, peer TEXT NOT NULL,
-                project TEXT NOT NULL, direction TEXT NOT NULL,
+                project TEXT NOT NULL, core_path TEXT NOT NULL, direction TEXT NOT NULL,
                 revoked INTEGER NOT NULL DEFAULT 0 CHECK(revoked IN (0,1)))""")
             c.execute("""CREATE TABLE IF NOT EXISTS events (
                 channel TEXT NOT NULL REFERENCES grants(channel),
@@ -77,8 +97,9 @@ class FederationLedger:
                 applied INTEGER NOT NULL DEFAULT 0 CHECK(applied IN (0,1)),
                 PRIMARY KEY(channel,sequence))""")
 
-    def authorize(self, *, channel, peer_key, project, direction):
-        """Trusted operator explicitly pins a verified peer and local project."""
+    def authorize(self, store, *, channel, peer_key, project, direction):
+        """Trusted operator explicitly pins a peer, core file and local project."""
+        from memory_server.cognitive_continuity import _require_project
         channel = hex_value(channel)
         peer = subject_id(peer_key)
         project = _project(project)
@@ -88,8 +109,16 @@ class FederationLedger:
         with _transaction(self.path) as c:
             if c.execute("SELECT 1 FROM grants WHERE channel=?", (channel,)).fetchone():
                 raise ValueError("Channel already provisioned; never reuse or reopen")
-            c.execute("INSERT INTO grants(channel,peer_key,peer,project,direction) VALUES (?,?,?,?,?)",
-                      (channel, peer_key, peer, project, direction))
+            core_path = _core_path(store, self.path)
+            _require_project(store.db.conn, project)
+            c.execute("INSERT INTO grants(channel,peer_key,peer,project,core_path,direction) VALUES (?,?,?,?,?,?)",
+                      (channel, peer_key, peer, project, core_path, direction))
+
+    def _require_store(self, store, grant):
+        from memory_server.cognitive_continuity import _require_project
+        if _core_path(store, self.path) != grant["core_path"]:
+            raise ValueError("Store is not the bound core database")
+        _require_project(store.db.conn, grant["project"])
 
     def revoke(self, channel):
         """Local revocation is durable; cannot recall already released bytes."""
@@ -116,30 +145,35 @@ class FederationLedger:
     def _approval(action, grant, event_id):
         return digest(["cogcontinuum/federation/host-approval/1", action,
                        grant["channel"], grant["direction"], grant["peer"],
-                       grant["project"], event_id])
+                       grant["project"], grant["core_path"], event_id])
 
-    def _outbound(self, c, channel, bundle):
+    def _outbound(self, c, store, channel, selection):
+        from memory_server.cognitive_continuity import passport
         g = self._grant(c, channel, "send")
+        self._require_store(store, g)
+        # Source scope is enforced at export, not merely attached as metadata.
+        bundle = passport(store, g["project"], **selection)
         seq, parent = self._head(c, channel)
         p = make_payload(self.subject, g["peer"], channel, seq, parent, bundle)
         event_id = digest(p)
         return g, p, event_id
 
-    def prepare_send(self, channel, bundle):
-        """Review the exact bundle, local source, recipient and causal head."""
-        bundle = _validate_bundle(bundle)
+    def prepare_send(self, store, channel, *, asset_ids, **selection):
+        """Review an exact scoped core export, recipient and causal head."""
         with _transaction(self.path) as c:
-            g, p, identity = self._outbound(c, channel, bundle)
-            return {"project": g["project"], "recipient": g["peer"], "payload": p,
+            g, p, identity = self._outbound(c, store, channel,
+                                            {"asset_ids": asset_ids, **selection})
+            return {"project": g["project"], "local_database": g["core_path"],
+                    "recipient": g["peer"], "payload": p,
                     "event_id": identity, "approval": self._approval("send", g, identity)}
 
-    def publish(self, key, channel, bundle, *, approved_digest):
-        """Persist a signed outbox event before returning its transport bytes."""
-        bundle = _validate_bundle(bundle)
+    def publish(self, key, store, channel, *, approved_digest, asset_ids, **selection):
+        """Re-export exact selection; sign only the independently approved snapshot."""
         if subject_id(public_hex(key)) != self.subject:
             raise ValueError("Local signing key mismatch")
         with _transaction(self.path) as c:
-            g, p, identity = self._outbound(c, channel, bundle)
+            g, p, identity = self._outbound(c, store, channel,
+                                            {"asset_ids": asset_ids, **selection})
             approval = self._approval("send", g, identity)
             if hex_value(approved_digest) != approval:
                 raise ValueError("Stale or unapproved outbound event")
@@ -183,7 +217,7 @@ class FederationLedger:
         """Authenticate the origin; return exact local import scope for review."""
         with _transaction(self.path) as c:
             g, env = self._incoming(c, raw)
-            return {"project": g["project"], "event": env,
+            return {"project": g["project"], "local_database": g["core_path"], "event": env,
                     "approval": self._approval("receive", g, env["event_id"])}
 
     def receive(self, raw, *, approved_digest):
@@ -225,10 +259,11 @@ class FederationLedger:
             raise ValueError("Earlier event remains unapplied")
         return g, row, p
 
-    def prepare_apply(self, channel, event_id):
+    def prepare_apply(self, store, channel, event_id):
         with _transaction(self.path) as c:
             g, row, p = self._pending(c, channel, event_id)
-            return {"project": g["project"], "bundle": p["bundle"],
+            self._require_store(store, g)
+            return {"project": g["project"], "local_database": g["core_path"], "bundle": p["bundle"],
                     "event_id": event_id, "already_applied": bool(row["applied"]),
                     "approval": self._approval("apply", g, event_id)}
 
@@ -238,12 +273,14 @@ class FederationLedger:
         Two separate databases are intentionally NOT described as one atomic
         transaction. A crash after core commit leaves a pending event; explicit
         replay uses idempotent Passport import. No external effects or automatic
-        retry. The host must bind store to the authorized local database.
+        retry. The grant pins the authorized core file and project; the host
+        must protect those files and their coordinated backups.
         """
         from memory_server.cognitive_continuity import import_passport
 
         with _transaction(self.path) as c:
             g, row, p = self._pending(c, channel, event_id)
+            self._require_store(store, g)
             if hex_value(approved_digest) != self._approval("apply", g, event_id):
                 raise ValueError("Unapproved core import")
             if row["applied"]:

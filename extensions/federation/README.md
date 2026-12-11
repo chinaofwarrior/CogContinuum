@@ -30,28 +30,42 @@ automatically. No transport, external-model client or public listener is started
 - `ledger.py`: explicit directional scoped membership, permanent local
   revocation, prepared host-approved send/receive/apply, durable outbox and
   inbox. A channel ID is a fresh random 32-byte hex value provisioned
-  independently by the trusted hosts. Send and receive grants map it to
-  their respective local project IDs. A revoked channel cannot be reopened.
+  independently by the trusted hosts. Send and receive grants bind it to
+  their respective actual local core database files and project IDs.
+  A revoked channel cannot be reopened.
   Gaps and conflicting same-sequence events fail closed.
 - `ownership.py`: separate single-authority coordinator for durable
   commitment admission and fenced explicit ownership handoff. Not consensus,
   automatic failover, external tool execution or external fencing.
 
 Review the exact Passport selection and all revisions/evidence, intended
-recipient, current causal head and local project. The trusted sender obtains
-a bundle using the existing core `passport()`, then calls
-`prepare_send(channel, bundle)`. Only after independent explicit approval of
-that exact review may the host call `publish(key, channel, bundle,
-approved_digest=...)`. Persist/transfer only the returned wire through a
+recipient, current causal head and local project. The trusted operator calls
+`authorize(store, channel=..., peer_key=..., project=..., direction=...)`.
+The trusted sender calls `prepare_send(store, channel, asset_ids=[...])`
+with the existing Passport's explicit evidence/receipt/location/snapshot
+selection options as needed. The existing core `passport()` is invoked on
+the bound source project. Only after independent explicit approval of that
+exact review may the host call `publish(key, store, channel, asset_ids=[...],
+approved_digest=...)` with the same selection. The current core export and
+causal head must match that approval exactly; arbitrary caller-provided
+Passport bodies cannot bypass the scoped export. Historical snapshot bundles retain
+the core's explicit caller-supplied semantics; each detached snapshot needs
+its own disclosure review and is not proof that it originated in the bound
+project. Persist/transfer only the returned wire through a
 separately authorized secure channel. Do not transfer private keys or unreviewed
 bundles. The receiver calls `prepare_receive(raw)`, reviews the authenticated
 event and target project, independently authorizes `receive(raw,
-approved_digest=...)`, then separately reviews `prepare_apply(channel,
+approved_digest=...)`, then separately reviews `prepare_apply(store, channel,
 event_id)` and calls `apply(store, channel, event_id, approved_digest=...)`.
 Approval digest calculation alone is not consent; these are trusted local
 host APIs, deliberately not MCP tools. Use separate private OS accounts,
-directories, ledger files and core stores. The caller is responsible for
-selecting the authorized actual core DB and local project. The file transport
+directories, ledger files and core stores. The actual SQLite main file path
+and project must match the provisioned local grant. A different file with the
+same project UUID is not authorized. Local paths appear only in trusted host
+reviews and private ledger/approval state, never on the signed wire. File
+location binding is not tamper-proof storage identity or rollback protection;
+database moves, replacements and restores require trusted operator
+reconciliation. The file transport
 is manual; use a secure authorized channel, never public GitHub issues.
 
 Import uses the original atomic Passport transaction. The federation journal
