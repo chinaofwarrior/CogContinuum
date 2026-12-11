@@ -1563,3 +1563,143 @@ def test_pinned_holdout_rejects_overlap_and_dispatches_only_frozen_evaluation(mi
     for private in (approved, "PRIVATE_QUESTION", "Synthetic private prose",
                     "dev-1", "test-1", current[2]):
         assert private not in serialized
+
+
+@pytest.mark.parametrize("is_holdout", [False, True])
+def test_durable_replay_disclosure_preflight_restart_and_destination(migrated, is_holdout):
+    from copy import deepcopy
+    from memory_server.cognitive_replay import (
+        BehaviorCase, pin_behavior_plan, prepare_behavior_pair, run_pinned_behavior,
+        pin_behavior_holdout, run_pinned_holdout, prepare_replay_disclosure,
+    )
+    from memory_server.context_compiler import compile_context
+
+    store, project, rule, _, current, conflict = migrated
+    compiled = compile_context(store, project, "target")
+
+    def plan(key, question):
+        case = BehaviorCase(key, "application", "A", "apply", (current,),
+                            offered_choices=("A", "B"))
+        pair = prepare_behavior_pair(
+            case, question, (("A", "Corrected"), ("B", "Old")),
+            ReplayCase(key, "target", (rule,), (current,), (conflict,)),
+            compiled, expected_context_digest=compiled["digest"])
+        pins = {key: {arm: pair[arm]["digest"] for arm in ("baseline", "inherited")}}
+        return dict(cases=[case], approved_request_digests=pins,
+                    prepared_pairs={key: pair},
+                    expected_plan_digest=pin_behavior_plan([case], pins))
+
+    dev = plan("dev", "Development question?")
+    test = plan("test", "Holdout question?")
+    pin = pin_behavior_holdout(dev, test) if is_holdout else test["expected_plan_digest"]
+    authority = dict(authorized_project_id=project, current_source_revision="a"*40,
+                     authorization_id="1"*64, destination_digest="2"*64)
+    disclosure = dict(authority, approved_disclosure_digest=prepare_replay_disclosure(
+        pin, holdout=is_holdout, **authority))
+    calls = []
+
+    def run(db, grant, target=test):
+        def adapter(wire):
+            calls.append(wire)
+            raise RuntimeError("synthetic private adapter failure")
+        if is_holdout:
+            return run_pinned_holdout(dev, target, expected_holdout_digest=pin,
+                                      execute=adapter, store=db, disclosure=grant)
+        return run_pinned_behavior(**target, execute=adapter, store=db, disclosure=grant)
+
+    tampered = deepcopy(test)
+    tampered["prepared_pairs"]["test"]["inherited"]["serialized_messages"] += " "
+    with pytest.raises(ValueError, match="failed preflight"):
+        run(store, disclosure, tampered)
+    for altered in (dict(disclosure, destination_digest="3"*64),
+                    dict(disclosure, current_source_revision="b"*40),
+                    dict(disclosure, authorized_project_id="absent"),
+                    dict(disclosure, approved_disclosure_digest="0"*64)):
+        with pytest.raises(ValueError):
+            run(store, altered)
+    assert calls == []
+    report = run(store, disclosure)
+    assert report["disclosure"] == "local_batch_grant_consumed"
+    assert report["adapter_calls"] == {
+        arm: {"returned": 0, "adapter_failed": 1} for arm in ("baseline", "inherited")}
+    assert calls == [test["prepared_pairs"]["test"][arm]["serialized_messages"]
+                     for arm in ("baseline", "inherited")]
+    reopened = MemoryDB(store.db.db_path)
+    try:
+        with pytest.raises(ValueError, match="already consumed"):
+            run(CognitiveStore(reopened), disclosure)
+        assert len(calls) == 2
+        rows = reopened.conn.execute("SELECT * FROM cognitive_host_disclosure_grants").fetchall()
+        assert [dict(row) for row in rows] == [{
+            "project_id": project, "authorization_id": authority["authorization_id"],
+            "disclosure_digest": disclosure["approved_disclosure_digest"]}]
+    finally:
+        reopened.close()
+    # A new independently reviewed destination can receive the same frozen plan.
+    fresh = dict(authority, authorization_id="4"*64, destination_digest="5"*64)
+    run(store, dict(fresh, approved_disclosure_digest=prepare_replay_disclosure(
+        pin, holdout=is_holdout, **fresh)))
+    assert len(calls) == 4
+    assert disclosure["approved_disclosure_digest"] not in json.dumps(report)
+
+
+def test_replay_batch_ledger_is_atomic_and_shared_with_host(migrated):
+    import sqlite3
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from memory_server.cognitive_replay import (
+        BehaviorCase, pin_behavior_plan, prepare_behavior_pair, run_pinned_behavior,
+        prepare_replay_disclosure,
+    )
+    from memory_server.context_compiler import compile_context
+    from memory_server.disclosure import _disclosure_status, _grant_scope
+
+    store, project, rule, _, current, conflict = migrated
+    compiled = compile_context(store, project, "target")
+    case = BehaviorCase("test", "application", "A", "apply", (current,),
+                        offered_choices=("A", "B"))
+    pair = prepare_behavior_pair(case, "Which claim?",
+        (("A", "Corrected"), ("B", "Old")),
+        ReplayCase("test", "target", (rule,), (current,), (conflict,)),
+        compiled, expected_context_digest=compiled["digest"])
+    pins = {"test": {arm: pair[arm]["digest"] for arm in ("baseline", "inherited")}}
+    pin = pin_behavior_plan([case], pins)
+    authority = dict(authorized_project_id=project, current_source_revision="a"*40,
+                     authorization_id="1"*64, destination_digest="2"*64)
+    grant = dict(authority, approved_disclosure_digest=prepare_replay_disclosure(pin, **authority))
+    calls = []
+
+    def run():
+        return run_pinned_behavior([case], pins, {"test": pair},
+            expected_plan_digest=pin, execute=calls.append, store=store, disclosure=grant)
+
+    # Set up the same tables as the local host and force the second write to fail.
+    scope = _grant_scope(authority["authorization_id"], authority["destination_digest"])
+    with store.db.conn:
+        store.db.conn.execute("BEGIN IMMEDIATE")
+        assert not _disclosure_status(store.db.conn, project, pin, scope)
+        store.db.conn.execute("""CREATE TRIGGER reject_replay_marker BEFORE INSERT
+            ON cognitive_host_disclosures
+            BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END""")
+    with pytest.raises(sqlite3.IntegrityError):
+        run()
+    assert calls == []
+    assert not store.db.conn.in_transaction
+    with store.db.conn:
+        store.db.conn.execute("DROP TRIGGER reject_replay_marker")
+    barrier = Barrier(2, timeout=10)
+
+    def compete(_):
+        barrier.wait()
+        try:
+            return run()["disclosure"]
+        except ValueError:
+            return "blocked"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(compete, range(2))) == ["blocked", "local_batch_grant_consumed"]
+    assert len(calls) == 2
+    # The local host uses this same identity check even for a different wire.
+    with store.db.conn:
+        store.db.conn.execute("BEGIN IMMEDIATE")
+        assert _disclosure_status(store.db.conn, project, "f"*64, scope)
