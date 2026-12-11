@@ -5,7 +5,7 @@ The base Core and Full deployments must remain usable without any extension.
 
 | Package | Responsibility | Status |
 | --- | --- | --- |
-| [federation](federation/README.md) | Signed subject identities, scoped membership, causal inbox/outbox, explicit Passport application, local fenced commitment admission | Initial local reference |
+| [federation](federation/README.md) | Signed subject identities, scoped membership, causal inbox/outbox, explicit Passport application, private one-shot mTLS file transport, local fenced commitment admission | Initial local reference |
 | [economy](economy/README.md) | Finite host-reviewed PoCC test point budgets and atomic settlement | Reference simulation; no currency or authenticated proof |
 | [network_eval](network_eval/README.md) | Signed synthetic joint cognition and matched single/network experiments using existing replay | Local synthetic reference; no external-model evidence |
 
