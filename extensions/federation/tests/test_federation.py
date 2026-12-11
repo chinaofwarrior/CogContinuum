@@ -2,6 +2,8 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
 import sqlite3
+import os
+import stat
 import hashlib
 import json
 
@@ -343,8 +345,64 @@ def test_legacy_grants_are_never_silently_reauthorized(tmp_path):
         conn.execute("INSERT INTO grants VALUES (?,?,?,?,?,0)",
                      ("a"*64, peer, subject_id(peer), "legacy-project", "send"))
         original = conn.execute("SELECT * FROM grants").fetchall()
+    if os.name == "posix":
+        path.chmod(0o600)
     with pytest.raises(ValueError, match="Legacy unbound"):
         FederationLedger(path, public_hex(key))
     with sqlite3.connect(path) as conn:
         assert conn.execute("SELECT * FROM grants").fetchall() == original
         assert "core_path" not in {row[1] for row in conn.execute("PRAGMA table_info(grants)")}
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes, not Windows ACLs")
+@pytest.mark.parametrize("kind", ["federation", "coordinator"])
+def test_private_database_creation_and_reopen(kind, tmp_path):
+    path = tmp_path / "private.db"
+    key = public_hex(new_key())
+
+    def open_db():
+        if kind == "federation":
+            return FederationLedger(path, key)
+        return CommitmentCoordinator(path)
+
+    # Even a permissive process umask must not expose a newly created ledger.
+    previous = os.umask(0)
+    try:
+        db = open_db()
+    finally:
+        os.umask(previous)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    if kind == "coordinator":
+        db.initialize("task", "a"*64)
+    original = path.read_bytes()
+
+    # Never silently chmod or migrate an existing broad-permission database.
+    path.chmod(0o644)
+    with pytest.raises(ValueError, match="Private regular ledger file"):
+        open_db()
+    assert path.read_bytes() == original
+    assert stat.S_IMODE(path.stat().st_mode) == 0o644
+
+    # Explicit operator repair preserves the existing durable identity/state.
+    path.chmod(0o600)
+    reopened = open_db()
+    if kind == "coordinator":
+        assert reopened.handoff("task", expected_owner="a"*64,
+                                expected_epoch=1, successor="b"*64) == 2
+    else:
+        assert reopened.subject == db.subject
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes, not Windows ACLs")
+def test_existing_ledger_permission_drift_blocks_later_transactions(nodes):
+    ka, _, a, _, sa, _, p, _, _, channel = nodes
+    put(sa, p)
+    first, raw = send(ka, a, sa, channel, asset_ids=["method"])
+    path = Path(a.path)
+    path.chmod(0o640)
+    with pytest.raises(ValueError, match="Private regular ledger file"):
+        a.read_outbound(channel, first["event_id"], approved_digest=first["approval"])
+    with pytest.raises(ValueError, match="Private regular ledger file"):
+        a.revoke(channel)
+    path.chmod(0o600)
+    assert a.read_outbound(channel, first["event_id"], approved_digest=first["approval"]) == raw
