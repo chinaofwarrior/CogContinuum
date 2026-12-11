@@ -112,6 +112,12 @@ def test_tampering_unknown_peer_wrong_recipient_and_approval(nodes):
     changed["event_id"] = digest(changed["payload"])
     with pytest.raises(ValueError):
         b.prepare_receive(canonical(changed))
+    # A pinned, authorized sender can sign a malformed Passport body.
+    # Its valid event signature must still not bypass the core validator.
+    malformed = make_payload(a.subject, b.subject, channel, 1, None,
+                             changed["payload"]["bundle"])
+    with pytest.raises(ValueError):
+        b.prepare_receive(seal(ka, malformed))
     with pytest.raises(ValueError, match="Pinned origin"):
         verify(raw, public_hex(kb))
     unknown = make_payload(subject_id(public_hex(ka)), b.subject, "b"*64, 1, None, bundle)
@@ -313,7 +319,8 @@ def test_signed_evidence_revision_conflict_and_structural_replay(nodes, fmt):
     unresolved = (aid, omitted_ref, "unresolved", None, None, None)
     conflict = ("target_revised", ref(old), identity(challenge), identity(old), identity(current))
     case = ReplayCase("signed-exchange", "target", (aid,), (identity(current),), (conflict,),
-                      output_format=fmt, evidence=(registered, unresolved))
+                      output_format=fmt, evidence=(registered, unresolved,
+                      (identity(current), "synthetic-ref", "unresolved", None, None, None)))
     report = evaluate_replay(sb, q, [case])
     assert report["scope"] == "local_structural_compiler_only"
     assert report["passed"] == 1 and report["failed"] == 0, report

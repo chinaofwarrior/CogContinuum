@@ -48,7 +48,10 @@ the bound source project. Only after independent explicit approval of that
 exact review may the host call `publish(key, store, channel, asset_ids=[...],
 approved_digest=...)` with the same selection. The current core export and
 causal head must match that approval exactly; arbitrary caller-provided
-Passport bodies cannot bypass the scoped export. Persist/transfer only the returned wire through a
+Passport bodies cannot bypass the scoped export. Historical snapshot bundles retain
+the core's explicit caller-supplied semantics; each detached snapshot needs
+its own disclosure review and is not proof that it originated in the bound
+project. Persist/transfer only the returned wire through a
 separately authorized secure channel. Do not transfer private keys or unreviewed
 bundles. The receiver calls `prepare_receive(raw)`, reviews the authenticated
 event and target project, independently authorizes `receive(raw,
