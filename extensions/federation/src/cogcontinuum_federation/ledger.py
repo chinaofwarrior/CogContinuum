@@ -305,7 +305,28 @@ class FederationLedger:
             self._require_store(store, g)
             return {"project": g["project"], "local_database": g["core_path"], "bundle": p["bundle"],
                     "event_id": event_id, "already_applied": bool(row["applied"]),
-                    "approval": self._approval("apply", g, event_id)}
+                    "approval": self._approval("apply", g, event_id),
+                    "preview_approval": self._approval("preview_apply", g, event_id)}
+
+    def preview_apply(self, store, channel, event_id, *, approved_digest):
+        """Explicitly rehearse the current destination import without admitting it.
+
+        A preview is local, does not modify the durable inbox state and cannot
+        authorize the eventual apply. A conflict remains pending for review.
+        """
+        from memory_server.cognitive_continuity import preview_passport_import
+
+        with _transaction(self.path) as c:
+            g, row, p = self._pending(c, channel, event_id)
+            self._require_store(store, g)
+            if hex_value(approved_digest) != self._approval("preview_apply", g, event_id):
+                raise ValueError("Unapproved import preview")
+            if row["applied"]:
+                raise ValueError("Event already applied")
+            bundle = p["bundle"]
+            result = preview_passport_import(store, g["project"], bundle,
+                                             expected_digest=bundle["digest"])
+            return {"event_id": event_id, **result}
 
     def apply(self, store, channel, event_id, *, approved_digest):
         """Import through the existing atomic Passport kernel, then journal receipt.

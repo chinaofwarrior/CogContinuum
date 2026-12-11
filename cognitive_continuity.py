@@ -646,6 +646,25 @@ def import_passport(store, project_id, bundle, *, expected_digest):
     bundle digest through a trusted channel. A digest is not a signature
     or proof of consent. This function intentionally is not an MCP tool.
     """
+    return _import_passport(store, project_id, bundle, expected_digest=expected_digest,
+                            preview=False)
+
+
+def preview_passport_import(store, project_id, bundle, *, expected_digest):
+    """Trusted host-only, noncommitting rehearsal of the exact import transaction.
+
+    The host must authorize access to the destination and exact bundle. Runs
+    the same validation and SQL as import, then rolls back even on success.
+    This acquires a write lock and may create temporary SQLite journal data;
+    it is not a read-only database connection or a semantic/consent verdict.
+    A later import must independently validate current destination state.
+    """
+    result = _import_passport(store, project_id, bundle, expected_digest=expected_digest,
+                              preview=True)
+    return {"status": "preview_only", "would_import": result}
+
+
+def _import_passport(store, project_id, bundle, *, expected_digest, preview):
     # Detach from mutable caller data before validation and database writes.
     try:
         snapshot = json.loads(canonical(bundle))
@@ -757,4 +776,9 @@ def import_passport(store, project_id, bundle, *, expected_digest):
         if "historical_snapshots" in snapshot["payload"]:
             summary["historical_snapshots_inserted"] = _archive_historical_snapshots(
                 conn, project_id, snapshot["payload"]["historical_snapshots"])
+        if preview:
+            # Explicit rollback includes any first-use DDL and all archive,
+            # evidence and revision writes. The context manager sees no
+            # transaction to commit; exceptions retain normal rollback.
+            conn.rollback()
     return {**summary, "inserted": inserted, "unchanged": unchanged}

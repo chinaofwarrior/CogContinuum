@@ -81,6 +81,20 @@ journal update fails, the event stays pending. Explicit reconciliation uses
 the existing idempotent import; no claim of cross-database atomicity or
 exactly-once external effects is made. A collision remains pending and
 preserves independent local history. No automatic conflict adjudication.
+Before deciding whether to apply, the receiving trusted host can independently
+approve the `preview_approval` from `prepare_apply` and call
+`preview_apply(store, channel, event_id, approved_digest=...)`.
+This rehearses the same Core Passport import SQL and validation under a write
+transaction, always rolling back the revisions, evidence, archives and first-use
+schema changes. A successful result is labeled `preview_only`, with projected
+counts under `would_import`; it does not set the inbox receipt or grant import
+authority. A conflict raises the existing Core error and stays pending.
+The Core's host-only `preview_passport_import` helper is not an MCP tool.
+Preview uses temporary SQLite journal data and requires a private trusted
+destination. It is not a read-only connection, semantic judgment, or promise
+that future application will succeed: the real import still requires its own
+approval and rechecks the live destination. No data is automatically sent
+back to the source.
 Revocation is enforced by the local journal and cannot recall bytes
 already disclosed or revoke another independently administered node.
 

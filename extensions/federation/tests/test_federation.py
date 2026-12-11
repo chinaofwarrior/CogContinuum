@@ -181,6 +181,12 @@ def test_core_conflict_rolls_back_and_keeps_disagreement(nodes):
     local = put(sb, q, "z-conflict", "Independent local version")
     first, raw = send(ka, a, sa, channel, asset_ids=["a-new", "z-conflict"])
     receive(b, raw)
+    reviewed = b.prepare_apply(sb, channel, first["event_id"])
+    before = list(sb.db.conn.iterdump())
+    with pytest.raises(ValueError, match="revision conflict"):
+        b.preview_apply(sb, channel, first["event_id"], approved_digest=reviewed["preview_approval"])
+    assert list(sb.db.conn.iterdump()) == before
+    assert not sb.db.conn.in_transaction
     with pytest.raises(ValueError, match="revision conflict"):
         apply(b, sb, channel, first["event_id"])
     assert sb.recall_revision(q, ref(new)) is None
@@ -308,7 +314,15 @@ def test_signed_evidence_revision_conflict_and_structural_replay(nodes, fmt):
     assert b"Synthetic private quotation" not in raw
     assert b"Synthetic unselected asset" not in raw
     receive(b, raw)
+    reviewed = b.prepare_apply(sb, channel, first["event_id"])
+    before = list(sb.db.conn.iterdump())
+    preview = b.preview_apply(sb, channel, first["event_id"],
+                              approved_digest=reviewed["preview_approval"])
+    assert preview["status"] == "preview_only"
+    assert list(sb.db.conn.iterdump()) == before
+    assert receive(b, raw)["status"] == "pending"
     result = apply(b, sb, channel, first["event_id"])["import"]
+    assert result == preview["would_import"]
     assert result["inserted"] == 4 and result["evidence_inserted"] == 1
     assert sb.recall_revision(q, ref(old))["current"]["digest"] == current["digest"]
     assert sb.recall_revision(other, ref(rule)) is None
@@ -472,3 +486,52 @@ def test_coordinator_relative_path_stays_bound_after_cwd_change(tmp_path, monkey
     with pytest.raises(ValueError, match="Stale"):
         a.commit("task", owner="a"*64, epoch=1, action_id="1"*64,
                  payload_digest="2"*64)
+
+
+def test_import_preview_has_separate_approval_and_no_committed_history(nodes):
+    ka, kb, a, b, sa, sb, p, q, _, channel = nodes
+    old = put(sa, p)
+    first, raw = send(ka, a, sa, channel, asset_ids=["method"])
+    receive(b, raw)
+    identity = first["event_id"]
+    review = b.prepare_apply(sb, channel, identity)
+    before = list(sb.db.conn.iterdump())
+    assert review["approval"] != review["preview_approval"]
+    with pytest.raises(ValueError, match="Unapproved import preview"):
+        b.preview_apply(sb, channel, identity, approved_digest=review["approval"])
+    with pytest.raises(ValueError, match="Unapproved core import"):
+        b.apply(sb, channel, identity, approved_digest=review["preview_approval"])
+    b = FederationLedger(b.path, public_hex(kb))
+    for _ in range(2):
+        result = b.preview_apply(sb, channel, identity, approved_digest=review["preview_approval"])
+        assert result["status"] == "preview_only"
+        assert result["would_import"]["inserted"] == 1
+        assert list(sb.db.conn.iterdump()) == before
+        assert not sb.db.conn.in_transaction
+        assert receive(b, raw)["status"] == "pending"
+    applied = b.apply(sb, channel, identity, approved_digest=review["approval"])
+    assert applied["import"] == result["would_import"]
+    assert sb.recall_revision(q, ref(old)) is not None
+    with pytest.raises(ValueError, match="already applied"):
+        b.preview_apply(sb, channel, identity, approved_digest=review["preview_approval"])
+
+
+def test_preview_does_not_bypass_later_conflict_or_revocation(nodes):
+    ka, _, a, b, sa, sb, p, q, _, channel = nodes
+    remote = put(sa, p)
+    first, raw = send(ka, a, sa, channel, asset_ids=["method"])
+    receive(b, raw)
+    identity = first["event_id"]
+    review = b.prepare_apply(sb, channel, identity)
+    assert b.preview_apply(sb, channel, identity,
+                           approved_digest=review["preview_approval"])["status"] == "preview_only"
+    local = put(sb, q, value="Independent local method")
+    before = list(sb.db.conn.iterdump())
+    with pytest.raises(ValueError, match="revision conflict"):
+        b.apply(sb, channel, identity, approved_digest=review["approval"])
+    assert list(sb.db.conn.iterdump()) == before
+    assert sb.recall_revision(q, ref(local)) is not None
+    assert sb.recall_revision(q, ref(remote)) is None
+    b.revoke(channel)
+    with pytest.raises(ValueError, match="No active"):
+        b.preview_apply(sb, channel, identity, approved_digest=review["preview_approval"])
