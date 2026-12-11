@@ -13,7 +13,7 @@ from cogcontinuum_federation.identity import new_key, private_bytes, load_privat
 from cogcontinuum_federation.ledger import FederationLedger
 from cogcontinuum_federation.protocol import canonical, digest, inspect, make_payload, seal, verify
 from cogcontinuum_federation.ownership import CommitmentCoordinator
-from memory_server.cognitive_continuity import passport
+from memory_server.cognitive_continuity import passport, PassportRevisionConflict
 from memory_server.cognitive_store import CognitiveStore
 from memory_server.db import MemoryDB
 from memory_server.steelprint import MemorySteelprint
@@ -177,18 +177,24 @@ def test_revocation_is_durable_and_stops_pending_import(nodes):
 def test_core_conflict_rolls_back_and_keeps_disagreement(nodes):
     ka, kb, a, b, sa, sb, p, q, _, channel = nodes
     new = put(sa, p, "a-new")
-    put(sa, p, "z-conflict", "Source version")
+    remote = put(sa, p, "z-conflict", "Source version")
     local = put(sb, q, "z-conflict", "Independent local version")
     first, raw = send(ka, a, sa, channel, asset_ids=["a-new", "z-conflict"])
     receive(b, raw)
     reviewed = b.prepare_apply(sb, channel, first["event_id"])
     before = list(sb.db.conn.iterdump())
-    with pytest.raises(ValueError, match="revision conflict"):
+    with pytest.raises(PassportRevisionConflict, match="revision conflict") as preview:
         b.preview_apply(sb, channel, first["event_id"], approved_digest=reviewed["preview_approval"])
     assert list(sb.db.conn.iterdump()) == before
     assert not sb.db.conn.in_transaction
-    with pytest.raises(ValueError, match="revision conflict"):
+    assert preview.value.local_ref == ref(local)
+    assert preview.value.incoming_ref == ref(remote)
+    assert str(preview.value) == "Passport revision conflict"
+    with pytest.raises(PassportRevisionConflict, match="revision conflict") as actual:
         apply(b, sb, channel, first["event_id"])
+    assert actual.value.local_ref == preview.value.local_ref
+    assert actual.value.incoming_ref == preview.value.incoming_ref
+    assert list(sb.db.conn.iterdump()) == before
     assert sb.recall_revision(q, ref(new)) is None
     assert sb.recall_revision(q, ref(local)) is not None
     assert receive(b, raw)["status"] == "pending"
@@ -535,3 +541,33 @@ def test_preview_does_not_bypass_later_conflict_or_revocation(nodes):
     b.revoke(channel)
     with pytest.raises(ValueError, match="No active"):
         b.preview_apply(sb, channel, identity, approved_digest=review["preview_approval"])
+
+
+def test_revision_conflict_reports_divergence_not_current_head(nodes):
+    ka, _, a, b, sa, sb, p, q, other, channel = nodes
+    shared = put(sa, p)
+    first, wire = send(ka, a, sa, channel, asset_ids=["method"])
+    receive(b, wire)
+    apply(b, sb, channel, first["event_id"])
+    remote = put(sa, p, value="Remote second revision", revision=1)
+    local = put(sb, q, value="Local second revision", revision=1)
+    head = put(sb, q, value="Local third revision", revision=2)
+    put(sb, other, value="Unrelated project")
+    second, wire = send(ka, a, sa, channel, asset_ids=["method"])
+    receive(b, wire)
+    review = b.prepare_apply(sb, channel, second["event_id"])
+    before = list(sb.db.conn.iterdump())
+    with pytest.raises(PassportRevisionConflict) as error:
+        b.preview_apply(sb, channel, second["event_id"],
+                        approved_digest=review["preview_approval"])
+    assert error.value.local_ref == ref(local)
+    assert error.value.incoming_ref == ref(remote)
+    assert error.value.local_ref != ref(head)
+    recalled = sb.recall_revision(q, error.value.local_ref)
+    assert recalled["current"]["digest"] == head["digest"]
+    assert sb.recall_revision(q, ref(shared)) is not None
+    assert sb.recall_revision(q, error.value.incoming_ref) is None
+    assert sb.recall_revision(other, error.value.local_ref) is None
+    assert list(sb.db.conn.iterdump()) == before
+    assert not sb.db.conn.in_transaction
+    assert receive(b, wire)["status"] == "pending"

@@ -650,6 +650,20 @@ def import_passport(store, project_id, bundle, *, expected_digest):
                             preview=False)
 
 
+class PassportRevisionConflict(ValueError):
+    """A verified incoming revision collides with a verified local revision.
+
+    References are for the authorized destination host's local review only.
+    They do not establish which revision is true or authorize disclosure,
+    overwrite, or automatic conflict resolution. Keep the exception message
+    free of project-specific identifiers and content.
+    """
+    def __init__(self, asset_id, revision, local_digest, incoming_digest):
+        super().__init__("Passport revision conflict")
+        self.local_ref = f"cognitive:{asset_id}@{revision}:{local_digest}"
+        self.incoming_ref = f"cognitive:{asset_id}@{revision}:{incoming_digest}"
+
+
 def preview_passport_import(store, project_id, bundle, *, expected_digest):
     """Trusted host-only, noncommitting rehearsal of the exact import transaction.
 
@@ -692,7 +706,7 @@ def _import_passport(store, project_id, bundle, *, expected_digest, preview):
             ).fetchone()
             if row is not None:
                 if row["payload"] != payload or row["digest"] != a["digest"]:
-                    raise ValueError("Passport revision conflict")
+                    raise PassportRevisionConflict(key, rev, row["digest"], a["digest"])
                 unchanged += 1
                 continue
             current = conn.execute(
