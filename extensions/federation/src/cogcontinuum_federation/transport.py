@@ -1,0 +1,229 @@
+"""Optional single-event, mutually authenticated private-network transfer.
+
+No automatic discovery, background listener, provider call, core mutation,
+or retry. Operators provision TLS certificates and approve exact offers.
+Receiving an encrypted file is not authorization to import its cognition.
+"""
+import hashlib
+import hmac
+import ipaddress
+import os
+from pathlib import Path
+import socket
+import ssl
+import struct
+from time import monotonic
+
+from .identity import hex_value
+from .protocol import MAX_WIRE_BYTES, canonical, decode, digest, verify
+
+SCHEMA = "cogcontinuum/federation/transfer-offer/1"
+_FIELDS = {"schema", "host", "port", "server_cert", "client_cert",
+           "origin_key", "recipient", "channel", "event_id", "wire_sha256"}
+_NETWORKS = tuple(ipaddress.IPv4Network(n) for n in
+                  ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+_ACK = b"CC-ACK/1\0"
+
+
+def _host(value):
+    if type(value) is not str:
+        raise ValueError("Numeric private IPv4 endpoint required")
+    try:
+        address = ipaddress.IPv4Address(value)
+    except ipaddress.AddressValueError as exc:
+        raise ValueError("Numeric private IPv4 endpoint required") from exc
+    if str(address) != value or not any(address in network for network in _NETWORKS):
+        raise ValueError("Public or noncanonical endpoint refused")
+    return value
+
+
+def _offer(value):
+    value = decode(canonical(value))
+    if type(value) is not dict or set(value) != _FIELDS or value["schema"] != SCHEMA:
+        raise ValueError("Invalid transfer offer")
+    _host(value["host"])
+    if type(value["port"]) is not int or not 1 <= value["port"] <= 65535:
+        raise ValueError("Invalid transfer port")
+    for field in ("server_cert", "client_cert", "origin_key", "recipient",
+                  "channel", "event_id", "wire_sha256"):
+        hex_value(value[field])
+    return value
+
+
+def make_offer(raw, *, origin_key, host, port, server_cert, client_cert):
+    """Review the exact already-approved signed wire and pinned peer certificates."""
+    env = verify(raw, origin_key)
+    p = env["payload"]
+    return _offer(dict(schema=SCHEMA, host=host, port=port,
+                       server_cert=server_cert, client_cert=client_cert,
+                       origin_key=origin_key, recipient=p["recipient"],
+                       channel=p["channel"], event_id=env["event_id"],
+                       wire_sha256=hashlib.sha256(raw).hexdigest()))
+
+
+def _wire(raw, offer):
+    env = verify(raw, offer["origin_key"])
+    p = env["payload"]
+    if (env["event_id"] != offer["event_id"] or p["recipient"] != offer["recipient"]
+            or p["channel"] != offer["channel"]
+            or hashlib.sha256(raw).hexdigest() != offer["wire_sha256"]):
+        raise ValueError("Wire differs from the exact transfer offer")
+    return env
+
+
+def _output(path):
+    path = Path(path)
+    if path.name in ("", ".", ".."):
+        raise ValueError("New quarantine file required")
+    output = path.parent.resolve(strict=True) / path.name
+    if os.path.lexists(output):
+        raise ValueError("Quarantine file already exists")
+    return output
+
+
+def prepare_send(offer):
+    """Return a review digest, not consent or peer authentication."""
+    return digest(["cogcontinuum/transport-approval/1", "send", _offer(offer)])
+
+
+def prepare_receive(offer, path):
+    """Bind a separate receiver approval to exact event and private output file."""
+    return digest(["cogcontinuum/transport-approval/1", "receive",
+                   _offer(offer), str(_output(path))])
+
+
+def client_tls(*, ca_file, cert_file, key_file):
+    """Trust only explicitly provisioned CA material; require IP SAN validation."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_verify_locations(cafile=str(ca_file))
+    context.load_cert_chain(str(cert_file), str(key_file))
+    return context
+
+
+def server_tls(*, ca_file, cert_file, key_file):
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.verify_mode = ssl.CERT_REQUIRED
+    context.load_verify_locations(cafile=str(ca_file))
+    context.load_cert_chain(str(cert_file), str(key_file))
+    return context
+
+
+def certificate_digest(pem_file):
+    """Digest of a provisioned single leaf certificate in PEM form."""
+    raw = Path(pem_file).read_bytes()
+    if len(raw) > 65536 or raw.count(b"-----BEGIN CERTIFICATE-----") != 1:
+        raise ValueError("One bounded leaf certificate required")
+    try:
+        der = ssl.PEM_cert_to_DER_cert(raw.decode("ascii"))
+    except (ValueError, UnicodeError) as exc:
+        raise ValueError("Invalid leaf certificate") from exc
+    return hashlib.sha256(der).hexdigest()
+
+
+def _context(context, *, client):
+    protocol = ssl.PROTOCOL_TLS_CLIENT if client else ssl.PROTOCOL_TLS_SERVER
+    if (not isinstance(context, ssl.SSLContext) or context.protocol != protocol
+            or context.verify_mode != ssl.CERT_REQUIRED
+            or context.minimum_version < ssl.TLSVersion.TLSv1_2
+            or (client and not context.check_hostname)):
+        raise ValueError("Explicit mutually authenticated TLS context required")
+
+
+def _deadline(timeout):
+    if type(timeout) is not int or not 1 <= timeout <= 120:
+        raise ValueError("Bounded transfer timeout required")
+    return monotonic() + timeout
+
+
+def _remaining(deadline):
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Transfer deadline exceeded")
+    return remaining
+
+
+def _pin(connection, expected):
+    cert = connection.getpeercert(binary_form=True)
+    if not cert or not hmac.compare_digest(hashlib.sha256(cert).hexdigest(), expected):
+        raise ValueError("TLS peer certificate pin mismatch")
+
+
+def _read(connection, count, deadline):
+    chunks, left = [], count
+    while left:
+        connection.settimeout(_remaining(deadline))
+        data = connection.recv(min(left, 65536))
+        if not data:
+            raise ValueError("Incomplete transfer")
+        chunks.append(data)
+        left -= len(data)
+    return b"".join(chunks)
+
+
+def _write(connection, raw, deadline):
+    connection.settimeout(_remaining(deadline))
+    connection.sendall(raw)
+
+
+def send_once(raw, offer, *, context, approved_digest, timeout=30):
+    """One exact approved transmission; ACK is not a core import receipt."""
+    offer = _offer(offer)
+    if hex_value(approved_digest) != prepare_send(offer):
+        raise ValueError("Unapproved transfer")
+    _context(context, client=True)
+    _wire(raw, offer)
+    deadline = _deadline(timeout)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as connection:
+        connection.settimeout(_remaining(deadline))
+        connection.connect((offer["host"], offer["port"]))
+        connection.settimeout(_remaining(deadline))
+        with context.wrap_socket(connection, server_hostname=offer["host"]) as tls:
+            _pin(tls, offer["server_cert"])
+            _write(tls, struct.pack("!I", len(raw)), deadline)
+            _write(tls, raw, deadline)
+            expected = _ACK + bytes.fromhex(offer["wire_sha256"])
+            if not hmac.compare_digest(_read(tls, len(expected), deadline), expected):
+                raise ValueError("Invalid quarantine acknowledgement")
+    return {"event_id": offer["event_id"], "status": "peer_file_acknowledged"}
+
+
+def receive_once(listener, offer, path, *, context, approved_digest, timeout=30):
+    """Accept one connection on an explicitly bound socket, then return.
+
+    Only the exact approved signed bytes are published to a new local
+    quarantine file. The host must separately review and authorize the
+    existing ledger.receive/apply operations. Never automatically retry.
+    """
+    from memory_server.passport_cli import _write_new
+
+    offer = _offer(offer)
+    output = _output(path)
+    if hex_value(approved_digest) != prepare_receive(offer, output):
+        raise ValueError("Unapproved quarantine transfer")
+    _context(context, client=False)
+    if (not isinstance(listener, socket.socket) or listener.family != socket.AF_INET
+            or listener.getsockname() != (offer["host"], offer["port"])):
+        raise ValueError("Listener differs from the approved private endpoint")
+    deadline = _deadline(timeout)
+    previous_timeout = listener.gettimeout()
+    try:
+        listener.settimeout(_remaining(deadline))
+        connection, _ = listener.accept()
+    finally:
+        listener.settimeout(previous_timeout)
+    with connection:
+        connection.settimeout(_remaining(deadline))
+        with context.wrap_socket(connection, server_side=True) as tls:
+            _pin(tls, offer["client_cert"])
+            size = struct.unpack("!I", _read(tls, 4, deadline))[0]
+            if not 0 < size <= MAX_WIRE_BYTES:
+                raise ValueError("Invalid bounded transfer length")
+            raw = _read(tls, size, deadline)
+            _wire(raw, offer)
+            # Existing core publication helper: stage/fsync, then publish
+            # complete bytes without overwriting an existing path or symlink.
+            _write_new(output, raw)
+            _write(tls, _ACK + bytes.fromhex(offer["wire_sha256"]), deadline)
+    return {"event_id": offer["event_id"], "status": "quarantine_file_published"}

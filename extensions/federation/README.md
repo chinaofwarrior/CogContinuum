@@ -18,7 +18,7 @@ python -m pytest extensions/federation/tests
 The local core supplies the authoritative Passport v1–v5 validator/importer;
 the extension does not require the full vector/MCP stack for these operations.
 Neither root package nor Core/Docker installation acquires this dependency
-automatically. No transport, external-model client or public listener is started.
+automatically. No transport, external-model client or listener starts on import.
 
 ## Local host API and threat boundary
 
@@ -34,6 +34,9 @@ automatically. No transport, external-model client or public listener is started
   their respective actual local core database files and project IDs.
   A revoked channel cannot be reopened.
   Gaps and conflicting same-sequence events fail closed.
+- `transport.py`: opt-in, one-event private IPv4 mTLS transfer with pinned
+  certificates, exact approved offer, bounded framing and a quarantine file.
+  It never imports cognition or starts a background listener.
 - `ownership.py`: separate single-authority coordinator for durable
   commitment admission and fenced explicit ownership handoff. Not consensus,
   automatic failover, external tool execution or external fencing.
@@ -69,8 +72,8 @@ reconciliation. Earlier reference ledgers without a core-file binding are
 rejected rather than silently granting authority. Preserve their private
 event history offline; explicitly provision a fresh ledger and fresh channel
 IDs under the new local scope. Do not reuse old channels or delete their
-history to bypass the boundary. The file transport
-is manual; use a secure authorized channel, never public GitHub issues.
+history to bypass the boundary. Use a separately authorized secure file channel, or the explicit mTLS
+reference below. Never send these files through public GitHub issues.
 
 Import uses the original atomic Passport transaction. The federation journal
 and core store are separate databases: if the core commit succeeds and the
@@ -84,10 +87,52 @@ already disclosed or revoke another independently administered node.
 The signed event bodies contain potentially private data and are NOT encrypted
 by this package. Protect storage with local filesystem permissions and use
 authenticated encrypted transport. Do not expose this reference to untrusted
-network clients. Rollback-resistant key custody, remote authentication/TLS,
-revocation propagation, cross-machine transport/service, independent
-identity verification, resource quotas, partition/failover testing and external
-effect fencing are still required. No model output confers authority.
+network clients. Rollback-resistant key custody, remote revocation propagation, independent
+identity verification, multi-host interoperability, sustained-service quotas,
+partition/failover testing and external-effect fencing are still required. No model output confers authority.
 No mining, currency or reward issuance is included in this package.
+
+## Optional one-shot private-network transfer
+
+Each operator provisions its own Ed25519 signing key and trusted TLS CA,
+leaf certificate and private key outside this project. Exchange and verify
+the public keys and leaf SHA-256 pins out of band. The receiver certificate
+must have the actual numeric private IPv4 address in its IP SAN. Only IPv4
+loopback and RFC1918 private addresses are supported by this reference.
+There is no peer discovery, open membership, automatic forwarding, public
+endpoint or long-running server. Protect the private key files and databases;
+the event itself is signed, not encrypted at rest.
+
+Use the `transport` API from an already trusted host:
+
+1. Use the existing scoped ledger export to obtain exact approved signed bytes.
+   Provision an explicit receiver address, port and both leaf certificate pins
+   and call `make_offer`. Review the entire wire and destination independently.
+2. Receiver independently reviews the exact offer (event, origin, recipient,
+   channel, wire hash, TLS pins and endpoint) and a new private quarantine
+   file. `prepare_receive` computes its review digest. The receiver explicitly
+   binds a socket to that private numeric IPv4 address and port, calls
+   `listen(1)`, and invokes `receive_once` with `server_tls` and its approved
+   digest. A trusted host must close the listening socket after the attempt.
+3. Sender independently approves `prepare_send(offer)`, then invokes
+   `send_once` using `client_tls` and the exact original wire. TLS validates
+   both certificate chains and pins; the client checks the IP SAN. The
+   receiver verifies the signed event and the exact wire digest before
+   atomically publishing a complete new quarantine file. The sender receives
+   an acknowledgement for that wire, not proof of core import.
+4. The receiver separately inspects the quarantined file, checks the scoped
+   ledger grant via `prepare_receive`, and uses the existing reviewed
+   `receive` / `prepare_apply` / `apply` sequence. No transport acknowledgement
+   can replace those approvals. Revoked grants cannot import a received file.
+
+Both transfer functions take bounded deadlines, accept a single event and
+never retry automatically. An interrupted acknowledgement may leave a
+published file; reconcile explicitly rather than issuing another event.
+Certificate revocation/renewal and mapping certificate pins to operator
+identity remain trusted operator responsibilities. CI exercises a real TLS
+socket on loopback with newly generated synthetic certificates and distinct
+databases. Physical multi-machine deployment, ongoing peer sessions,
+partition handling and public network security are not yet independently
+verified.
 
 Apache-2.0; original LICENSE and NOTICE preserved.
