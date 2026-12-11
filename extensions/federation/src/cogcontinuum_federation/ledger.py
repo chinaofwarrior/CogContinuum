@@ -54,6 +54,17 @@ def _core_path(store, ledger_path):
     return str(path)
 
 
+def _check_private_file(path, *, optional=False):
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        if optional:
+            return
+        raise
+    if not stat.S_ISREG(mode) or stat.S_IMODE(mode) & 0o077:
+        raise ValueError("Private regular ledger file required; review ownership and restrict permissions")
+
+
 def _private_database_file(path):
     """Create POSIX ledger files privately, never widen or silently fix existing modes.
 
@@ -63,15 +74,17 @@ def _private_database_file(path):
     """
     if os.name != "posix":
         return
+    # Inspect persisted SQLite sidecars before SQLite can recover or modify
+    # them. Never unlink, chmod or follow an unsafe sidecar.
+    for suffix in ("-journal", "-wal", "-shm"):
+        _check_private_file(str(path) + suffix, optional=True)
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
         pass
     else:
         os.close(fd)
-    mode = os.stat(path).st_mode
-    if not stat.S_ISREG(mode) or stat.S_IMODE(mode) & 0o077:
-        raise ValueError("Private regular ledger file required; review ownership and restrict permissions")
+    _check_private_file(path)
 
 
 @contextmanager

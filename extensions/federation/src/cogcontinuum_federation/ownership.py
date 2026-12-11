@@ -4,6 +4,8 @@ No automatic failover, leases, or arbitrary external-effect execution.
 Every authoritative commitment must be admitted by this same durable
 coordinator. A disconnected writer has no independent commit authority.
 """
+from pathlib import Path
+
 from .identity import hex_value
 from .ledger import _project, _transaction
 
@@ -12,7 +14,7 @@ MAX_EPOCH = 2**63 - 2
 
 class CommitmentCoordinator:
     def __init__(self, path):
-        self.path = str(path)
+        self.path = str(Path(path).resolve())
         with _transaction(self.path) as c:
             c.execute("""CREATE TABLE IF NOT EXISTS ownership (
                 domain TEXT PRIMARY KEY, owner TEXT NOT NULL, epoch INTEGER NOT NULL)""")
