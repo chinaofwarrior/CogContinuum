@@ -89,6 +89,16 @@ transaction, always rolling back the revisions, evidence, archives and first-use
 schema changes. A successful result is labeled `preview_only`, with projected
 counts under `would_import`; it does not set the inbox receipt or grant import
 authority. A conflict raises the existing Core error and stays pending.
+For a verified collision at the same asset ID and revision, the Core now
+raises `PassportRevisionConflict` (a `ValueError` subclass) from both preview
+and apply. Its `local_ref` and `incoming_ref` identify the exact divergent
+revisions, not necessarily either current head. The trusted destination
+host can use the former for project-scoped exact recall and compare the
+latter with the reviewed bundle. These references are private review data;
+the exception message remains generic. Neither reference is transmitted
+automatically. The transaction still rolls back and the event remains
+pending; no overwrite, truth adjudication, or permission to revise is granted.
+Other integrity and evidence conflicts retain their existing error behavior.
 The Core's host-only `preview_passport_import` helper is not an MCP tool.
 Preview uses temporary SQLite journal data and requires a private trusted
 destination. It is not a read-only connection, semantic judgment, or promise
