@@ -50,3 +50,20 @@ jobs:
       - run: docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges cogcontinuum-ci mcp-check
       - run: docker build --target core -t cogcontinuum-core-ci .
       - run: docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges cogcontinuum-core-ci
+  federation-reference:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.10', '3.12']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install --no-deps -e .
+      - run: python -m pip install -e './extensions/federation[dev]'
+      - run: python -m pytest extensions/federation/tests

@@ -20,7 +20,7 @@ One source tree, one cognition implementation, several deployment profiles. Edit
 | **Full / MCP** | Python venv with existing dependencies | Full memory, vector search, MCP stdio, loopback HTTP, core tools |
 | **Docker Core / Full** | Linux containers, local source build | Isolated deployment with independent volumes; Full runs the actual MCP server |
 | **Model Lab** | Full checkout and your own approved local chat-compatible model | Bounded synthetic A/B or A/B/C behavior comparisons; no default model or credentials |
-| **Federation (roadmap)** | Not available for public deployment | Authenticated subjects, signed causal exchange, revocation, partition-safe ownership and network-level evaluation |
+| **Federation (optional reference)** | [Separate extension](extensions/federation/README.md); not a public service | Signed local Passport exchange and scoped revocation; remote federation and independent evaluation remain incomplete |
 
 ### 1. Core — lowest setup cost
 
@@ -87,7 +87,7 @@ The tool displays the exact synthetic requests, oracle, destination and call cou
 
 Contribute CPU compatibility testing, independent local nodes, opt-in model experiments, security reviews, evidence research, translations or code. No mandatory provider, paid account, token, donation or private-memory sharing. Use [GitHub Issues](https://github.com/chinaofwarrior/CogContinuum/issues) for sanitized reports. Follow [CONTRIBUTING.md](CONTRIBUTING.md).
 
-**Do not expose a public federation yet.** Signed peer identity and revocable authorization, remote event replication, partition-safe execution ownership, independent evidence verification and real cross-provider network experiments are not complete. No global mandatory belief, implicit disclosure or unrestricted execution authority is introduced. Never commit private conversations, keys, real databases or hidden model state.
+**Do not expose a public federation yet.** The [separate federation extension](extensions/federation/README.md) provides local signed exchange, scoped revocation and single-authority commitment fencing. Remote event transport, independent identity and evidence verification, partition-safe external execution and real cross-provider network experiments are not complete. No global mandatory belief, implicit disclosure or unrestricted execution authority is introduced. Never commit private conversations, keys, real databases or hidden model state.
 
 Read the complete [technical reference](REFERENCE.md) for APIs, trust boundaries and all existing capabilities. See [AGENTS.md](AGENTS.md) for acceptance criteria. Code, integration, execution and independently verified outcomes are distinct.
 
