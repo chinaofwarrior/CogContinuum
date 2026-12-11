@@ -6,8 +6,10 @@ The core Passport validator and importer remain authoritative.
 """
 from contextlib import contextmanager
 from pathlib import Path
+import os
 import re
 import sqlite3
+import stat
 
 from .identity import hex_value, public_hex, subject_id
 from .protocol import digest, inspect, make_payload, seal, snapshot_bundle, verify
@@ -52,8 +54,29 @@ def _core_path(store, ledger_path):
     return str(path)
 
 
+def _private_database_file(path):
+    """Create POSIX ledger files privately, never widen or silently fix existing modes.
+
+    Trusted private parent directories remain a prerequisite: this is not
+    protection against a local attacker who can replace the database path.
+    Windows storage ACLs must be provisioned by the host.
+    """
+    if os.name != "posix":
+        return
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        pass
+    else:
+        os.close(fd)
+    mode = os.stat(path).st_mode
+    if not stat.S_ISREG(mode) or stat.S_IMODE(mode) & 0o077:
+        raise ValueError("Private regular ledger file required; review ownership and restrict permissions")
+
+
 @contextmanager
 def _transaction(path):
+    _private_database_file(path)
     conn = sqlite3.connect(path, timeout=30, isolation_level=None)
     conn.row_factory = sqlite3.Row
     try:
