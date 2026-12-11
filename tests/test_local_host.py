@@ -165,18 +165,102 @@ def test_model_cannot_expand_scope_or_accept(local, answer):
                            current_source_revision="a"*40)["stage"] is None
 
 
-def test_stop_and_adapter_failure_do_not_accept(local):
-    store, p, *_ = local
+@pytest.mark.parametrize("failure", [False, True])
+def test_stop_and_adapter_failure_consume_disclosure(local, failure):
+    store, p, q, *_ = local
     turn = prepare(store, p)
-    stopped = propose(store, p, turn, lambda _wire: "stop")
-    assert stopped["status"] == "no_proposal"
-    assert stopped["acceptance_stage"] is None
     calls = []
-    def fail(wire):
+    def adapter(wire):
         calls.append(wire)
-        raise RuntimeError("synthetic private transport detail")
-    with pytest.raises(RuntimeError, match="^Local host adapter failed$"):
-        propose(store, p, turn, fail)
-    assert calls == [turn["wire"]]
+        if failure:
+            raise RuntimeError("synthetic private transport detail")
+        return "stop"
+    if failure:
+        with pytest.raises(RuntimeError, match="^Local host adapter failed$"):
+            propose(store, p, turn, adapter)
+    else:
+        stopped = propose(store, p, turn, adapter)
+        assert stopped["status"] == "no_proposal"
+        assert stopped["acceptance_stage"] is None
+    reopened = MemoryDB(store.db.db_path)
+    try:
+        restored = CognitiveStore(reopened)
+        blocked = prepare(restored, p)
+        assert blocked["status"] == "disclosure_already_consumed"
+        assert "wire" not in blocked and "wire_digest" not in blocked
+        with pytest.raises(ValueError):
+            propose(restored, p, turn, adapter)
+        assert calls == [turn["wire"]]
+        assert prepare(restored, q)["status"] == "ready"
+        rows = reopened.conn.execute("SELECT * FROM cognitive_host_disclosures").fetchall()
+        assert [dict(row) for row in rows] == [
+            {"project_id": p, "wire_digest": turn["wire_digest"]}]
+    finally:
+        reopened.close()
     assert read_acceptance(store, authorized_project_id=p,
                            current_source_revision="a"*40)["stage"] is None
+
+
+def test_concurrent_disclosure_consumption(local):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    store, p, *_ = local
+    turn = prepare(store, p)
+    barrier = Barrier(2, timeout=10)
+    calls = []
+    def adapter(wire):
+        calls.append(wire)
+        return "stop"
+    def compete(_):
+        barrier.wait()
+        try:
+            return propose(store, p, turn, adapter)["status"]
+        except ValueError:
+            return "blocked"
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(compete, range(2)))
+    assert sorted(results) == ["blocked", "no_proposal"]
+    assert calls == [turn["wire"]]
+
+
+def test_changed_wire_requires_new_review(local):
+    store, p, *_ = local
+    turn = prepare(store, p)
+    assert propose(store, p, turn, lambda _: "stop")["status"] == "no_proposal"
+    accept_first(store, p)
+    fresh = prepare(store, p)
+    assert fresh["status"] == "ready"
+    assert fresh["wire_digest"] != turn["wire_digest"]
+    calls = []
+    def adapter(wire):
+        calls.append(wire)
+        return "stop"
+    with pytest.raises(ValueError):
+        propose(store, p, turn, adapter)
+    assert calls == []
+    assert prepare(store, p) == fresh
+    assert propose(store, p, fresh, adapter)["status"] == "no_proposal"
+    assert calls == [fresh["wire"]]
+
+
+def test_disclosure_write_failure_prevents_adapter_call(local):
+    import sqlite3
+
+    store, p, *_ = local
+    turn = prepare(store, p)
+    with store.db.conn:
+        store.db.conn.execute("""
+            CREATE TRIGGER reject_host_disclosure BEFORE INSERT
+            ON cognitive_host_disclosures
+            BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END
+        """)
+    def forbidden(_):
+        pytest.fail("Adapter called without durable authorization consumption")
+    with pytest.raises(sqlite3.IntegrityError):
+        propose(store, p, turn, forbidden)
+    assert prepare(store, p) == turn
+    assert not store.db.conn.in_transaction
+    with store.db.conn:
+        store.db.conn.execute("DROP TRIGGER reject_host_disclosure")
+    assert propose(store, p, turn, lambda _: "stop")["status"] == "no_proposal"

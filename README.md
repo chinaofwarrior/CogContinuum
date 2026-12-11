@@ -2087,10 +2087,14 @@ claims in one database transaction. It never automatically contacts a model.
    identity. A ready result contains the exact wire and its SHA-256 digest.
    Unresolved claims and already consumed identical inspections block dispatch
    without returning any wire. A consumed claim is not a success receipt.
+   An already consumed disclosure for the same project and exact wire also
+   blocks preparation (`disclosure_already_consumed`).
 2. Independently inspect the entire wire and confirm the chosen adapter's
    destination, data handling, disclosure authorization and source identity.
    Only then call `propose_local_turn` with the same host-owned project/source,
    the independently approved wire digest and a trusted callable adapter.
+   The host atomically consumes the project/wire digest before calling the
+   adapter; concurrent or restarted hosts cannot consume that digest twice.
    The one-message wire is compatible with the existing opt-in local chat
    adapter; its own approval and single-use transport policy remain required.
    The synthetic integration tests use a deterministic callable instead.
@@ -2105,9 +2109,15 @@ claims in one database transaction. It never automatically contacts a model.
 
 No database transaction is held across inference. Concurrent changes during
 transmission cannot undo disclosure; the caller must coordinate the adapter
-and source identity. This reference does not provide durable single-use
-inference authorization (the adapter enforces its own transport policy),
-external execution fencing, independent evidence verification, actual Git
+and source identity. Consumption records only the project ID and digest, not
+prompt contents or model output. It is not proof of transmission or receipt.
+Stop, adapter errors and a crash after consumption do not restore permission.
+There is deliberately no retry/reset API for the same wire in this reference;
+a changed wire requires fresh independent review. This is a local database
+contract, not a cryptographic authorization credential, and does not protect
+against deletion or rollback of the trusted database. The host must still
+verify the adapter destination and enforce its transport policy. This reference
+does not provide external execution fencing, independent evidence verification, actual Git
 verification or a production service endpoint. The inspection itself is
 read-only and the existing governor revalidates the exact responsibility at
 execution; later acceptance changes do not confer new execution authority.
