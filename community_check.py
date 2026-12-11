@@ -158,6 +158,14 @@ def _child(root):
     return 0
 
 
+def _isolated_env(root):
+    root = str(root)
+    allow = {"PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "LANG", "LC_ALL", "LC_CTYPE"}
+    env = {key: value for key, value in os.environ.items() if key.upper() in allow}
+    env.update(HOME=root, USERPROFILE=root, TEMP=root, TMP=root, TMPDIR=root)
+    return env
+
+
 def main():
     """Run the installed check in a fresh temporary home and sanitized environment."""
     fallback = {"schema": SCHEMA, "status": "failed", "check": "isolated_process"}
@@ -165,13 +173,22 @@ def main():
         with TemporaryDirectory(prefix="cog-community-") as root:
             # Do not inherit memory settings, provider keys, proxies or
             # Python path overrides. This check has no model/network client.
-            allow = {"PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "LANG", "LC_ALL", "LC_CTYPE"}
-            env = {key: value for key, value in os.environ.items() if key.upper() in allow}
-            env.update(HOME=root, USERPROFILE=root, TEMP=root, TMP=root, TMPDIR=root)
+            env = _isolated_env(root)
+            # Load precisely this checkout or installed package, even with
+            # site-packages disabled. The child cannot fall back to another
+            # installed version or require any third-party runtime dependency.
+            package = Path(__file__).resolve().parent
+            bootstrap = (
+                "import importlib.util, sys; "
+                "spec = importlib.util.spec_from_file_location('memory_server', "
+                "sys.argv[1] + '/__init__.py', submodule_search_locations=[sys.argv[1]]); "
+                "pkg = importlib.util.module_from_spec(spec); "
+                "sys.modules['memory_server'] = pkg; spec.loader.exec_module(pkg); "
+                "from memory_server.community_check import _child; "
+                "sys.exit(_child(sys.argv[2]))"
+            )
             result = subprocess.run(
-                [sys.executable, "-I", "-c",
-                 "import sys; from memory_server.community_check import _child; "
-                 "sys.exit(_child(sys.argv[1]))", root],
+                [sys.executable, "-I", "-S", "-c", bootstrap, str(package), root],
                 cwd=root, env=env, capture_output=True, text=True, encoding="utf-8",
                 timeout=90, check=False,
             )

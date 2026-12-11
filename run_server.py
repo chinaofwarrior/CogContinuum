@@ -4,6 +4,7 @@
 
 Run:
     python run_server.py
+    python -I -S run_server.py --core node-check  # standard-library tools only
 Or:
     python -m memory_server                 (after installation)
 """
@@ -31,8 +32,40 @@ def _load_source_package() -> ModuleType:
     return module
 
 
-_load_source_package()
-from memory_server.server import main
+def main(*args, **kwargs):
+    """Preserve the original full MCP source entry point."""
+    _load_source_package()
+    from memory_server.server import main as server_main
+    return server_main(*args, **kwargs)
+
+
+def _core_main(argv):
+    """Run only standard-library local tools, never the MCP server."""
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="run_server.py --core",
+        description="Dependency-free CogContinuum local cognition tools.",
+    )
+    parser.add_argument("command", choices=["node-check", "passport", "configure",
+                                           "setup-status", "profiles", "version"])
+    parser.add_argument("args", nargs=argparse.REMAINDER)
+    options = parser.parse_args(argv)
+    _load_source_package()
+    if options.command == "passport":
+        from memory_server.passport_cli import main as passport_main
+        return passport_main(options.args)
+    if options.command == "version":
+        if options.args:
+            parser.error("version accepts no additional arguments")
+        from memory_server import __version__
+        print("CogContinuum Core " + __version__)
+        return 0
+    from memory_server.cli import main as cli_main
+    return cli_main([options.command, *options.args])
+
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--core"]:
+        raise SystemExit(_core_main(sys.argv[2:]))
     main()
