@@ -21,8 +21,33 @@ def _disclosure_schema(conn):
         PRIMARY KEY(project_id, wire_digest))""")
 
 
+def _grant_scope(authorization_id, destination_digest):
+    if authorization_id is None and destination_digest is None:
+        return None
+    # Host-generated opaque single-use identity and hash of the reviewed
+    # destination/configuration. Neither value authenticates an adapter.
+    return (_digest_text(authorization_id), _digest_text(destination_digest))
+
+
+def _grant_schema(conn):
+    conn.execute("""CREATE TABLE IF NOT EXISTS cognitive_host_disclosure_grants (
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        authorization_id TEXT NOT NULL,
+        disclosure_digest TEXT NOT NULL,
+        PRIMARY KEY(project_id, authorization_id))""")
+
+
+def _grant_digest(project_id, source_revision, wire_digest, grant):
+    return hashlib.sha256(canonical({
+        "schema": "cogcontinuum/local-host-disclosure/1",
+        "project_id": project_id, "source_revision": source_revision,
+        "wire_digest": wire_digest, "authorization_id": grant[0],
+        "destination_digest": grant[1],
+    }).encode("utf-8")).hexdigest()
+
+
 def _snapshot(store, project_id, source_revision, *, consume_digest=None,
-              check_disclosure=True):
+              check_disclosure=True, grant=None, consume_grant_digest=None):
     project_id = _text(project_id, 128)
     conn = _claim_conn(store)
     with conn:
@@ -71,22 +96,43 @@ def _snapshot(store, project_id, source_revision, *, consume_digest=None,
         wire_digest = hashlib.sha256(raw).hexdigest()
         if check_disclosure:
             _disclosure_schema(conn)
-            if conn.execute(
-                    "SELECT 1 FROM cognitive_host_disclosures "
-                    "WHERE project_id=? AND wire_digest=?",
-                    (project_id, wire_digest)).fetchone() is not None:
-                return dict(turn, status="disclosure_already_consumed"), None
+            if grant is None:
+                if conn.execute(
+                        "SELECT 1 FROM cognitive_host_disclosures "
+                        "WHERE project_id=? AND wire_digest=?",
+                        (project_id, wire_digest)).fetchone() is not None:
+                    return dict(turn, status="disclosure_already_consumed"), None
+            else:
+                _grant_schema(conn)
+                if conn.execute(
+                        "SELECT 1 FROM cognitive_host_disclosure_grants "
+                        "WHERE project_id=? AND authorization_id=?",
+                        (project_id, grant[0])).fetchone() is not None:
+                    return dict(turn, status="disclosure_already_consumed"), None
+                turn["disclosure_digest"] = _grant_digest(
+                    project_id, source_revision, wire_digest, grant)
             if consume_digest is not None:
                 if wire_digest != consume_digest:
                     raise ValueError("Host turn differs from approved wire")
+                if grant is not None:
+                    if turn["disclosure_digest"] != consume_grant_digest:
+                        raise ValueError("Host disclosure differs from approved grant")
+                    conn.execute(
+                        "INSERT INTO cognitive_host_disclosure_grants "
+                        "(project_id,authorization_id,disclosure_digest) VALUES (?,?,?)",
+                        (project_id, grant[0], consume_grant_digest))
+                # Keep the original one-wire policy for old callers and
+                # databases. Explicit fresh grants do not erase this marker.
                 conn.execute(
                     "INSERT INTO cognitive_host_disclosures(project_id,wire_digest) "
-                    "VALUES (?,?)", (project_id, wire_digest))
+                    "VALUES (?,?) ON CONFLICT(project_id,wire_digest) DO NOTHING",
+                    (project_id, wire_digest))
         return dict(turn, status="ready", wire=wire,
                     wire_digest=wire_digest), proposal
 
 
-def prepare_local_turn(store, *, authorized_project_id, current_source_revision):
+def prepare_local_turn(store, *, authorized_project_id, current_source_revision,
+                       authorization_id=None, destination_digest=None):
     """Restore a single local responsibility and its current acceptance.
 
     Preparation performs no inference or disclosure. A trusted host must
@@ -94,19 +140,28 @@ def prepare_local_turn(store, *, authorized_project_id, current_source_revision)
     adapter's destination, privacy policy and source revision independently.
     A blocked/consumed turn has no wire and no retry permission.
     A consumed disclosure is not evidence that the model received the wire.
+    For explicitly scoped approval supply a fresh host-generated 64-hex
+    authorization_id and reviewed destination_digest. The returned
+    disclosure_digest binds these to the project, source and exact wire.
     """
-    turn, _ = _snapshot(store, authorized_project_id, current_source_revision)
+    grant = _grant_scope(authorization_id, destination_digest)
+    turn, _ = _snapshot(store, authorized_project_id, current_source_revision,
+                        grant=grant)
     return turn
 
 
 def propose_local_turn(store, *, authorized_project_id, current_source_revision,
-                       approved_wire_digest, adapter):
+                       approved_wire_digest, adapter, authorization_id=None,
+                       destination_digest=None, approved_disclosure_digest=None):
     """Call one explicitly supplied adapter once and return an untrusted proposal.
 
     The adapter must be a trusted host-selected callable, not model input.
     The exact project/wire authorization is consumed in the same transaction
-    as pre-dispatch validation, before invoking the adapter. Failed or
-    uncertain calls are not retried; a changed wire requires fresh consent.
+    as pre-dispatch validation, before invoking the adapter. An explicit
+    scoped grant additionally requires independent approval of its exact
+    disclosure digest. Its authorization identity cannot be reused even
+    for another wire or destination in the same project. Failed or uncertain
+    calls are not retried; another attempt requires fresh independent consent.
     No database transaction spans inference. Freshness is checked before
     and after the call, but a concurrent change during transmission cannot
     undo disclosure. The host must separately review the proposal and call
@@ -114,10 +169,17 @@ def propose_local_turn(store, *, authorized_project_id, current_source_revision,
     advances here; a stop response is not evidence of task completion.
     """
     approved = _digest_text(approved_wire_digest)
+    grant = _grant_scope(authorization_id, destination_digest)
+    if grant is None:
+        if approved_disclosure_digest is not None:
+            raise ValueError("Scoped disclosure requires an authorization and destination")
+    else:
+        approved_disclosure_digest = _digest_text(approved_disclosure_digest)
     if not callable(adapter):
         raise ValueError("Trusted callable adapter required")
     turn, proposal = _snapshot(store, authorized_project_id, current_source_revision,
-                               consume_digest=approved)
+                               consume_digest=approved, grant=grant,
+                               consume_grant_digest=approved_disclosure_digest)
     if turn["status"] != "ready" or turn["wire_digest"] != approved:
         raise ValueError("Host turn is blocked or differs from approved wire")
     try:
