@@ -13,7 +13,16 @@ from .action_governor import (
 from .cognitive_store import canonical
 
 
-def _snapshot(store, project_id, source_revision):
+def _disclosure_schema(conn):
+    # Persist only scoped digests, never the model wire or response.
+    conn.execute("""CREATE TABLE IF NOT EXISTS cognitive_host_disclosures (
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        wire_digest TEXT NOT NULL,
+        PRIMARY KEY(project_id, wire_digest))""")
+
+
+def _snapshot(store, project_id, source_revision, *, consume_digest=None,
+              check_disclosure=True):
     project_id = _text(project_id, 128)
     conn = _claim_conn(store)
     with conn:
@@ -59,8 +68,22 @@ def _snapshot(store, project_id, source_revision):
         raw = wire.encode("utf-8")
         if len(raw) > 1048576:
             raise ValueError("Host wire exceeds byte limit")
+        wire_digest = hashlib.sha256(raw).hexdigest()
+        if check_disclosure:
+            _disclosure_schema(conn)
+            if conn.execute(
+                    "SELECT 1 FROM cognitive_host_disclosures "
+                    "WHERE project_id=? AND wire_digest=?",
+                    (project_id, wire_digest)).fetchone() is not None:
+                return dict(turn, status="disclosure_already_consumed"), None
+            if consume_digest is not None:
+                if wire_digest != consume_digest:
+                    raise ValueError("Host turn differs from approved wire")
+                conn.execute(
+                    "INSERT INTO cognitive_host_disclosures(project_id,wire_digest) "
+                    "VALUES (?,?)", (project_id, wire_digest))
         return dict(turn, status="ready", wire=wire,
-                    wire_digest=hashlib.sha256(raw).hexdigest()), proposal
+                    wire_digest=wire_digest), proposal
 
 
 def prepare_local_turn(store, *, authorized_project_id, current_source_revision):
@@ -70,6 +93,7 @@ def prepare_local_turn(store, *, authorized_project_id, current_source_revision)
     inspect the complete wire, authorize its exact digest and verify the
     adapter's destination, privacy policy and source revision independently.
     A blocked/consumed turn has no wire and no retry permission.
+    A consumed disclosure is not evidence that the model received the wire.
     """
     turn, _ = _snapshot(store, authorized_project_id, current_source_revision)
     return turn
@@ -80,6 +104,9 @@ def propose_local_turn(store, *, authorized_project_id, current_source_revision,
     """Call one explicitly supplied adapter once and return an untrusted proposal.
 
     The adapter must be a trusted host-selected callable, not model input.
+    The exact project/wire authorization is consumed in the same transaction
+    as pre-dispatch validation, before invoking the adapter. Failed or
+    uncertain calls are not retried; a changed wire requires fresh consent.
     No database transaction spans inference. Freshness is checked before
     and after the call, but a concurrent change during transmission cannot
     undo disclosure. The host must separately review the proposal and call
@@ -87,7 +114,10 @@ def propose_local_turn(store, *, authorized_project_id, current_source_revision,
     advances here; a stop response is not evidence of task completion.
     """
     approved = _digest_text(approved_wire_digest)
-    turn, proposal = _snapshot(store, authorized_project_id, current_source_revision)
+    if not callable(adapter):
+        raise ValueError("Trusted callable adapter required")
+    turn, proposal = _snapshot(store, authorized_project_id, current_source_revision,
+                               consume_digest=approved)
     if turn["status"] != "ready" or turn["wire_digest"] != approved:
         raise ValueError("Host turn is blocked or differs from approved wire")
     try:
@@ -97,7 +127,8 @@ def propose_local_turn(store, *, authorized_project_id, current_source_revision,
         raise RuntimeError("Local host adapter failed") from None
     if type(answer) is not str or answer not in ("inspect", "stop"):
         raise ValueError("Unsupported local host decision")
-    fresh, current = _snapshot(store, authorized_project_id, current_source_revision)
+    fresh, current = _snapshot(store, authorized_project_id, current_source_revision,
+                               check_disclosure=False)
     if (fresh["status"] != "ready" or fresh["wire_digest"] != approved
             or current["digest"] != proposal["digest"]):
         raise ValueError("Host turn changed during inference")
