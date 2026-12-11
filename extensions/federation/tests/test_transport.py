@@ -197,7 +197,20 @@ def test_revoked_outbox_cannot_start_transfer(exchange, tls_material):
             listener.accept()
 
 
-def test_wrong_server_pin_releases_no_wire(exchange, tls_material):
+def test_wrong_server_pin_releases_no_wire(exchange, tls_material, monkeypatch):
+    from cogcontinuum_federation import transport
+
+    # Observe the actual application-write boundary independently of the
+    # platform-dependent TLS shutdown seen by the peer. Still forward writes
+    # so a regression cannot be hidden by the instrumentation.
+    writes = []
+    original_write = transport._write
+
+    def record_write(connection, raw, deadline):
+        writes.append(raw)
+        return original_write(connection, raw, deadline)
+
+    monkeypatch.setattr(transport, "_write", record_write)
     origin, _, _, _, _, _, wire, a, outbound = exchange
     client, server, _, _ = tls_material
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
@@ -211,7 +224,12 @@ def test_wrong_server_pin_releases_no_wire(exchange, tls_material):
             with connection:
                 connection.settimeout(10)
                 with server.wrap_socket(connection, server_side=True) as tls:
-                    return tls.recv(4)
+                    try:
+                        return tls.recv(4)
+                    except (BrokenPipeError, ConnectionResetError):
+                        # The client aborts after the TLS handshake. OpenSSL
+                        # may report a failed protocol write instead of EOF.
+                        return b""
 
         with ThreadPoolExecutor(max_workers=1) as executor:
             future = executor.submit(observe)
@@ -219,3 +237,4 @@ def test_wrong_server_pin_releases_no_wire(exchange, tls_material):
                 send_once(a, offer, outbound_approval=outbound, context=client,
                           approved_digest=prepare_send(offer), timeout=10)
             assert future.result(timeout=12) == b""
+        assert writes == []  # Neither the length prefix nor payload was sent.
