@@ -61,7 +61,6 @@ def prepare_synthetic_experiment(*, seed=42):
     """
     from cogcontinuum_federation.identity import new_key, public_hex
     from cogcontinuum_federation.ledger import FederationLedger
-    from memory_server.cognitive_continuity import passport
     from memory_server.cognitive_replay import BehaviorCase, ReplayCase, pin_behavior_plan
     from memory_server.cognitive_store import CognitiveStore
     from memory_server.context_compiler import compile_context
@@ -104,25 +103,24 @@ def prepare_synthetic_experiment(*, seed=42):
         for i in (0, 1):
             channel = secrets.token_hex(32)
             channels.append(channel)
-            ledgers[i].authorize(channel=channel, peer_key=public_hex(keys[2]),
+            ledgers[i].authorize(stores[i], channel=channel, peer_key=public_hex(keys[2]),
                                  project=projects[i], direction="send")
-            receiver.authorize(channel=channel, peer_key=public_hex(keys[i]),
+            receiver.authorize(joint, channel=channel, peer_key=public_hex(keys[i]),
                                project=target, direction="receive")
 
         def transfer(index, asset_ids, number):
             # The harness is the authorized owner of all fictional records.
             source = ledgers[index]
             channel = channels[index]
-            bundle = passport(stores[index], projects[index], asset_ids=asset_ids)
-            review = source.prepare_send(channel, bundle)
-            wire = source.publish(keys[index], channel, bundle,
+            review = source.prepare_send(stores[index], channel, asset_ids=asset_ids)
+            wire = source.publish(keys[index], stores[index], channel, asset_ids=asset_ids,
                                   approved_digest=review["approval"])
             path = root / ("event-%d.json" % number)
             path.write_bytes(wire)
             raw = path.read_bytes()
             review = receiver.prepare_receive(raw)
             received = receiver.receive(raw, approved_digest=review["approval"])
-            apply = receiver.prepare_apply(channel, received["event_id"])
+            apply = receiver.prepare_apply(joint, channel, received["event_id"])
             result = receiver.apply(joint, channel, received["event_id"],
                                     approved_digest=apply["approval"])
             if result["status"] != "applied":
