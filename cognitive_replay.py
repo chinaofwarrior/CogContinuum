@@ -10,7 +10,9 @@ import json
 import re
 import unicodedata
 
-from .cognitive_continuity import charter, digest
+from .action_governor import _claim_conn, _digest_text, _text
+from .cognitive_continuity import _require_project, charter, digest
+from .disclosure import _consume_disclosure, _grant_digest, _grant_scope
 from .cognitive_store import CognitiveIntegrityError
 from .context_compiler import ContextBudgetError, compile_context
 
@@ -1297,6 +1299,56 @@ def _preflight_behavior(cases, approved_request_digests, prepared_pairs, *,
     return effective_cases, pins, order, tuple(scheduled), frozenset(questions)
 
 
+def _replay_disclosure_scope(plan_digest, *, holdout, authorized_project_id,
+                             current_source_revision, authorization_id,
+                             destination_digest):
+    plan_digest = _digest_text(plan_digest)
+    project_id = _text(authorized_project_id, 128)
+    if type(holdout) is not bool or type(current_source_revision) is not str or not re.fullmatch(
+            r"(?:[0-9a-f]{40}|[0-9a-f]{64})", current_source_revision):
+        raise ValueError("Exact replay source revision and scope required")
+    grant = _grant_scope(authorization_id, destination_digest)
+    if grant is None:
+        raise ValueError("Replay disclosure requires an independent grant")
+    # Domain-separated batch commitment, not an individual request digest.
+    batch = digest(["cogcontinuum/replay-disclosure/1", holdout, plan_digest])
+    return project_id, current_source_revision, batch, grant
+
+
+def prepare_replay_disclosure(plan_digest, *, holdout=False, authorized_project_id,
+                              current_source_revision, authorization_id,
+                              destination_digest):
+    """Compute a reviewable scoped batch digest; does not grant permission.
+
+    The host must review every exact request, its project provenance, oracle,
+    destination and session policy before independently approving this digest.
+    No database writes or model calls occur. For a holdout use the split pin.
+    """
+    return _grant_digest(*_replay_disclosure_scope(
+        plan_digest, holdout=holdout, authorized_project_id=authorized_project_id,
+        current_source_revision=current_source_revision, authorization_id=authorization_id,
+        destination_digest=destination_digest))
+
+
+def _consume_replay_disclosure(store, disclosure, plan_digest, *, holdout):
+    if store is None and disclosure is None:
+        return False
+    fields = {"authorized_project_id", "current_source_revision", "authorization_id",
+              "destination_digest", "approved_disclosure_digest"}
+    if store is None or type(disclosure) is not dict or set(disclosure) != fields:
+        raise ValueError("Complete replay disclosure authority required")
+    scope = dict(disclosure)
+    approved = _digest_text(scope.pop("approved_disclosure_digest"))
+    project, source, batch, grant = _replay_disclosure_scope(
+        plan_digest, holdout=holdout, **scope)
+    conn = _claim_conn(store)
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _require_project(conn, project)
+        _consume_disclosure(conn, project, source, batch, grant, approved)
+    return True
+
+
 def _dispatch_behavior(frozen, execute, *, include_text_control):
     effective_cases, pins, order, scheduled, _ = frozen
     arms = _behavior_arms(include_text_control)
@@ -1327,14 +1379,17 @@ def _dispatch_behavior(frozen, execute, *, include_text_control):
 
 def run_pinned_behavior(cases, approved_request_digests, prepared_pairs, *,
                         expected_plan_digest, execute, execution_order=None,
-                        include_text_control=False):
+                        include_text_control=False, store=None, disclosure=None):
     """Run a frozen paired or three-arm plan through an explicitly supplied host adapter.
 
     The host must approve every exact request for disclosure and ensure
     equivalent independent sessions. The adapter receives only the frozen
     serialized messages, not the oracle, and returns raw response text.
     No default adapter, credentials, network client, retry or persistence
-    is provided. Adapter failures are counted without exposing exceptions.
+    is provided by default. Adapter failures are counted without exposing exceptions.
+    For durable single-use dispatch, provide store and the independently
+    approved disclosure fields; the entire frozen batch is consumed before
+    any adapter call. Failed or interrupted batches require fresh consent.
     """
     if not callable(execute):
         raise ValueError("Invalid prepared behavior execution scope")
@@ -1342,7 +1397,12 @@ def run_pinned_behavior(cases, approved_request_digests, prepared_pairs, *,
         cases, approved_request_digests, prepared_pairs,
         expected_plan_digest=expected_plan_digest, execution_order=execution_order,
         include_text_control=include_text_control)
-    return _dispatch_behavior(frozen, execute, include_text_control=include_text_control)
+    durable = _consume_replay_disclosure(
+        store, disclosure, expected_plan_digest, holdout=False)
+    report = _dispatch_behavior(frozen, execute, include_text_control=include_text_control)
+    if durable:
+        report["disclosure"] = "local_batch_grant_consumed"
+    return report
 
 
 def _preflight_holdout(development, holdout):
@@ -1406,18 +1466,24 @@ def _verified_holdout(development, holdout, expected_holdout_digest):
     return counts, mode, test
 
 
-def run_pinned_holdout(development, holdout, *, expected_holdout_digest, execute):
+def run_pinned_holdout(development, holdout, *, expected_holdout_digest, execute,
+                       store=None, disclosure=None):
     """Execute only the frozen holdout through a separately approved adapter.
 
     Keep the development and holdout plans and pins private. The host must
     independently approve the destination, requests and scoring oracle.
     Reuses the existing preflight, execution and aggregate scoring chain;
-    development requests are never dispatched here.
+    development requests are never dispatched here. The optional durable
+    disclosure consumes the entire approved holdout batch before dispatch.
     """
     if not callable(execute):
         raise ValueError("Invalid approved behavior holdout")
     counts, mode, test = _verified_holdout(development, holdout, expected_holdout_digest)
+    durable = _consume_replay_disclosure(
+        store, disclosure, expected_holdout_digest, holdout=True)
     report = _dispatch_behavior(test, execute, include_text_control=mode)
+    if durable:
+        report["disclosure"] = "local_batch_grant_consumed"
     report["holdout_partition"] = counts
     return report
 
