@@ -99,6 +99,33 @@ the exception message remains generic. Neither reference is transmitted
 automatically. The transaction still rolls back and the event remains
 pending; no overwrite, truth adjudication, or permission to revise is granted.
 Other integrity and evidence conflicts retain their existing error behavior.
+
+A verified revision collision can be explicitly declined by the receiving
+host, without changing or admitting either history. Obtain the exact
+`preview_approval` from `prepare_apply`, independently authorize the preview,
+and call `prepare_decline(store, channel, event_id,
+approved_preview_digest=...)`. Review both returned exact revision references
+and independently approve the refusal digest before calling
+`decline(store, channel, event_id, approved_digest=...)`. The refusal rechecks
+the live conflict and grant, stores a private review record durably, and is
+idempotent. A declined event cannot later be applied or previewed on that
+channel. It remains in the signed causal history, but no longer blocks review
+of later events. Later bundles still undergo the full Core import validator;
+this does not resolve a semantic disagreement, validate truth, or grant
+authority to depend on rejected cognition. Nothing is sent to the peer.
+
+Before applying, the ledger commits a durable attempt marker. This fences
+refusal whenever Core might have committed without the ledger receipt.
+Only the first attempt's definite revision-conflict rollback clears the
+marker; interrupted, superseded or otherwise uncertain attempts require
+explicit idempotent apply reconciliation. Existing pending rows from the
+previous schema are conservatively treated as uncertain, not automatically
+declinable. A legacy conflict that cannot be reconciled may still require
+a new explicitly authorized channel, with the old history preserved.
+Upgrade all processes using a ledger together; do not use older code on
+an upgraded ledger, as it cannot interpret the refusal and intent fields.
+No claim of cross-database atomicity or protection against hostile rollback
+is made.
 The Core's host-only `preview_passport_import` helper is not an MCP tool.
 Preview uses temporary SQLite journal data and requires a private trusted
 destination. It is not a read-only connection, semantic judgment, or promise
