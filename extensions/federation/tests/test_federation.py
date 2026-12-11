@@ -406,3 +406,69 @@ def test_existing_ledger_permission_drift_blocks_later_transactions(nodes):
         a.revoke(channel)
     path.chmod(0o600)
     assert a.read_outbound(channel, first["event_id"], approved_digest=first["approval"]) == raw
+
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes, not Windows ACLs")
+@pytest.mark.parametrize("suffix", ["-journal", "-wal", "-shm"])
+def test_existing_unsafe_sidecars_are_not_opened_or_modified(nodes, suffix):
+    ka, _, a, _, sa, _, p, _, _, channel = nodes
+    put(sa, p)
+    first, raw = send(ka, a, sa, channel, asset_ids=["method"])
+    path = Path(a.path)
+    sidecar = Path(a.path + suffix)
+    original = path.read_bytes()
+    sidecar.write_bytes(b"synthetic private sidecar")
+    sidecar.chmod(0o644)
+    with pytest.raises(ValueError, match="Private regular ledger file"):
+        a.read_outbound(channel, first["event_id"], approved_digest=first["approval"])
+    assert sidecar.read_bytes() == b"synthetic private sidecar"
+    assert stat.S_IMODE(sidecar.stat().st_mode) == 0o644
+    assert path.read_bytes() == original
+    sidecar.unlink()
+    # A private regular target does not make a sidecar symlink acceptable.
+    target = path.parent / "other-private-file"
+    target.write_bytes(b"synthetic unrelated file")
+    target.chmod(0o600)
+    sidecar.symlink_to(target)
+    with pytest.raises(ValueError, match="Private regular ledger file"):
+        a.revoke(channel)
+    assert sidecar.is_symlink()
+    assert target.read_bytes() == b"synthetic unrelated file"
+    assert path.read_bytes() == original
+    sidecar.unlink()
+    assert a.read_outbound(channel, first["event_id"], approved_digest=first["approval"]) == raw
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes, not Windows ACLs")
+def test_valid_private_wal_is_not_rejected(nodes):
+    _, _, a, _, _, _, _, _, _, channel = nodes
+    conn = sqlite3.connect(a.path)
+    try:
+        assert conn.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        conn.execute("BEGIN")
+        conn.execute("SELECT * FROM grants").fetchall()
+        for suffix in ("-wal", "-shm"):
+            assert stat.S_IMODE(Path(a.path + suffix).stat().st_mode) & 0o077 == 0
+        a.revoke(channel)
+    finally:
+        conn.close()
+
+
+def test_coordinator_relative_path_stays_bound_after_cwd_change(tmp_path, monkeypatch):
+    left, right = tmp_path / "left", tmp_path / "right"
+    left.mkdir()
+    right.mkdir()
+    monkeypatch.chdir(left)
+    a = CommitmentCoordinator("coordinator.db")
+    a.initialize("task", "a"*64)
+    monkeypatch.chdir(right)
+    b = CommitmentCoordinator("coordinator.db")
+    b.initialize("task", "a"*64)
+    assert a.handoff("task", expected_owner="a"*64, expected_epoch=1, successor="b"*64) == 2
+    # The distinct coordinator still has its original owner and epoch.
+    assert b.commit("task", owner="a"*64, epoch=1, action_id="1"*64,
+                    payload_digest="2"*64) == "committed"
+    with pytest.raises(ValueError, match="Stale"):
+        a.commit("task", owner="a"*64, epoch=1, action_id="1"*64,
+                 payload_digest="2"*64)
