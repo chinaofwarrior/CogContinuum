@@ -2146,3 +2146,53 @@ read-only and the existing governor revalidates the exact responsibility at
 execution; later acceptance changes do not confer new execution authority.
 Acceptance remains host-attested and cannot be advanced by a model response.
 No provider, credential, remote access or new permission is added.
+
+
+### Durable authorization for behavioral replay
+
+The trusted local host can use the same durable disclosure ledger for
+`run_pinned_behavior` and `run_pinned_holdout`. This is a batch approval,
+not a new model adapter, transport, action authorization or acceptance receipt.
+After independently reviewing all exact requests, their project provenance,
+the oracle, model destination and session policy, compute the digest for a
+fresh host-generated opaque authorization ID:
+
+```python
+from memory_server.cognitive_replay import prepare_replay_disclosure
+
+authority = dict(
+    authorized_project_id=project_id,
+    current_source_revision=source_sha,
+    authorization_id=fresh_host_grant_id,   # 64 lowercase hex digits
+    destination_digest=reviewed_destination_digest,
+)
+candidate = prepare_replay_disclosure(plan_pin, **authority)
+# Independently inspect and approve candidate in the trusted host.
+disclosure = dict(authority, approved_disclosure_digest=approved_digest)
+report = run_pinned_behavior(
+    **experiment, execute=trusted_adapter, store=store, disclosure=disclosure)
+```
+
+For a holdout, compute the candidate using the approved split pin and
+`holdout=True`, then pass the same `store` and `disclosure` to
+`run_pinned_holdout`. Only holdout requests are dispatched. Both runners
+first perform their complete existing preflight; the batch grant binds the
+pinned plan or partition (including exact request digests and execution order),
+project, source, destination and grant identity. The whole grant is consumed
+atomically before the first adapter call. An interrupted or failed batch is
+not automatically retried; any further disclosure needs fresh independent
+approval. Do not treat a consumed batch as proof that every call ran.
+The existing ledger stores only project and digests, not the plan, oracle,
+messages, or responses; the legacy digest marker records a domain-separated
+batch commitment for replay rather than individual request digests.
+Grant IDs cannot be reused across scoped local-host and replay requests in
+the same project. Reports disclose only a local consumption status.
+
+This opt-in does not alter legacy host adapters, which remain stateless and
+must manage their own disclosure approval and replay protection. Hosts must
+choose the durable path explicitly; supplying only part of its authority
+fails closed. The project/source and destination are host attestations:
+the ledger checks project existence and exact grant binding, not the
+provenance of arbitrary caller-supplied wires, live source freshness,
+endpoint identity, transport receipt or external model behavior. Never
+derive authorization from a model or expose private pins or credentials.
