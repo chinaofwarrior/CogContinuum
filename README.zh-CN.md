@@ -57,6 +57,10 @@ docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges c
 
 创建者倡导爱、敬神、爱人如己；项目以诚实、谦卑、隐私、同意及权限边界落实这些价值，欢迎不同背景及信念的人贡献。保留 Apache-2.0 许可证和上游声明。
 
+## 独立网络扩展
+
+[联邦协议](extensions/federation/README.md)、[网络认知评测](extensions/network_eval/README.md)、[PoCC 测试积分经济](extensions/economy/README.md) 可分别安装，核心项目不依赖它们。测试积分不是代币或真实收益承诺。联合认知评测目前是签名合成贡献与现有回放算法的参考实现，尚未形成真实模型或远程网络收益证据。
+
 ## 尚未完成
 
 独立扩展已提供本地 Ed25519 身份、可撤销授权、签名因果事件日志和单权威承诺交接。真实跨机器网络、安全传输及撤销传播、分区安全的外部执行、独立证据真实性验证、真实跨模型网络智能对照实验仍未完成。测试通过不能证明这些目标已实现。详细接口与信任边界见 [REFERENCE.md](REFERENCE.md)。

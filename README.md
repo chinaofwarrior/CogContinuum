@@ -83,6 +83,10 @@ The tool displays the exact synthetic requests, oracle, destination and call cou
 - Frozen behavioral evaluation plans, holdouts, independent disclosure grants and local adapter interfaces.
 - Offline synthetic checks across two databases; Full `mcp-check` exercises real stdio tool calls, process restart and independent storage.
 
+## Optional network and economy extensions
+
+Install the independent [Federation](extensions/federation/README.md), [Network Evaluation](extensions/network_eval/README.md), or [PoCC test-credit Economy](extensions/economy/README.md) packages only when needed. The local core has no dependency on them. The economy is a finite host-attested test-point simulation, not a currency, monetary reward, wallet or guarantee of earnings. The network evaluation reference uses signed fictional contributions and the existing pinned scorer; no real network or model performance claim is made.
+
 ## Community and security
 
 Contribute CPU compatibility testing, independent local nodes, opt-in model experiments, security reviews, evidence research, translations or code. No mandatory provider, paid account, token, donation or private-memory sharing. Use [GitHub Issues](https://github.com/chinaofwarrior/CogContinuum/issues) for sanitized reports. Follow [CONTRIBUTING.md](CONTRIBUTING.md).

@@ -6,8 +6,8 @@ The base Core and Full deployments must remain usable without any extension.
 | Package | Responsibility | Status |
 | --- | --- | --- |
 | [federation](federation/README.md) | Signed subject identities, scoped membership, causal inbox/outbox, explicit Passport application, local fenced commitment admission | Initial local reference |
-| economy (future) | Proof of cognitive contribution, budgeted rewards and settlement; no token issuance by default | Not implemented |
-| network evaluation (future) | Freeze single-node and network comparisons, verify observations, measure quality and cost using the existing replay evaluator | Not implemented |
+| [economy](economy/README.md) | Finite host-reviewed PoCC test point budgets and atomic settlement | Reference simulation; no currency or authenticated proof |
+| [network_eval](network_eval/README.md) | Signed synthetic joint cognition and matched single/network experiments using existing replay | Local synthetic reference; no external-model evidence |
 
 Dependency direction is extensions -> explicit trusted-host APIs -> core.
 Core must not import federation, economy or evaluation. Federation must not
