@@ -15,6 +15,7 @@
 !cognitive_replay.py
 !cognitive_store.py
 !community_check.py
+!mcp_check.py
 !config.py
 !context_compiler.py
 !curator.py

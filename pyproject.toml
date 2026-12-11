@@ -44,10 +44,10 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/Fintechain/Cognilattice"
-Repository = "https://github.com/Fintechain/Cognilattice"
-Issues = "https://github.com/Fintechain/Cognilattice/issues"
-Changelog = "https://github.com/Fintechain/Cognilattice/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/chinaofwarrior/CogContinuum"
+Repository = "https://github.com/chinaofwarrior/CogContinuum"
+Issues = "https://github.com/chinaofwarrior/CogContinuum/issues"
+Upstream = "https://github.com/Fintechain/Cognilattice"
 
 [project.optional-dependencies]
 graph = [
@@ -68,6 +68,7 @@ dev = [
 
 [project.scripts]
 memery = "memory_server.cli:main"
+cogcontinuum = "memory_server.cli:main"
 
 [tool.setuptools]
 package-dir = {memory_server = "."}
