@@ -264,3 +264,126 @@ def test_disclosure_write_failure_prevents_adapter_call(local):
     with store.db.conn:
         store.db.conn.execute("DROP TRIGGER reject_host_disclosure")
     assert propose(store, p, turn, lambda _: "stop")["status"] == "no_proposal"
+
+
+def scoped_prepare(store, p, grant, destination):
+    return prepare_local_turn(store, authorized_project_id=p,
+                              current_source_revision="a"*40,
+                              authorization_id=grant, destination_digest=destination)
+
+
+def scoped_propose(store, p, turn, grant, destination, adapter):
+    return propose_local_turn(
+        store, authorized_project_id=p, current_source_revision="a"*40,
+        approved_wire_digest=turn["wire_digest"], adapter=adapter,
+        authorization_id=grant, destination_digest=destination,
+        approved_disclosure_digest=turn["disclosure_digest"])
+
+
+def test_scoped_disclosure_allows_independently_reviewed_destinations(local):
+    store, p, *_ = local
+    a = scoped_prepare(store, p, "1"*64, "a"*64)
+    b = scoped_prepare(store, p, "2"*64, "b"*64)
+    assert a["wire"] == b["wire"]
+    assert a["disclosure_digest"] != b["disclosure_digest"]
+    calls = []
+    def adapter(wire):
+        calls.append(wire)
+        return "stop"
+    assert scoped_propose(store, p, a, "1"*64, "a"*64, adapter)["status"] == "no_proposal"
+    assert prepare(store, p)["status"] == "disclosure_already_consumed"
+    assert scoped_propose(store, p, b, "2"*64, "b"*64, adapter)["status"] == "no_proposal"
+    assert calls == [a["wire"], b["wire"]]
+    reopened = MemoryDB(store.db.db_path)
+    try:
+        restored = CognitiveStore(reopened)
+        assert scoped_prepare(restored, p, "1"*64, "b"*64)["status"] == "disclosure_already_consumed"
+        assert scoped_prepare(restored, p, "2"*64, "b"*64)["status"] == "disclosure_already_consumed"
+        rows = reopened.conn.execute(
+            "SELECT * FROM cognitive_host_disclosure_grants WHERE project_id=? ORDER BY authorization_id",
+            (p,)).fetchall()
+        assert [dict(row) for row in rows] == [
+            {"project_id": p, "authorization_id": "1"*64, "disclosure_digest": a["disclosure_digest"]},
+            {"project_id": p, "authorization_id": "2"*64, "disclosure_digest": b["disclosure_digest"]},
+        ]
+    finally:
+        reopened.close()
+
+
+def test_scoped_disclosure_rejects_changed_destination_and_authority(local):
+    store, p, q, *_ = local
+    turn = scoped_prepare(store, p, "1"*64, "a"*64)
+    def forbidden(_):
+        pytest.fail("Unapproved disclosure")
+    for project, grant, destination in [(p, "1"*64, "b"*64),
+                                       (p, "2"*64, "a"*64),
+                                       (q, "1"*64, "a"*64)]:
+        with pytest.raises(ValueError):
+            scoped_propose(store, project, turn, grant, destination, forbidden)
+    with pytest.raises(ValueError):
+        propose_local_turn(store, authorized_project_id=p,
+                           current_source_revision="a"*40,
+                           approved_wire_digest=turn["wire_digest"],
+                           adapter=forbidden, authorization_id="1"*64,
+                           destination_digest="a"*64)
+    with pytest.raises(ValueError):
+        scoped_prepare(store, p, "1"*64, None)
+    assert scoped_prepare(store, p, "1"*64, "a"*64) == turn
+    assert scoped_propose(store, p, turn, "1"*64, "a"*64, lambda _: "stop")["status"] == "no_proposal"
+
+
+def test_scoped_grant_survives_wire_change_and_legacy_history(local):
+    store, p, *_ = local
+    legacy = prepare(store, p)
+    assert propose(store, p, legacy, lambda _: "stop")["status"] == "no_proposal"
+    a = scoped_prepare(store, p, "1"*64, "a"*64)
+    assert a["wire_digest"] == legacy["wire_digest"]
+    assert scoped_propose(store, p, a, "1"*64, "a"*64, lambda _: "stop")["status"] == "no_proposal"
+    accept_first(store, p)
+    assert scoped_prepare(store, p, "1"*64, "a"*64)["status"] == "disclosure_already_consumed"
+    b = scoped_prepare(store, p, "2"*64, "a"*64)
+    assert b["wire_digest"] != a["wire_digest"]
+    assert scoped_propose(store, p, b, "2"*64, "a"*64, lambda _: "stop")["status"] == "no_proposal"
+
+
+def test_scoped_grant_transaction_rollback(local):
+    import sqlite3
+    store, p, *_ = local
+    turn = scoped_prepare(store, p, "1"*64, "a"*64)
+    with store.db.conn:
+        store.db.conn.execute("""
+            CREATE TRIGGER reject_legacy_marker BEFORE INSERT
+            ON cognitive_host_disclosures
+            BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END
+        """)
+    def forbidden(_):
+        pytest.fail("Adapter called before durable grant")
+    with pytest.raises(sqlite3.IntegrityError):
+        scoped_propose(store, p, turn, "1"*64, "a"*64, forbidden)
+    assert scoped_prepare(store, p, "1"*64, "a"*64) == turn
+    assert not store.db.conn.in_transaction
+    with store.db.conn:
+        store.db.conn.execute("DROP TRIGGER reject_legacy_marker")
+    assert scoped_propose(store, p, turn, "1"*64, "a"*64, lambda _: "stop")["status"] == "no_proposal"
+
+
+def test_scoped_grant_concurrent_consumption(local):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    store, p, *_ = local
+    turn = scoped_prepare(store, p, "1"*64, "a"*64)
+    barrier = Barrier(2, timeout=10)
+    calls = []
+    def adapter(wire):
+        calls.append(wire)
+        return "stop"
+    def compete(_):
+        barrier.wait()
+        try:
+            return scoped_propose(store, p, turn, "1"*64, "a"*64, adapter)["status"]
+        except ValueError:
+            return "blocked"
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(compete, range(2)))
+    assert sorted(results) == ["blocked", "no_proposal"]
+    assert calls == [turn["wire"]]
