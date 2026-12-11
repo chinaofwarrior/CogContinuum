@@ -15,6 +15,7 @@ import struct
 from time import monotonic
 
 from .identity import hex_value
+from .ledger import FederationLedger
 from .protocol import MAX_WIRE_BYTES, canonical, decode, digest, verify
 
 SCHEMA = "cogcontinuum/federation/transfer-offer/1"
@@ -167,12 +168,21 @@ def _write(connection, raw, deadline):
     connection.sendall(raw)
 
 
-def send_once(raw, offer, *, context, approved_digest, timeout=30):
-    """One exact approved transmission; ACK is not a core import receipt."""
+def send_once(ledger, offer, *, outbound_approval, context, approved_digest, timeout=30):
+    """Send only an approved durable outbox event under a current local grant.
+
+    The outbox read is the local release decision. Revocation after that read
+    cannot retract bytes from an already admitted in-flight transfer.
+    ACK is not a core import receipt.
+    """
     offer = _offer(offer)
     if hex_value(approved_digest) != prepare_send(offer):
         raise ValueError("Unapproved transfer")
     _context(context, client=True)
+    if not isinstance(ledger, FederationLedger):
+        raise ValueError("Scoped federation outbox required")
+    raw = ledger.read_outbound(offer["channel"], offer["event_id"],
+                               approved_digest=outbound_approval)
     _wire(raw, offer)
     deadline = _deadline(timeout)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as connection:
