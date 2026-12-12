@@ -61,3 +61,6 @@ deploy/private/
 
 # Private exact-offer ownership sidecars; never publish routing commitments.
 *.send-*.lock
+
+# Private supervised intake ownership (job and result files match *.local.json).
+.supervisor.lock

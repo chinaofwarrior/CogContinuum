@@ -247,6 +247,13 @@ def _send_owner(ledger, commitment):
     if database.stat().st_nlink != 1:
         raise ValueError("A single canonical local ledger file is required")
     path = database.with_name(database.name + ".send-" + commitment + ".lock")
+    with _local_owner(path):
+        yield
+
+
+@contextmanager
+def _local_owner(path):
+    """Nonblocking ownership of a stable private local lock inode."""
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
     flags |= getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     try:
