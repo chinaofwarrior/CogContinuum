@@ -6,6 +6,7 @@ The core Passport validator and importer remain authoritative.
 """
 from contextlib import contextmanager
 from pathlib import Path
+import json
 import os
 import re
 import sqlite3
@@ -136,6 +137,12 @@ class FederationLedger:
                 wire BLOB NOT NULL, approval TEXT NOT NULL,
                 applied INTEGER NOT NULL DEFAULT 0 CHECK(applied IN (0,1)),
                 PRIMARY KEY(channel,sequence))""")
+            columns = {row[1] for row in c.execute("PRAGMA table_info(events)")}
+            if "apply_attempts" not in columns:
+                # Legacy pending rows may already have committed to Core.
+                c.execute("ALTER TABLE events ADD COLUMN apply_attempts INTEGER NOT NULL DEFAULT 1 CHECK(apply_attempts>=0)")
+            if "decline_record" not in columns:
+                c.execute("ALTER TABLE events ADD COLUMN decline_record TEXT")
 
     def authorize(self, store, *, channel, peer_key, project, direction):
         """Trusted operator explicitly pins a peer, core file and local project."""
@@ -274,13 +281,19 @@ class FederationLedger:
                 if (existing["event_id"] != identity or existing["wire"] != raw
                         or existing["approval"] != approval):
                     raise ValueError("Conflicting causal event")
-                return {"event_id": identity, "status": "applied" if existing["applied"] else "pending"}
+                return {"event_id": identity, "status": self._status(existing)}
             seq, parent = self._head(c, p["channel"])
             if (seq, parent) != (p["sequence"], p["previous"]):
                 raise ValueError("Missing or mismatched causal parent")
-            c.execute("INSERT INTO events(channel,sequence,event_id,wire,approval) VALUES (?,?,?,?,?)",
+            c.execute("INSERT INTO events(channel,sequence,event_id,wire,approval,apply_attempts) VALUES (?,?,?,?,?,0)",
                       (p["channel"], seq, identity, raw, approval))
             return {"event_id": identity, "status": "pending"}
+
+    @staticmethod
+    def _status(row):
+        if row["applied"]:
+            return "applied"
+        return "declined" if row["decline_record"] is not None else "pending"
 
     def _pending(self, c, channel, event_id):
         g = self._grant(c, channel, "receive")
@@ -294,7 +307,7 @@ class FederationLedger:
                 or env["event_id"] != event_id
                 or row["approval"] != self._approval("receive", g, event_id)):
             raise ValueError("Inbox integrity mismatch")
-        if c.execute("SELECT 1 FROM events WHERE channel=? AND sequence<? AND applied=0",
+        if c.execute("SELECT 1 FROM events WHERE channel=? AND sequence<? AND applied=0 AND decline_record IS NULL",
                      (channel, row["sequence"])).fetchone():
             raise ValueError("Earlier event remains unapplied")
         return g, row, p
@@ -305,6 +318,7 @@ class FederationLedger:
             self._require_store(store, g)
             return {"project": g["project"], "local_database": g["core_path"], "bundle": p["bundle"],
                     "event_id": event_id, "already_applied": bool(row["applied"]),
+                    "already_declined": self._status(row) == "declined",
                     "approval": self._approval("apply", g, event_id),
                     "preview_approval": self._approval("preview_apply", g, event_id)}
 
@@ -321,35 +335,98 @@ class FederationLedger:
             self._require_store(store, g)
             if hex_value(approved_digest) != self._approval("preview_apply", g, event_id):
                 raise ValueError("Unapproved import preview")
-            if row["applied"]:
-                raise ValueError("Event already applied")
+            if self._status(row) != "pending":
+                raise ValueError("Event already " + self._status(row))
             bundle = p["bundle"]
             result = preview_passport_import(store, g["project"], bundle,
                                              expected_digest=bundle["digest"])
             return {"event_id": event_id, **result}
 
-    def apply(self, store, channel, event_id, *, approved_digest):
-        """Import through the existing atomic Passport kernel, then journal receipt.
+    def _decline_review(self, store, g, row, p):
+        from memory_server.cognitive_continuity import (
+            PassportRevisionConflict, preview_passport_import,
+        )
+        if row["applied"]:
+            raise ValueError("Event already applied")
+        if row["decline_record"] is not None:
+            return json.loads(row["decline_record"])
+        if row["apply_attempts"]:
+            raise ValueError("Uncertain prior import; reconcile by apply before decline")
+        bundle = p["bundle"]
+        try:
+            preview_passport_import(store, g["project"], bundle,
+                                    expected_digest=bundle["digest"])
+        except PassportRevisionConflict as conflict:
+            refs = {"local_ref": conflict.local_ref, "incoming_ref": conflict.incoming_ref}
+            return {**refs, "approval": self._approval(
+                "decline", g, digest([row["event_id"], refs]))}
+        raise ValueError("No verified revision conflict to decline")
 
-        Two separate databases are intentionally NOT described as one atomic
-        transaction. A crash after core commit leaves a pending event; explicit
-        replay uses idempotent Passport import. No external effects or automatic
-        retry. The grant pins the authorized core file and project; the host
-        must protect those files and their coordinated backups.
-        """
-        from memory_server.cognitive_continuity import import_passport
-
+    def prepare_decline(self, store, channel, event_id, *, approved_preview_digest):
+        """Review a verified revision conflict; no state change or new authority."""
         with _transaction(self.path) as c:
+            g, row, p = self._pending(c, channel, event_id)
+            self._require_store(store, g)
+            if hex_value(approved_preview_digest) != self._approval("preview_apply", g, event_id):
+                raise ValueError("Unapproved import preview")
+            return {"event_id": event_id, **self._decline_review(store, g, row, p)}
+
+    def decline(self, store, channel, event_id, *, approved_digest):
+        """Persist an independently approved refusal, never admit its cognition."""
+        with _transaction(self.path) as c:
+            g, row, p = self._pending(c, channel, event_id)
+            self._require_store(store, g)
+            review = self._decline_review(store, g, row, p)
+            if hex_value(approved_digest) != review["approval"]:
+                raise ValueError("Unapproved or stale conflict decline")
+            if row["decline_record"] is None:
+                c.execute("UPDATE events SET decline_record=? WHERE event_id=?",
+                          (json.dumps(review, sort_keys=True), event_id))
+            return {"event_id": event_id, "status": "declined", **review}
+
+    def apply(self, store, channel, event_id, *, approved_digest):
+        """Journal intent before Core import; reconcile uncertain attempts by replay.
+
+        Core and federation remain separate databases. A durable attempt marker
+        prevents refusal after a possible Core commit, including legacy rows.
+        """
+        from memory_server.cognitive_continuity import import_passport, PassportRevisionConflict
+
+        def checked(c):
             g, row, p = self._pending(c, channel, event_id)
             self._require_store(store, g)
             if hex_value(approved_digest) != self._approval("apply", g, event_id):
                 raise ValueError("Unapproved core import")
+            if self._status(row) == "declined":
+                raise ValueError("Event already declined")
+            return g, row, p
+
+        with _transaction(self.path) as c:
+            g, row, p = checked(c)
             if row["applied"]:
                 return {"event_id": event_id, "status": "already_applied"}
+            attempt = row["apply_attempts"] + 1
+            c.execute("UPDATE events SET apply_attempts=? WHERE event_id=?", (attempt, event_id))
+
+        conflict = None
+        with _transaction(self.path) as c:
+            g, row, p = checked(c)
+            if row["applied"]:
+                return {"event_id": event_id, "status": "already_applied"}
+            if row["apply_attempts"] != attempt:
+                raise ValueError("Import attempt superseded; reconcile by explicit replay")
             bundle = p["bundle"]
-            # Core import owns its own transaction. A revision collision leaves
-            # the inbox event intact and pending, without overwriting local history.
-            result = import_passport(store, g["project"], bundle,
-                                     expected_digest=bundle["digest"])
-            c.execute("UPDATE events SET applied=1 WHERE event_id=?", (event_id,))
-            return {"event_id": event_id, "status": "applied", "import": result}
+            try:
+                result = import_passport(store, g["project"], bundle,
+                                         expected_digest=bundle["digest"])
+            except PassportRevisionConflict as exc:
+                # Only a first attempt's definite Core rollback proves no
+                # earlier attempt could have committed. Any ambiguous history
+                # stays fenced, including failure of this ledger transaction.
+                if attempt == 1 and not store.db.conn.in_transaction:
+                    c.execute("UPDATE events SET apply_attempts=0 WHERE event_id=?", (event_id,))
+                conflict = exc
+            else:
+                c.execute("UPDATE events SET applied=1 WHERE event_id=?", (event_id,))
+                return {"event_id": event_id, "status": "applied", "import": result}
+        raise conflict

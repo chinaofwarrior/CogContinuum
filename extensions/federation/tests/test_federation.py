@@ -213,6 +213,10 @@ def test_crash_window_recovery_reuses_idempotent_core_import(nodes):
         apply(b, sb, channel, first["event_id"])
     assert sb.recall_revision(q, ref(old)) is not None
     assert receive(b, raw)["status"] == "pending"
+    review = b.prepare_apply(sb, channel, first["event_id"])
+    with pytest.raises(ValueError, match="Uncertain prior import"):
+        b.prepare_decline(sb, channel, first["event_id"],
+                          approved_preview_digest=review["preview_approval"])
     with sqlite3.connect(b.path) as c:
         c.execute("DROP TRIGGER fail_receipt")
     assert apply(b, sb, channel, first["event_id"])["import"]["unchanged"] == 1
@@ -571,3 +575,91 @@ def test_revision_conflict_reports_divergence_not_current_head(nodes):
     assert list(sb.db.conn.iterdump()) == before
     assert not sb.db.conn.in_transaction
     assert receive(b, wire)["status"] == "pending"
+
+
+def test_reviewed_conflict_decline_preserves_history_and_unblocks_independent_event(nodes):
+    ka, kb, a, b, sa, sb, p, q, other, channel = nodes
+    local = put(sb, q, "method", "Independent local version")
+    remote = put(sa, p, "method", "Independent remote version")
+    first, raw = send(ka, a, sa, channel, asset_ids=["method"])
+    independent = put(sa, p, "unrelated")
+    second, raw2 = send(ka, a, sa, channel, asset_ids=["unrelated"])
+    receive(b, raw)
+    receive(b, raw2)
+    identity = first["event_id"]
+    with pytest.raises(ValueError, match="Earlier"):
+        b.prepare_apply(sb, channel, second["event_id"])
+    before = list(sb.db.conn.iterdump())
+    review = b.prepare_apply(sb, channel, identity)
+    # A definitively rolled-back first apply remains eligible for refusal.
+    with pytest.raises(PassportRevisionConflict):
+        b.apply(sb, channel, identity, approved_digest=review["approval"])
+    with pytest.raises(ValueError, match="Unapproved import preview"):
+        b.prepare_decline(sb, channel, identity, approved_preview_digest=review["approval"])
+    refusal = b.prepare_decline(sb, channel, identity,
+                                approved_preview_digest=review["preview_approval"])
+    assert refusal["local_ref"] == ref(local)
+    assert refusal["incoming_ref"] == ref(remote)
+    with pytest.raises(ValueError, match="Unapproved or stale"):
+        b.decline(sb, channel, identity, approved_digest=review["approval"])
+    assert receive(b, raw)["status"] == "pending"
+    declined = b.decline(sb, channel, identity, approved_digest=refusal["approval"])
+    assert declined["status"] == "declined"
+    assert list(sb.db.conn.iterdump()) == before
+    b = FederationLedger(b.path, public_hex(kb))
+    assert receive(b, raw)["status"] == "declined"
+    assert b.decline(sb, channel, identity, approved_digest=refusal["approval"]) == declined
+    with pytest.raises(ValueError, match="already declined"):
+        b.apply(sb, channel, identity, approved_digest=review["approval"])
+    with pytest.raises(ValueError, match="already declined"):
+        b.preview_apply(sb, channel, identity, approved_digest=review["preview_approval"])
+    assert apply(b, sb, channel, second["event_id"])["status"] == "applied"
+    assert sb.recall_revision(q, ref(independent)) is not None
+    assert sb.recall_revision(q, ref(local)) is not None
+    assert sb.recall_revision(q, ref(remote)) is None
+    assert sb.recall_revision(other, ref(independent)) is None
+    # A later bundle containing the declined divergent history still conflicts.
+    put(sa, p, value="Remote successor", revision=1)
+    third, raw3 = send(ka, a, sa, channel, asset_ids=["method"])
+    receive(b, raw3)
+    with pytest.raises(PassportRevisionConflict):
+        apply(b, sb, channel, third["event_id"])
+
+
+def test_decline_requires_verified_conflict_and_active_grant(nodes):
+    ka, _, a, b, sa, sb, p, q, _, channel = nodes
+    put(sa, p)
+    first, raw = send(ka, a, sa, channel, asset_ids=["method"])
+    receive(b, raw)
+    identity = first["event_id"]
+    review = b.prepare_apply(sb, channel, identity)
+    with pytest.raises(ValueError, match="No verified revision conflict"):
+        b.prepare_decline(sb, channel, identity,
+                          approved_preview_digest=review["preview_approval"])
+    put(sb, q, value="Local independent revision")
+    refusal = b.prepare_decline(sb, channel, identity,
+                                approved_preview_digest=review["preview_approval"])
+    b.revoke(channel)
+    with pytest.raises(ValueError, match="No active"):
+        b.decline(sb, channel, identity, approved_digest=refusal["approval"])
+
+
+def test_legacy_pending_is_conservatively_fenced(nodes):
+    ka, kb, a, b, sa, sb, p, q, _, channel = nodes
+    put(sa, p)
+    put(sb, q, value="Local independent revision")
+    first, raw = send(ka, a, sa, channel, asset_ids=["method"])
+    receive(b, raw)
+    # Reproduce the previous ledger schema without new receipt columns.
+    with sqlite3.connect(b.path) as c:
+        c.execute("ALTER TABLE events DROP COLUMN decline_record")
+        c.execute("ALTER TABLE events DROP COLUMN apply_attempts")
+    b = FederationLedger(b.path, public_hex(kb))
+    identity = first["event_id"]
+    review = b.prepare_apply(sb, channel, identity)
+    with pytest.raises(PassportRevisionConflict):
+        b.apply(sb, channel, identity, approved_digest=review["approval"])
+    with pytest.raises(ValueError, match="Uncertain prior import"):
+        b.prepare_decline(sb, channel, identity,
+                          approved_preview_digest=review["preview_approval"])
+    assert receive(b, raw)["status"] == "pending"
