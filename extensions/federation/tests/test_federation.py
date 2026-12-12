@@ -663,3 +663,94 @@ def test_legacy_pending_is_conservatively_fenced(nodes):
         b.prepare_decline(sb, channel, identity,
                           approved_preview_digest=review["preview_approval"])
     assert receive(b, raw)["status"] == "pending"
+
+
+def test_signed_remote_revocation_stops_pending_import_and_preserves_history(nodes):
+    ka, kb, a, b, sa, sb, p, q, _, channel = nodes
+    old = put(sa, p)
+    first, raw1 = send(ka, a, sa, channel, asset_ids=["method"])
+    receive(b, raw1)
+    apply(b, sb, channel, first["event_id"])
+    new = put(sa, p, value="Synthetic second revision", revision=1)
+    second, raw2 = send(ka, a, sa, channel, asset_ids=["method"])
+    receive(b, raw2)
+    pending = b.prepare_apply(sb, channel, second["event_id"])
+    with pytest.raises(ValueError, match="Revoke locally"):
+        a.prepare_revocation_export(channel)
+    a.revoke(channel)
+    review = a.prepare_revocation_export(channel)
+    with pytest.raises(ValueError, match="Unapproved"):
+        a.export_revocation(ka, channel, approved_digest="0"*64)
+    with pytest.raises(ValueError, match="origin key"):
+        a.export_revocation(kb, channel, approved_digest=review["approval"])
+    notice = a.export_revocation(ka, channel, approved_digest=review["approval"])
+    assert notice == a.export_revocation(ka, channel, approved_digest=review["approval"])
+    assert p.encode() not in notice and b"Synthetic" not in notice
+    inbound = b.prepare_remote_revocation(notice)
+    assert not inbound["already_revoked"]
+    with pytest.raises(ValueError, match="Unapproved"):
+        b.accept_remote_revocation(notice, approved_digest=review["approval"])
+    assert b.prepare_apply(sb, channel, second["event_id"]) == pending
+    result = b.accept_remote_revocation(notice, approved_digest=inbound["approval"])
+    b = FederationLedger(b.path, public_hex(kb))
+    assert b.prepare_remote_revocation(notice)["already_revoked"]
+    assert b.accept_remote_revocation(notice, approved_digest=inbound["approval"]) == result
+    with pytest.raises(ValueError, match="No active"):
+        b.apply(sb, channel, second["event_id"], approved_digest=pending["approval"])
+    with pytest.raises(ValueError, match="No active"):
+        receive(b, raw2)
+    assert sb.recall_revision(q, ref(old)) is not None
+    assert sb.recall_revision(q, ref(new)) is None
+    with sqlite3.connect(b.path) as c:
+        assert c.execute("SELECT wire,approval FROM remote_revocations").fetchall() == [
+            (notice, inbound["approval"])]
+        assert c.execute("SELECT applied FROM events ORDER BY sequence").fetchall() == [(1,), (0,)]
+    fresh = "c"*64
+    a.authorize(sa, channel=fresh, peer_key=public_hex(kb), project=p, direction="send")
+    b.authorize(sb, channel=fresh, peer_key=public_hex(ka), project=q, direction="receive")
+    receive(b, send(ka, a, sa, fresh, asset_ids=["method"])[1])
+    assert b.accept_remote_revocation(notice, approved_digest=inbound["approval"]) == result
+    assert b.local_status(b.path, public_hex(kb))["active"]["receive_grants"] == 1
+
+
+def test_receiver_notice_blocks_sender_and_rejects_forged_scope(nodes):
+    from cogcontinuum_federation.protocol import revocation_payload, seal_revocation
+    ka, kb, a, b, sa, sb, p, q, _, channel = nodes
+    put(sa, p)
+    first, raw = send(ka, a, sa, channel, asset_ids=["method"])
+    b.revoke(channel)
+    review = b.prepare_revocation_export(channel)
+    notice = b.export_revocation(kb, channel, approved_digest=review["approval"])
+    forged = json.loads(notice)
+    forged["signature"] = "0"*128
+    with pytest.raises(ValueError, match="signature"):
+        a.prepare_remote_revocation(canonical(forged))
+    for recipient, candidate, direction in [
+        (a.subject, channel, "send"),
+        (subject_id(public_hex(new_key())), channel, "receive"),
+        (a.subject, "d"*64, "receive"),
+    ]:
+        invalid = seal_revocation(kb, revocation_payload(b.subject, recipient, candidate, direction))
+        with pytest.raises(ValueError):
+            a.prepare_remote_revocation(invalid)
+    wrong_key = new_key()
+    invalid = seal_revocation(wrong_key, revocation_payload(
+        subject_id(public_hex(wrong_key)), a.subject, channel, "receive"))
+    with pytest.raises(ValueError, match="Pinned revocation origin"):
+        a.prepare_remote_revocation(invalid)
+    assert a.read_outbound(channel, first["event_id"], approved_digest=first["approval"]) == raw
+    inbound = a.prepare_remote_revocation(notice)
+    # A failing journal write must not partially change the grant.
+    with sqlite3.connect(a.path) as c:
+        c.execute("""CREATE TRIGGER fail_revocation BEFORE INSERT ON remote_revocations
+            BEGIN SELECT RAISE(ABORT,'synthetic revocation failure'); END""")
+    with pytest.raises(sqlite3.IntegrityError):
+        a.accept_remote_revocation(notice, approved_digest=inbound["approval"])
+    assert a.read_outbound(channel, first["event_id"], approved_digest=first["approval"]) == raw
+    with sqlite3.connect(a.path) as c:
+        c.execute("DROP TRIGGER fail_revocation")
+    a.accept_remote_revocation(notice, approved_digest=inbound["approval"])
+    with pytest.raises(ValueError, match="No active"):
+        a.read_outbound(channel, first["event_id"], approved_digest=first["approval"])
+    with pytest.raises(ValueError, match="No active"):
+        a.prepare_send(sa, channel, asset_ids=["method"])

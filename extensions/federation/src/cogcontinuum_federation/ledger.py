@@ -13,7 +13,8 @@ import sqlite3
 import stat
 
 from .identity import hex_value, public_hex, subject_id
-from .protocol import digest, inspect, make_payload, seal, snapshot_bundle, verify
+from .protocol import (digest, inspect, make_payload, seal, snapshot_bundle, verify,
+                       revocation_payload, seal_revocation, inspect_revocation, verify_revocation)
 
 
 def _project(value):
@@ -148,6 +149,10 @@ class FederationLedger:
                 offer_digest TEXT NOT NULL,
                 PRIMARY KEY(event_id,offer_digest))""")
 
+            c.execute("""CREATE TABLE IF NOT EXISTS remote_revocations (
+                channel TEXT PRIMARY KEY REFERENCES grants(channel),
+                wire BLOB NOT NULL, approval TEXT NOT NULL)""")
+
     @staticmethod
     def local_status(path, local_public_key):
         """Local owner-only operational counts, not authorization or delivery proof.
@@ -233,6 +238,71 @@ class FederationLedger:
         with _transaction(self.path) as c:
             if c.execute("UPDATE grants SET revoked=1 WHERE channel=?", (channel,)).rowcount != 1:
                 raise ValueError("Unknown channel")
+
+    @staticmethod
+    def _known_grant(c, channel):
+        g = c.execute("SELECT * FROM grants WHERE channel=?", (hex_value(channel),)).fetchone()
+        if g is None:
+            raise ValueError("Unknown channel")
+        return g
+
+    def _revocation_export(self, c, channel):
+        g = self._known_grant(c, channel)
+        if not g["revoked"]:
+            raise ValueError("Revoke locally before exporting a notice")
+        p = revocation_payload(self.subject, g["peer"], g["channel"], g["direction"])
+        return p, self._approval("export_revocation", g, digest(p))
+
+    def prepare_revocation_export(self, channel):
+        """Review a minimal terminal notice for an already closed channel."""
+        with _transaction(self.path) as c:
+            p, approval = self._revocation_export(c, channel)
+            return {"payload": p, "approval": approval}
+
+    def export_revocation(self, key, channel, *, approved_digest):
+        """Sign a reviewed notice; never send automatically or reopen a grant."""
+        with _transaction(self.path) as c:
+            p, approval = self._revocation_export(c, channel)
+            if hex_value(approved_digest) != approval:
+                raise ValueError("Unapproved revocation export")
+            return seal_revocation(key, p)
+
+    def _remote_revocation(self, c, raw):
+        p = inspect_revocation(raw)["payload"]
+        g = self._known_grant(c, p["channel"])
+        env = verify_revocation(raw, g["peer_key"])
+        if (p["recipient"] != self.subject or p["origin"] != g["peer"]
+                or p["direction"] == g["direction"]):
+            raise ValueError("Remote revocation scope mismatch")
+        return g, env, self._approval("accept_remote_revocation", g, digest(env))
+
+    def prepare_remote_revocation(self, raw):
+        """Authenticate a peer's terminal notice; review local scope separately."""
+        with _transaction(self.path) as c:
+            g, env, approval = self._remote_revocation(c, raw)
+            return {"notice": env, "project": g["project"], "local_database": g["core_path"],
+                    "already_revoked": bool(g["revoked"]), "approval": approval}
+
+    def accept_remote_revocation(self, raw, *, approved_digest):
+        """Close the matching local grant and journal the notice atomically.
+
+        A duplicate may be checked after closure. No Core or event history is
+        altered; the existing active-grant gate rejects subsequent operations.
+        """
+        with _transaction(self.path) as c:
+            g, env, approval = self._remote_revocation(c, raw)
+            if hex_value(approved_digest) != approval:
+                raise ValueError("Unapproved remote revocation")
+            prior = c.execute("SELECT wire,approval FROM remote_revocations WHERE channel=?",
+                              (g["channel"],)).fetchone()
+            if prior is not None:
+                if prior["wire"] != raw or prior["approval"] != approval or not g["revoked"]:
+                    raise ValueError("Remote revocation record mismatch")
+            else:
+                c.execute("UPDATE grants SET revoked=1 WHERE channel=?", (g["channel"],))
+                c.execute("INSERT INTO remote_revocations VALUES (?,?,?)",
+                          (g["channel"], raw, approval))
+            return {"status": "channel_revoked", "channel": g["channel"]}
 
     @staticmethod
     def _grant(c, channel, direction):

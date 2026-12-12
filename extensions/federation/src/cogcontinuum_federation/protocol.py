@@ -125,3 +125,59 @@ def verify(raw, pinned_public_key):
     except InvalidSignature as exc:
         raise ValueError("Invalid event signature") from exc
     return envelope
+
+
+# Terminal control messages are distinct from the causal Passport stream.
+# They contain no project identifier, cognitive content or local file path.
+_REVOCATION_SCHEMA = "cogcontinuum/federation/channel-revocation/1"
+_REVOCATION_DOMAIN = b"cogcontinuum/federation/revocation/1\0"
+
+
+def revocation_payload(origin, recipient, channel, direction):
+    for value in (origin, recipient, channel):
+        hex_value(value)
+    if origin == recipient or direction not in ("send", "receive"):
+        raise ValueError("Invalid revocation scope")
+    return dict(schema=_REVOCATION_SCHEMA, origin=origin, recipient=recipient,
+                channel=channel, direction=direction)
+
+
+def seal_revocation(key, payload):
+    payload = decode(canonical(payload))
+    if (type(payload) is not dict
+            or set(payload) != {"schema", "origin", "recipient", "channel", "direction"}
+            or payload != revocation_payload(payload["origin"], payload["recipient"],
+                                     payload["channel"], payload["direction"])):
+        raise ValueError("Invalid revocation payload")
+    if subject_id(public_hex(key)) != payload["origin"]:
+        raise ValueError("Revocation origin key mismatch")
+    raw = canonical(payload)
+    return canonical({"payload": payload, "signature": key.sign(_REVOCATION_DOMAIN + raw).hex()})
+
+
+def inspect_revocation(raw):
+    if type(raw) is not bytes or len(raw) > 2048:
+        raise ValueError("Invalid revocation wire size")
+    env = decode(raw)
+    if type(env) is not dict or set(env) != {"payload", "signature"}:
+        raise ValueError("Invalid revocation envelope")
+    p = env["payload"]
+    if (type(p) is not dict
+            or set(p) != {"schema", "origin", "recipient", "channel", "direction"}
+            or p != revocation_payload(p["origin"], p["recipient"], p["channel"], p["direction"])):
+        raise ValueError("Invalid revocation payload")
+    hex_value(env["signature"], 128)
+    return env
+
+
+def verify_revocation(raw, pinned_public_key):
+    env = inspect_revocation(raw)
+    p = env["payload"]
+    if subject_id(pinned_public_key) != p["origin"]:
+        raise ValueError("Pinned revocation origin mismatch")
+    try:
+        public_key(pinned_public_key).verify(
+            bytes.fromhex(env["signature"]), _REVOCATION_DOMAIN + canonical(p))
+    except InvalidSignature as exc:
+        raise ValueError("Invalid revocation signature") from exc
+    return env
