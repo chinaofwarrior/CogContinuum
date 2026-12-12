@@ -18,7 +18,7 @@ from .identity import hex_value, load_private
 from .ledger import FederationLedger
 from .protocol import canonical, decode, digest
 from .transport import (
-    CLOSURE_SCHEMA, _local_owner, _offer, _output, _read_private, certificate_digest, client_tls, prepare_receive, prepare_send, receive_once,
+    CLOSURE_SCHEMA, _OwnerBusy, _local_owner, _offer, _output, _read_private, certificate_digest, client_tls, prepare_receive, prepare_send, receive_once,
     prepare_recovery, prepare_recovery_attempt, send_once, server_tls,
 )
 
@@ -77,6 +77,8 @@ def parser():
             cmd.add_argument("--ledger", required=True)
             cmd.add_argument("--local-public-key", required=True)
         cmd.add_argument("--timeout", type=int, choices=range(1, 121), default=30)
+    supervisor_status = commands.add_parser("supervisor-status", help="Private local intake history observation; no network")
+    supervisor_status.add_argument("--inbox", required=True)
     for name in ("supervisor-retire-review", "supervisor-retire"):
         cmd = commands.add_parser(name, help="Explicitly retire an uncertain local job; no network")
         cmd.add_argument("--inbox", required=True)
@@ -385,7 +387,7 @@ def _supervisor_publish(inbox, path, value):
         os.close(fd)
 
 
-def _supervisor_jobs(inbox):
+def _supervisor_history(inbox):
     groups = {suffix: set() for suffix in (_JOB, _CLAIM, _RESULT)}
     for path in inbox.iterdir():
         for suffix, group in groups.items():
@@ -397,12 +399,39 @@ def _supervisor_jobs(inbox):
     for job in claims:
         if decode(_read_private(inbox / (job + _CLAIM), 1024)) != {"job": job}:
             raise ValueError("Invalid intake claim")
+    completed, retired = set(), set()
     for job in results:
         value = decode(_read_private(inbox / (job + _RESULT), 1024))
-        if value not in ({"job": job, "status": "completed"},
-                         {"job": job, "status": "retired"}):
+        if value == {"job": job, "status": "completed"}:
+            completed.add(job)
+        elif value == {"job": job, "status": "retired"}:
+            retired.add(job)
+        else:
             raise ValueError("Invalid intake result")
-    return jobs - claims, claims - results
+    return jobs - claims, claims - results, completed, retired
+
+
+def _supervisor_jobs(inbox):
+    pending, uncertain, _, _ = _supervisor_history(inbox)
+    return pending, uncertain
+
+
+def _supervisor_status(args):
+    """Observe existing local history without creating or changing any marker."""
+    inbox = _supervisor_inbox(args.inbox)
+    pending, unresolved, completed, retired = _supervisor_history(inbox)
+    try:
+        with _local_owner(inbox / ".supervisor.lock", probe=True):
+            ownership = "unheld_at_probe"
+    except _OwnerBusy:
+        ownership = "held_at_probe"
+    except FileNotFoundError:
+        ownership = "not_recorded"
+    # The scan and ownership probe are separate observations, not a
+    # transaction or a liveness assertion. An unresolved claim can be active.
+    return {"status": "local_snapshot", "pending": len(pending),
+            "unresolved_claims": len(unresolved), "completed": len(completed),
+            "retired": len(retired), "ownership": ownership}
 
 
 def _supervisor_retire(args):
@@ -470,6 +499,9 @@ def _supervise(args, stop_requested):
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
+        if args.command == "supervisor-status":
+            _emit(_supervisor_status(args))
+            return 0
         if args.command.startswith("supervisor-retire"):
             _emit(_supervisor_retire(args))
             return 0
@@ -549,6 +581,8 @@ def main(argv=None):
         # TLS/filesystem exceptions may contain private paths. No traceback or
         # event body goes into routine process logs; the host can review locally.
         reason = ("Ledger status unavailable; review local configuration" if args.command in ("status", "offer-status")
+                  else "Supervisor observation unavailable; review local configuration"
+                  if args.command == "supervisor-status"
                   else "Recovery refused or unavailable; review local configuration"
                   if args.command.startswith("recovery-")
                   else "Revocation refused or unavailable; review local configuration"

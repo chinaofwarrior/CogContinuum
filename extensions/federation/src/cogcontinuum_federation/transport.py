@@ -251,10 +251,16 @@ def _send_owner(ledger, commitment):
         yield
 
 
+class _OwnerBusy(ValueError):
+    """The validated local ownership inode is currently locked."""
+
+
 @contextmanager
-def _local_owner(path):
-    """Nonblocking ownership of a stable private local lock inode."""
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+def _local_owner(path, *, probe=False):
+    """Acquire ownership, or briefly probe an existing POSIX inode read-only."""
+    if probe and os.name != "posix":
+        raise ValueError("POSIX ownership probe required")
+    flags = (os.O_RDONLY if probe else os.O_RDWR | os.O_CREAT) | getattr(os, "O_NOFOLLOW", 0)
     flags |= getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     try:
         before = path.lstat()
@@ -273,9 +279,9 @@ def _local_owner(path):
         if os.name == "posix":
             import fcntl
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, (fcntl.LOCK_SH if probe else fcntl.LOCK_EX) | fcntl.LOCK_NB)
             except BlockingIOError as exc:
-                raise ValueError("Exact offer already in flight") from exc
+                raise _OwnerBusy("Exact offer already in flight") from exc
         elif os.name == "nt":
             import msvcrt
             try:

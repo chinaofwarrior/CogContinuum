@@ -662,6 +662,34 @@ This is a local snapshot of durable ledger observations, not a readiness
 check, independently verifiable peer receipt, integrity audit, remote
 monitoring endpoint or cross-host health proof.
 
+### Local supervisor observation (POSIX)
+
+Use the existing private OS-account boundary to inspect an inbox while a
+supervisor is running or stopped:
+
+```sh
+python -m cogcontinuum_federation.cli supervisor-status --inbox /state/private/inbox
+```
+
+Use the same canonical absolute owner-only inbox as the supervisor. This
+command never creates an inbox or a lock file, never writes markers, opens no
+network connection and grants no authority. It reports only aggregate counts:
+`pending` (no claim), `unresolved_claims` (claim without a result),
+`completed` and `retired` (distinct valid result markers).
+An unresolved claim may be an active job, not a crashed job. A pending
+marker is not proof that its manifest is authorized or executable.
+
+The ownership field is a separate nonblocking shared-lock observation of
+the existing validated local inode: `held_at_probe`, `unheld_at_probe` or
+`not_recorded`. The brief probe can contend with a simultaneous exclusive
+acquisition; it is not a durable lease, PID check, liveness assertion or
+permission to restart or retire a job. The directory scan and probe are not
+atomic; concurrent publication may change the answer or yield an unavailable
+snapshot. Malformed history or an unsafe lock path fails closed. Do not
+automatically retry a transfer based on these observations. Use separately
+approved recovery or retirement after inspecting local evidence. Keep these
+counts private; they reveal activity levels.
+
 ## Isolated container runners
 
 ```sh
