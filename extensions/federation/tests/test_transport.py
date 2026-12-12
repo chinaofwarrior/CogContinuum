@@ -567,6 +567,10 @@ def test_ack_commit_failure_requires_recovery_and_revocation_retains_history(exc
         assert path.read_bytes() == wire
         assert FederationLedger.local_status(a.path, origin)["active"]["outbox_ack_recorded"] == 0
 
+        snapshot = FederationLedger(a.path, origin).local_status(a.path, origin)["active"]
+        assert snapshot["transport_offers_started"] == 1
+        assert snapshot["transport_offers_unconfirmed"] == 1
+
         # Revoke only after this independently approved recovery was admitted.
         original_record = a._record_transport_ack
         def record_after_revoke(*args, **kwargs):
@@ -586,6 +590,8 @@ def test_ack_commit_failure_requires_recovery_and_revocation_retains_history(exc
         status = reopened.local_status(a.path, origin)
         assert status["active"]["outbox_ack_recorded"] == 0
         assert status["revoked"]["outbox_ack_recorded"] == 1
+        assert status["revoked"]["transport_offers_started"] == 1
+        assert status["revoked"]["transport_offers_unconfirmed"] == 0
         with pytest.raises(ValueError, match="No active scoped grant"):
             send_once(reopened, offer, outbound_approval=outbound, context=client,
                       approved_digest=prepare_send(offer), timeout=1)
@@ -743,7 +749,10 @@ def test_closed_channel_notice_mtls_and_recovery(exchange, tls_material, tmp_pat
                     assert future.result(timeout=12)["status"] == (
                         "closure_file_reacknowledged" if recovery else "closure_file_published")
                 assert path.read_bytes() == raw
-                assert FederationLedger.local_status(a.path, public_hex(ka))["revoked"]["closure_ack_recorded"] == 1
+                snapshot = FederationLedger.local_status(a.path, public_hex(ka))["revoked"]
+                assert snapshot["closure_ack_recorded"] == 1
+                assert snapshot["transport_offers_started"] == 1
+                assert snapshot["transport_offers_unconfirmed"] == 0
                 assert FederationLedger.local_status(b.path, public_hex(kb))["active"]["receive_grants"] == 1
             # Transport never substitutes for the independent acceptance.
             accepted = b.prepare_remote_revocation(raw)
@@ -807,3 +816,74 @@ def test_status_does_not_migrate_legacy_closure_ack_schema(exchange):
     assert FederationLedger.local_status(a.path, origin)["revoked"]["closure_ack_recorded"] == 0
     with sqlite3.connect(a.path) as conn:
         assert conn.execute("SELECT 1 FROM sqlite_master WHERE name='revocation_transport_acks'").fetchone() is None
+
+
+def test_transport_intent_precedes_socket_and_is_exact_offer_scoped(exchange, tls_material, tmp_path, monkeypatch):
+    origin, _, _, _, _, channel, wire, a, outbound = exchange
+    client, server, _, _ = tls_material
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        offer = _offer(listener, origin, wire, tls_material)
+        output = tmp_path / "first.json"
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(receive_once, listener, offer, output, context=server,
+                                     approved_digest=prepare_receive(offer, output), timeout=10)
+            send_once(a, offer, outbound_approval=outbound, context=client,
+                      approved_digest=prepare_send(offer), timeout=10)
+            future.result(timeout=12)
+    # Same event, different reviewed endpoint: prior ACK is not its receipt.
+    second = dict(offer, port=1 if offer["port"] != 1 else 2)
+    def fail_socket(*args, **kwargs):
+        assert a.local_status(a.path, origin)["active"]["transport_offers_unconfirmed"] == 1
+        raise OSError("Synthetic interruption after intent commit")
+    with monkeypatch.context() as patch:
+        patch.setattr(socket, "socket", fail_socket)
+        with pytest.raises(OSError, match="Synthetic interruption"):
+            send_once(a, second, outbound_approval=outbound, context=client,
+                      approved_digest=prepare_send(second))
+    snapshot = FederationLedger(a.path, origin).local_status(a.path, origin)["active"]
+    assert snapshot["transport_offers_started"] == 2
+    assert snapshot["transport_offers_unconfirmed"] == 1
+    assert snapshot["outbox_ack_recorded"] == 1
+
+    third = dict(offer, port=3 if offer["port"] != 3 else 4)
+    def refuse_intent(*args, **kwargs):
+        raise OSError("Synthetic intent commit failure")
+    def unexpected_socket(*args, **kwargs):
+        pytest.fail("Network opened without durable intent")
+    with monkeypatch.context() as patch:
+        patch.setattr(a, "_record_transport_intent", refuse_intent)
+        patch.setattr(socket, "socket", unexpected_socket)
+        with pytest.raises(OSError, match="intent commit failure"):
+            send_once(a, third, outbound_approval=outbound, context=client,
+                      approved_digest=prepare_send(third))
+    assert a.local_status(a.path, origin)["active"] == snapshot
+
+    # A revoke between the first outbox read and intent admission still blocks.
+    original = a.read_outbound
+    def read_then_revoke(*args, **kwargs):
+        raw = original(*args, **kwargs)
+        a.revoke(channel)
+        return raw
+    with monkeypatch.context() as patch:
+        patch.setattr(a, "read_outbound", read_then_revoke)
+        patch.setattr(socket, "socket", unexpected_socket)
+        with pytest.raises(ValueError, match="No active scoped grant"):
+            send_once(a, third, outbound_approval=outbound, context=client,
+                      approved_digest=prepare_send(third))
+    assert a.local_status(a.path, origin)["revoked"]["transport_offers_started"] == 2
+
+
+def test_status_does_not_backfill_legacy_transport_intents(exchange):
+    import sqlite3
+    origin, _, _, _, _, _, _, a, _ = exchange
+    with sqlite3.connect(a.path) as conn:
+        conn.execute("DROP TABLE transport_intents")
+    snapshot = a.local_status(a.path, origin)["active"]
+    assert snapshot["transport_offers_started"] == snapshot["transport_offers_unconfirmed"] == 0
+    with sqlite3.connect(a.path) as conn:
+        assert conn.execute("SELECT 1 FROM sqlite_master WHERE name='transport_intents'").fetchone() is None
+    FederationLedger(a.path, origin)
+    with sqlite3.connect(a.path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM transport_intents").fetchone() == (0,)
