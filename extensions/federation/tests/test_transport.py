@@ -1705,3 +1705,64 @@ def test_supervisor_uncertain_claim_requires_explicit_retirement(tmp_path, monke
     path.unlink()
     with pytest.raises(ValueError):
         cli._supervisor_jobs(inbox)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Private POSIX durable intake")
+def test_supervisor_status_is_read_only_and_distinguishes_history(tmp_path, capsys):
+    from cogcontinuum_federation import cli
+    from cogcontinuum_federation.protocol import canonical
+    from cogcontinuum_federation.transport import _local_owner
+
+    inbox = tmp_path / "inbox"
+    inbox.mkdir(mode=0o700)
+    lock = inbox / ".supervisor.lock"
+    args = ["supervisor-status", "--inbox", str(inbox)]
+
+    def observe():
+        assert cli.main(args) == 0
+        return json.loads(capsys.readouterr().out)
+
+    expected = {"status": "local_snapshot", "pending": 0,
+                "unresolved_claims": 0, "completed": 0, "retired": 0,
+                "ownership": "not_recorded"}
+    assert observe() == expected
+    assert not list(inbox.iterdir())
+
+    for digit, result in (("a", None), ("b", None), ("c", "completed"), ("d", "retired")):
+        job = digit * 64
+        cli._supervisor_publish(inbox, inbox / (job + cli._JOB),
+                                {"schema": "cogcontinuum/federation/supervisor-job/1",
+                                 "manifest": str(tmp_path / "synthetic-private.json")})
+        if digit != "a":
+            cli._supervisor_publish(inbox, inbox / (job + cli._CLAIM), {"job": job})
+        if result:
+            cli._supervisor_publish(inbox, inbox / (job + cli._RESULT),
+                                    {"job": job, "status": result})
+
+    expected.update(pending=1, unresolved_claims=1, completed=1, retired=1)
+    before = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in inbox.iterdir()}
+    assert observe() == expected
+    assert {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in inbox.iterdir()} == before
+    with _local_owner(lock):
+        expected["ownership"] = "held_at_probe"
+        assert observe() == expected
+    expected["ownership"] = "unheld_at_probe"
+    assert observe() == expected
+    assert {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in inbox.iterdir()
+            if p != lock} == before
+
+    # Broken history and unsafe lock paths must not produce a healthy snapshot.
+    orphan = inbox / ("b" * 64 + cli._JOB)
+    orphan.unlink()
+    assert cli.main(args) == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "failed"
+    assert not orphan.exists()
+    orphan.write_bytes(before[orphan.name][0])
+    orphan.chmod(0o600)
+    lock.unlink()
+    lock.symlink_to(orphan)
+    assert cli.main(args) == 1
+    failure = capsys.readouterr().out
+    assert json.loads(failure)["status"] == "failed"
+    assert str(inbox) not in failure
+    assert lock.is_symlink()
