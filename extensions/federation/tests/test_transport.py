@@ -700,10 +700,10 @@ def test_status_does_not_migrate_legacy_revocation_schema(exchange):
         assert conn.execute("SELECT 1 FROM sqlite_master WHERE name='remote_revocations'").fetchone() is None
 
 
-def test_closed_channel_notice_mtls_and_recovery(exchange, tls_material, tmp_path):
+def test_closed_channel_notice_mtls_and_recovery(exchange, tls_material, tmp_path, monkeypatch):
     import sqlite3
     from cogcontinuum_federation.protocol import canonical, revocation_payload, seal_revocation
-    from cogcontinuum_federation.transport import make_closure_offer
+    from cogcontinuum_federation.transport import make_closure_offer, prepare_recovery, prepare_recovery_attempt
 
     # The exchange fixture does not expose its signing key; use an independent
     # fictional pair so both ledger directions and notice identity are explicit.
@@ -761,6 +761,20 @@ def test_closed_channel_notice_mtls_and_recovery(exchange, tls_material, tmp_pat
                 assert FederationLedger.local_offer_status(
                     a.path, public_hex(ka), alternate)["observation"] == "not_recorded"
                 assert FederationLedger.local_status(b.path, public_hex(kb))["active"]["receive_grants"] == 1
+            # A closed grant still allows only the exact bounded closure retry.
+            def interrupted(*args, **kwargs):
+                raise OSError("Synthetic closure interruption")
+            with monkeypatch.context() as patch:
+                patch.setattr(socket, "socket", interrupted)
+                with pytest.raises(OSError):
+                    send_once(a, alternate, notice=raw, context=client,
+                              approved_digest=prepare_send(alternate))
+                a.create_recovery(alternate, max_attempts=1, approved_digest=prepare_recovery(alternate, 1))
+                with pytest.raises(OSError):
+                    send_once(a, alternate, notice=raw, context=client,
+                              approved_digest=prepare_send(alternate), recovery_attempt=1,
+                              recovery_approval=prepare_recovery_attempt(alternate, 1))
+            assert a.local_recovery_status(a.path, public_hex(ka), alternate)["status"] == "exhausted"
             # Transport never substitutes for the independent acceptance.
             accepted = b.prepare_remote_revocation(raw)
             b.accept_remote_revocation(raw, approved_digest=accepted["approval"])
@@ -1035,7 +1049,12 @@ def test_bounded_recovery_cli_and_actual_delivery(exchange, tls_material, tmp_pa
         with ThreadPoolExecutor(max_workers=1) as executor:
             future = executor.submit(receive_once, listener, offer, path, context=server,
                                      approved_digest=prepare_receive(offer, path), timeout=10)
-            assert retry(2, sender_review["recovery_approval"])["status"] == "peer_file_acknowledged"
+            sent = _cli("send", *common, "--outbound-approval", outbound,
+                        "--ca", str(tmp_path / "ca.pem"), "--cert", str(tmp_path / "synthetic-client.pem"),
+                        "--key", str(tmp_path / "synthetic-client.key"), "--timeout", "10",
+                        "--approved-digest", approval, "--recovery-attempt", "2",
+                        "--recovery-approval", sender_review["recovery_approval"])
+            assert json.loads(sent.stdout)["status"] == "peer_file_acknowledged"
             future.result(timeout=12)
         assert path.read_bytes() == wire
         state = run("recovery-status")[1]
