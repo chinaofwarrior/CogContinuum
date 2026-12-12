@@ -12,6 +12,9 @@ license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 dependencies = ["cryptography>=41,<48"]
 
+[project.scripts]
+cogcontinuum-federation = "cogcontinuum_federation.cli:main"
+
 [project.optional-dependencies]
 dev = ["pytest>=8"]
 
