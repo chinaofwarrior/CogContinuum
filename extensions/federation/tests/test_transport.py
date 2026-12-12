@@ -1329,3 +1329,106 @@ def test_reviewed_recovery_worklist_stops_on_unknown_and_reopens_without_retry(
         assert a.local_recovery_status(a.path, origin, offers[0])["admitted"] == 1
         with pytest.raises(BlockingIOError):
             listeners[0].accept()
+
+
+def test_reviewed_receive_session_mixed_wires_and_fail_closed(exchange, tls_material, tmp_path):
+    from cogcontinuum_federation.protocol import canonical
+    from cogcontinuum_federation.transport import make_closure_offer
+
+    origin, b, _, _, _, _, wire, a, outbound = exchange
+    client, _, client_pin, server_pin = tls_material
+    key = new_key()
+    terminal = FederationLedger(tmp_path / "session-terminal.db", public_hex(key))
+    db = MemoryDB(str(tmp_path / "session-terminal-core.db"))
+    try:
+        store = CognitiveStore(db)
+        project = db.create_project("synthetic terminal")["id"]
+        channel = "e" * 64
+        terminal.authorize(store, channel=channel, peer_key=b._local_public_key,
+                           project=project, direction="send")
+        terminal.revoke(channel)
+        closure_review = terminal.prepare_revocation_export(channel)
+        closure = terminal.export_revocation(key, channel, approved_digest=closure_review["approval"])
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            host, port = reservation.getsockname()
+            passport_offer = _offer(reservation, origin, wire, tls_material)
+        closure_offer = make_closure_offer(closure, origin_key=public_hex(key), host=host, port=port,
+                                           client_cert=client_pin, server_cert=server_pin)
+        assert passport_offer["recipient"] == closure_offer["recipient"]
+        outputs = [(tmp_path / name).resolve() for name in ("session-passport.json", "session-closure.json")]
+        offers = [passport_offer, closure_offer]
+        manifest_path = tmp_path / "private-receive-worklist.json"
+
+        def manifest(recover=False):
+            return {"schema": "cogcontinuum/federation/receive-worklist/1",
+                    "items": [dict(offer=offer, output=str(output), recover_existing=recover,
+                                   receive_approval=prepare_receive(offer, output, recover_existing=recover))
+                              for offer, output in zip(offers, outputs)]}
+
+        def save(value):
+            manifest_path.write_bytes(canonical(value))
+            manifest_path.chmod(0o600)
+
+        common = ["--manifest", str(manifest_path), "--ca", str(tmp_path / "ca.pem"),
+                  "--cert", str(tmp_path / "synthetic-server.pem"),
+                  "--key", str(tmp_path / "synthetic-server.key"), "--timeout", "10"]
+        original = manifest()
+        save(original)
+        review = json.loads(_cli("receive-run-review", *common).stdout)
+        assert review["status"] == "review_only" and review["items"] == 2
+        assert _cli("receive-run", *common, "--approved-digest", "0" * 64,
+                    check=False).returncode == 1
+        save(dict(original, items=list(reversed(original["items"]))))
+        assert _cli("receive-run", *common, "--approved-digest", review["approval"],
+                    check=False).returncode == 1
+        save(dict(original, items=original["items"] + [original["items"][0]]))
+        assert _cli("receive-run-review", *common, check=False).returncode == 1
+        save(original)
+        assert not any(output.exists() for output in outputs)
+
+        def run_session(approval, dispatch):
+            process = subprocess.Popen(
+                [sys.executable, "-m", "cogcontinuum_federation.cli", "receive-run", *common,
+                 "--approved-digest", approval], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    ready = executor.submit(process.stdout.readline).result(timeout=15)
+                assert json.loads(ready) == {"status": "listening_for_approved_worklist", "items": 2}
+                dispatch()
+                rest, err = process.communicate(timeout=15)
+                assert not err
+                for private in (origin, public_hex(key), str(manifest_path), passport_offer["event_id"]):
+                    assert private not in rest
+                return process.returncode, json.loads(rest)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                process.communicate(timeout=15)
+
+        def send_both():
+            assert send_once(a, passport_offer, outbound_approval=outbound, context=client,
+                             approved_digest=prepare_send(passport_offer), timeout=10)["status"] == "peer_file_acknowledged"
+            assert send_once(terminal, closure_offer, notice=closure, context=client,
+                             approved_digest=prepare_send(closure_offer), timeout=10)["status"] == "peer_closure_file_acknowledged"
+
+        assert run_session(review["approval"], send_both) == (0, {"status": "completed", "acknowledged": 2})
+        assert [output.read_bytes() for output in outputs] == [wire, closure]
+        assert b.local_status(b.path, b._local_public_key)["active"]["inbox"]["pending"] == 0
+        # A previous successful publication does not authorize re-ack or overwrite.
+        assert _cli("receive-run", *common, "--approved-digest", review["approval"],
+                    check=False).returncode == 1
+        save(manifest(recover=True))
+        recovery = json.loads(_cli("receive-run-review", *common).stdout)
+        assert recovery["approval"] != review["approval"]
+
+        def disconnect_first():
+            with socket.create_connection((host, port), timeout=5):
+                pass
+
+        assert run_session(recovery["approval"], disconnect_first) == (
+            1, {"status": "blocked", "acknowledged": 0, "blocked_index": 1})
+        assert [output.read_bytes() for output in outputs] == [wire, closure]
+        assert run_session(recovery["approval"], send_both) == (0, {"status": "completed", "acknowledged": 2})
+    finally:
+        db.close()

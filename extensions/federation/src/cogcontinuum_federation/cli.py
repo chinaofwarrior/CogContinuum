@@ -58,6 +58,13 @@ def parser():
         cmd.add_argument("--timeout", type=int, choices=range(1, 121), default=30)
         if name == "recovery-run":
             cmd.add_argument("--approved-digest", required=True)
+    for name in ("receive-run-review", "receive-run"):
+        cmd = commands.add_parser(name, help="Bounded ordered private receive session")
+        for arg in ("manifest", "ca", "cert", "key"):
+            cmd.add_argument("--" + arg, required=True)
+        cmd.add_argument("--timeout", type=int, choices=range(1, 121), default=30)
+        if name == "receive-run":
+            cmd.add_argument("--approved-digest", required=True)
     for name in ("revocation-export-review", "revocation-export",
                  "revocation-accept-review", "revocation-accept"):
         cmd = commands.add_parser(name, help="Local signed closure notice; no network")
@@ -228,6 +235,77 @@ def _run_recovery_worklist(args):
     return 0, result
 
 
+def _receive_worklist(args):
+    manifest = decode(_read_private(Path(args.manifest), 65536))
+    if (type(manifest) is not dict or set(manifest) != {"schema", "items"}
+            or manifest["schema"] != "cogcontinuum/federation/receive-worklist/1"
+            or type(manifest["items"]) is not list or not 1 <= len(manifest["items"]) <= 16):
+        raise ValueError("Invalid bounded receive worklist")
+    endpoint, seen, destinations = None, set(), set()
+    for item in manifest["items"]:
+        if (type(item) is not dict
+                or set(item) != {"offer", "output", "recover_existing", "receive_approval"}
+                or type(item["output"]) is not str or not Path(item["output"]).is_absolute()
+                or type(item["recover_existing"]) is not bool):
+            raise ValueError("Invalid receive worklist entry")
+        offer = _offer(item["offer"])
+        scope = (offer["host"], offer["port"], offer["server_cert"], offer["recipient"])
+        if endpoint is None:
+            endpoint = scope
+        if endpoint != scope:
+            raise ValueError("One exact endpoint and recipient required")
+        output = _output(item["output"], recover_existing=item["recover_existing"])
+        commitment = prepare_send(offer)
+        if commitment in seen or str(output) in destinations or str(output) != item["output"]:
+            raise ValueError("Duplicate offer, destination or noncanonical path")
+        seen.add(commitment)
+        destinations.add(str(output))
+        if item["receive_approval"] != prepare_receive(
+                offer, output, recover_existing=item["recover_existing"]):
+            raise ValueError("Exact individual receive approval required")
+    paths = {k: os.path.abspath(getattr(args, k)) for k in ("ca", "cert", "key")}
+    if certificate_digest(paths["cert"]) != endpoint[2]:
+        raise ValueError("Session certificate differs from reviewed endpoint")
+    approval = digest(["cogcontinuum/receive-worklist-approval/1",
+                       manifest, paths, args.timeout])
+    return manifest["items"], endpoint, paths, approval
+
+
+def _bind_listener(listener, host, port):
+    # A restarted POSIX listener can reclaim its own port after TIME_WAIT,
+    # not another active listener. Do not use Windows SO_REUSEADDR.
+    if os.name == "posix":
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind((host, port))
+    listener.listen(1)
+
+
+def _run_receive_worklist(args):
+    items, endpoint, paths, approval = _receive_worklist(args)
+    if args.command == "receive-run-review":
+        return 0, {"status": "review_only", "items": len(items), "approval": approval}
+    if not hmac.compare_digest(hex_value(args.approved_digest), approval):
+        raise ValueError("Unapproved receive worklist")
+    context = server_tls(ca_file=paths["ca"], cert_file=paths["cert"], key_file=paths["key"])
+    result = {"status": "completed", "acknowledged": 0}
+    index = 1
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            _bind_listener(listener, endpoint[0], endpoint[1])
+            _emit({"status": "listening_for_approved_worklist", "items": len(items)})
+            for index, item in enumerate(items, 1):
+                receive_once(listener, item["offer"], item["output"], context=context,
+                             approved_digest=item["receive_approval"], timeout=args.timeout,
+                             recover_existing=item["recover_existing"])
+                result["acknowledged"] += 1
+    except (ValueError, OSError, RuntimeError, KeyboardInterrupt):
+        # Publication may have completed before an ACK failure. Never infer
+        # success, overwrite a quarantine, or advance past an unknown result.
+        result.update(status="blocked", blocked_index=index)
+        return 1, result
+    return 0, result
+
+
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
@@ -240,6 +318,10 @@ def main(argv=None):
             return 0
         if args.command in ("recovery-run-review", "recovery-run"):
             code, result = _run_recovery_worklist(args)
+            _emit(result)
+            return code
+        if args.command in ("receive-run-review", "receive-run"):
+            code, result = _run_receive_worklist(args)
             _emit(result)
             return code
         if args.command.startswith("recovery-"):
@@ -270,13 +352,7 @@ def main(argv=None):
             context = server_tls(**material)
             # Validate approval and TLS material before opening any listener.
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-                # Permit a restarted POSIX listener to reclaim its own port
-                # after TIME_WAIT, not another active listener. Windows has
-                # different SO_REUSEADDR ownership semantics; leave it off.
-                if os.name == "posix":
-                    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                listener.bind((offer["host"], offer["port"]))
-                listener.listen(1)
+                _bind_listener(listener, offer["host"], offer["port"])
                 _emit({"status": "listening_for_approved_event", "event_id": offer["event_id"]})
                 result = receive_once(listener, offer, args.output, context=context,
                                       approved_digest=args.approved_digest, timeout=args.timeout,
