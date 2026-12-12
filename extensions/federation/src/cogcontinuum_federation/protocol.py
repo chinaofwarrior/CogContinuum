@@ -143,8 +143,11 @@ def revocation_payload(origin, recipient, channel, direction):
 
 
 def seal_revocation(key, payload):
-    if payload != revocation_payload(payload["origin"], payload["recipient"],
-                                     payload["channel"], payload["direction"]):
+    payload = decode(canonical(payload))
+    if (type(payload) is not dict
+            or set(payload) != {"schema", "origin", "recipient", "channel", "direction"}
+            or payload != revocation_payload(payload["origin"], payload["recipient"],
+                                     payload["channel"], payload["direction"])):
         raise ValueError("Invalid revocation payload")
     if subject_id(public_hex(key)) != payload["origin"]:
         raise ValueError("Revocation origin key mismatch")
