@@ -1548,3 +1548,160 @@ def test_recovery_worklist_sigterm_drains_ack_and_preserves_next_budget(
         assert second.read_bytes() == wire
         assert a.local_recovery_status(a.path, origin, offers[0])["admitted"] == 1
         assert a.local_recovery_status(a.path, origin, offers[1])["admitted"] == 1
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Private POSIX durable intake")
+def test_supervisors_run_approved_worklists_and_keep_terminal_observations(
+        exchange, tls_material, tmp_path, monkeypatch):
+    import signal
+    from time import monotonic, sleep
+    from cogcontinuum_federation import transport
+    from cogcontinuum_federation.protocol import canonical
+
+    origin, _, _, _, _, _, wire, a, outbound = exchange
+    client, _, _, _ = tls_material
+    with socket.socket() as reserve:
+        reserve.bind(("127.0.0.1", 0))
+        offer = _offer(reserve, origin, wire, tls_material)
+
+    def disconnected(*args, **kwargs):
+        raise OSError("Synthetic interruption before connection")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(socket, "socket", disconnected)
+        with pytest.raises(OSError):
+            send_once(a, offer, outbound_approval=outbound, context=client,
+                      approved_digest=prepare_send(offer))
+    a.create_recovery(offer, max_attempts=1,
+                      approved_digest=transport.prepare_recovery(offer, 1))
+    output = tmp_path / "supervised-wire.json"
+    configs = []
+    for mode, role, item in (
+        ("receive", "server", dict(offer=offer, output=str(output),
+                                  recover_existing=False,
+                                  receive_approval=prepare_receive(offer, output))),
+        ("recovery", "client", dict(offer=offer, attempt=1, send_approval=prepare_send(offer),
+                                   recovery_approval=transport.prepare_recovery_attempt(offer, 1),
+                                   outbound_approval=outbound, notice=None)),
+    ):
+        inbox = tmp_path / (mode + "-inbox")
+        inbox.mkdir(mode=0o700)
+        manifest = tmp_path / (mode + "-manifest.json")
+        manifest.write_bytes(canonical({"schema": "cogcontinuum/federation/" + mode + "-worklist/1",
+                                        "items": [item]}))
+        manifest.chmod(0o600)
+        common = ["--ca", str(tmp_path / "ca.pem"), "--cert", str(tmp_path / ("synthetic-" + role + ".pem")),
+                  "--key", str(tmp_path / ("synthetic-" + role + ".key")), "--timeout", "10"]
+        if mode == "recovery":
+            common += ["--ledger", a.path, "--local-public-key", origin]
+        approval = json.loads(_cli(mode + "-run-review", *common, "--manifest", str(manifest)).stdout)["approval"]
+        job = inbox / (approval + ".job.local.json")
+        job.write_bytes(canonical({"schema": "cogcontinuum/federation/supervisor-job/1",
+                                  "manifest": str(manifest)}))
+        job.chmod(0o600)
+        configs.append((["supervise-" + mode, *common, "--inbox", str(inbox)],
+                        inbox, approval))
+
+    def launch(cmd):
+        return subprocess.Popen([sys.executable, "-m", "cogcontinuum_federation.cli", *cmd],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    processes = []
+    try:
+        receiver = launch(configs[0][0])
+        processes.append(receiver)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            try:
+                for expected in ("supervising_private_inbox", "listening_for_approved_worklist"):
+                    line = executor.submit(receiver.stdout.readline).result(timeout=15)
+                    assert json.loads(line)["status"] == expected
+            except BaseException:
+                receiver.kill()
+                raise
+        sender = launch(configs[1][0])
+        processes.append(sender)
+        deadline = monotonic() + 15
+        for _, inbox, approval in configs:
+            marker = inbox / (approval + ".result.local.json")
+            while not marker.exists() and monotonic() < deadline:
+                sleep(0.05)
+            assert json.loads(marker.read_bytes()) == {"job": approval, "status": "completed"}
+            assert json.loads((inbox / (approval + ".claim.local.json")).read_bytes()) == {"job": approval}
+        assert output.read_bytes() == wire
+        assert a.local_recovery_status(a.path, origin, offer)["ack_recorded"]
+        assert a.local_recovery_status(a.path, origin, offer)["admitted"] == 1
+        concurrent = subprocess.run(
+            [sys.executable, "-m", "cogcontinuum_federation.cli", *configs[1][0]],
+            capture_output=True, text=True, timeout=10)
+        assert concurrent.returncode == 1
+        for process in processes:
+            process.send_signal(signal.SIGTERM)
+            out, err = process.communicate(timeout=15)
+            assert not err and process.returncode == 2
+            assert json.loads(out.splitlines()[-1]) == {"status": "stopped", "completed": 1}
+        # Completed receiver work is not re-opened (its destination already exists).
+        # The restarted supervisor stays idle instead of attempting another send.
+        for cmd, _, _ in configs:
+            process = launch(cmd)
+            processes.append(process)
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                try:
+                    assert json.loads(executor.submit(process.stdout.readline).result(timeout=10))["status"] == "supervising_private_inbox"
+                except BaseException:
+                    process.kill()
+                    raise
+            process.send_signal(signal.SIGTERM)
+            out, err = process.communicate(timeout=10)
+            assert not err and process.returncode == 2
+            assert json.loads(out.splitlines()[-1]) == {"status": "stopped", "completed": 0}
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+            process.communicate(timeout=10)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Private POSIX durable intake")
+def test_supervisor_uncertain_claim_requires_explicit_retirement(tmp_path, monkeypatch):
+    from argparse import Namespace
+    from cogcontinuum_federation import cli
+    from cogcontinuum_federation.protocol import canonical
+
+    inbox = tmp_path / "inbox"
+    inbox.mkdir(mode=0o700)
+    job = "a" * 64
+    path = inbox / (job + cli._JOB)
+    path.write_bytes(canonical({"schema": "cogcontinuum/federation/supervisor-job/1",
+                                "manifest": str(tmp_path / "synthetic-manifest.json")}))
+    path.chmod(0o600)
+    args = Namespace(command="supervise-recovery", inbox=str(inbox))
+    monkeypatch.setattr(cli, "_recovery_worklist", lambda work: (None, None, job))
+    calls = []
+
+    def crash(work, stop):
+        assert (inbox / (job + cli._CLAIM)).is_file()
+        calls.append(work.approved_digest)
+        raise RuntimeError("Synthetic crash after durable claim")
+
+    monkeypatch.setattr(cli, "_run_recovery_worklist", crash)
+    with pytest.raises(RuntimeError):
+        cli._supervise(args, lambda: False)
+    assert calls == [job]
+    assert cli._supervise(args, lambda: False) == (1, {"status": "blocked", "completed": 0})
+    assert calls == [job]
+    retirement = Namespace(command="supervisor-retire-review", inbox=str(inbox), job=job)
+    approval = cli._supervisor_retire(retirement)["approval"]
+    retirement.command = "supervisor-retire"
+    retirement.approved_digest = "0" * 64
+    with pytest.raises(ValueError):
+        cli._supervisor_retire(retirement)
+    retirement.approved_digest = approval
+    assert cli._supervisor_retire(retirement) == {"status": "retired"}
+    assert cli._supervisor_jobs(inbox) == (set(), set())
+    assert calls == [job]
+    with pytest.raises(ValueError):
+        cli._supervisor_retire(retirement)
+    # Orphaned durable history must block, not look like a fresh job.
+    path.unlink()
+    with pytest.raises(ValueError):
+        cli._supervisor_jobs(inbox)
