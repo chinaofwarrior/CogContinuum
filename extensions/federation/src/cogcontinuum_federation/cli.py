@@ -11,12 +11,14 @@ from pathlib import Path
 import signal
 import socket
 import sqlite3
+import stat
+from time import sleep
 
 from .identity import hex_value, load_private
 from .ledger import FederationLedger
 from .protocol import canonical, decode, digest
 from .transport import (
-    CLOSURE_SCHEMA, _offer, _output, _read_private, certificate_digest, client_tls, prepare_receive, prepare_send, receive_once,
+    CLOSURE_SCHEMA, _local_owner, _offer, _output, _read_private, certificate_digest, client_tls, prepare_receive, prepare_send, receive_once,
     prepare_recovery, prepare_recovery_attempt, send_once, server_tls,
 )
 
@@ -66,6 +68,20 @@ def parser():
             cmd.add_argument("--" + arg, required=True)
         cmd.add_argument("--timeout", type=int, choices=range(1, 121), default=30)
         if name == "receive-run":
+            cmd.add_argument("--approved-digest", required=True)
+    for name in ("supervise-recovery", "supervise-receive"):
+        cmd = commands.add_parser(name, help="Private local approved-worklist intake")
+        for arg in ("inbox", "ca", "cert", "key"):
+            cmd.add_argument("--" + arg, required=True)
+        if name == "supervise-recovery":
+            cmd.add_argument("--ledger", required=True)
+            cmd.add_argument("--local-public-key", required=True)
+        cmd.add_argument("--timeout", type=int, choices=range(1, 121), default=30)
+    for name in ("supervisor-retire-review", "supervisor-retire"):
+        cmd = commands.add_parser(name, help="Explicitly retire an uncertain local job; no network")
+        cmd.add_argument("--inbox", required=True)
+        cmd.add_argument("--job", required=True, help="Exact worklist approval digest")
+        if name == "supervisor-retire":
             cmd.add_argument("--approved-digest", required=True)
     for name in ("revocation-export-review", "revocation-export",
                  "revocation-accept-review", "revocation-accept"):
@@ -340,9 +356,128 @@ def _run_receive_worklist(args, stop_requested=lambda: False):
     return 0, result
 
 
+_JOB = ".job.local.json"
+_CLAIM = ".claim.local.json"
+_RESULT = ".result.local.json"
+
+
+def _supervisor_inbox(value):
+    # Directory fsync and local lock semantics are deliberately POSIX-only.
+    path = Path(value)
+    if os.name != "posix" or not path.is_absolute() or path.resolve(strict=True) != path:
+        raise ValueError("Canonical private POSIX inbox required")
+    info = path.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) & 0o077):
+        raise ValueError("Owner-only inbox required")
+    return path
+
+
+def _supervisor_publish(inbox, path, value):
+    # Reuse the existing atomic no-overwrite publication. Sync the containing
+    # directory as well: no dispatch before the durable claim is committed.
+    from memory_server.passport_cli import _write_new
+    _write_new(path, canonical(value))
+    fd = os.open(inbox, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _supervisor_jobs(inbox):
+    groups = {suffix: set() for suffix in (_JOB, _CLAIM, _RESULT)}
+    for path in inbox.iterdir():
+        for suffix, group in groups.items():
+            if path.name.endswith(suffix):
+                group.add(hex_value(path.name[:-len(suffix)]))
+    jobs, claims, results = (groups[suffix] for suffix in (_JOB, _CLAIM, _RESULT))
+    if not results <= claims <= jobs:
+        raise ValueError("Incomplete private intake history")
+    for job in claims:
+        if decode(_read_private(inbox / (job + _CLAIM), 1024)) != {"job": job}:
+            raise ValueError("Invalid intake claim")
+    for job in results:
+        value = decode(_read_private(inbox / (job + _RESULT), 1024))
+        if value not in ({"job": job, "status": "completed"},
+                         {"job": job, "status": "retired"}):
+            raise ValueError("Invalid intake result")
+    return jobs - claims, claims - results
+
+
+def _supervisor_retire(args):
+    inbox = _supervisor_inbox(args.inbox)
+    job = hex_value(args.job)
+    with _local_owner(inbox / ".supervisor.lock"):
+        _, uncertain = _supervisor_jobs(inbox)
+        if job not in uncertain:
+            raise ValueError("Uncertain claimed job required")
+        approval = digest(["cogcontinuum/supervisor-retire/1", str(inbox), job])
+        if args.command.endswith("review"):
+            return {"status": "review_only", "approval": approval}
+        if not hmac.compare_digest(hex_value(args.approved_digest), approval):
+            raise ValueError("Independent retirement approval required")
+        # This is not a transfer ACK, cancellation, budget reset or import.
+        _supervisor_publish(inbox, inbox / (job + _RESULT),
+                            {"job": job, "status": "retired"})
+        return {"status": "retired"}
+
+
+def _supervise(args, stop_requested):
+    inbox = _supervisor_inbox(args.inbox)
+    recovery = args.command == "supervise-recovery"
+    review = _recovery_worklist if recovery else _receive_worklist
+    run = _run_recovery_worklist if recovery else _run_receive_worklist
+    completed = 0
+    with _local_owner(inbox / ".supervisor.lock"):
+        _emit({"status": "supervising_private_inbox"})
+        while not stop_requested():
+            pending, uncertain = _supervisor_jobs(inbox)
+            if uncertain:
+                return 1, {"status": "blocked", "completed": completed}
+            if not pending:
+                sleep(0.25)
+                continue
+            job = min(pending)
+            envelope = decode(_read_private(inbox / (job + _JOB), 8192))
+            if (type(envelope) is not dict or set(envelope) != {"schema", "manifest"}
+                    or envelope["schema"] != "cogcontinuum/federation/supervisor-job/1"
+                    or type(envelope["manifest"]) is not str
+                    or not Path(envelope["manifest"]).is_absolute()):
+                raise ValueError("Invalid private approved job")
+            work = argparse.Namespace(**vars(args))
+            work.command = "recovery-run" if recovery else "receive-run"
+            work.manifest = envelope["manifest"]
+            work.approved_digest = job
+            if not hmac.compare_digest(review(work)[-1], job):
+                raise ValueError("Job does not match the independently reviewed worklist")
+            if stop_requested():
+                break
+            _supervisor_publish(inbox, inbox / (job + _CLAIM), {"job": job})
+            # A crash, refusal, or stop after claim leaves an uncertain local
+            # responsibility. Never silently replay it on restart.
+            code, _ = run(work, stop_requested)
+            if code:
+                return code, {"status": "stopped" if code == 2 else "blocked",
+                              "completed": completed}
+            _supervisor_publish(inbox, inbox / (job + _RESULT),
+                                {"job": job, "status": "completed"})
+            completed += 1
+            _emit({"status": "job_completed", "completed": completed})
+        return 2, {"status": "stopped", "completed": completed}
+
+
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
+        if args.command.startswith("supervisor-retire"):
+            _emit(_supervisor_retire(args))
+            return 0
+        if args.command.startswith("supervise-"):
+            with _worklist_stop() as stop_requested:
+                code, result = _supervise(args, stop_requested)
+                _emit(result)
+            return code
         if args.command == "status":
             _emit(FederationLedger.local_status(args.ledger, args.local_public_key))
             return 0
