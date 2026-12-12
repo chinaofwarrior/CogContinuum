@@ -1440,12 +1440,14 @@ def test_reviewed_receive_session_mixed_wires_and_fail_closed(exchange, tls_mate
 
             def stop_during_first(process):
                 original = transport._write
+                sent_stop = False
 
                 def request_then_write(connection, raw, deadline):
-                    # The receiver has completed TLS admission and is waiting
-                    # for the current wire. Finish it; never admit the next.
-                    os.kill(process.pid, signal.SIGTERM)
-                    monkeypatch.setattr(transport, "_write", original)
+                    nonlocal sent_stop
+                    # TLS is established; let the current wire complete.
+                    if not sent_stop:
+                        os.kill(process.pid, signal.SIGTERM)
+                        sent_stop = True
                     return original(connection, raw, deadline)
 
                 with monkeypatch.context() as patch:
