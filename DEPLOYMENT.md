@@ -255,6 +255,40 @@ The intent cannot create consent, bypass a closed grant, or schedule retries.
 Older ledgers report zero intent counts without migration or inferred
 backfill; historical ACK counters remain intact.
 
+### Inspect an exact offer after interruption
+
+Keep the original canonical offer in a private regular file (0600 on POSIX).
+From the authorized sender account, inspect the exact offer without opening a
+socket, reading the Passport body, migrating the ledger or generating approval:
+
+```sh
+python -m cogcontinuum_federation.cli offer-status \
+  --ledger /private/federation.db --local-public-key LOCAL_ED25519_PUBLIC_HEX \
+  --offer /private/offer.json
+```
+
+The result reports the kind (Passport or closure), current local grant state,
+and whether an exact intent and exact historical ACK are recorded. It contains
+no routing identities, paths, approval digests or cognition. The three
+observation values are:
+
+- `ack_recorded`: an exact historical ACK exists, even if it predates intents.
+  Do not infer the outcome of later attempts or remote import from this record.
+- `unconfirmed`: an exact admission exists without its corresponding ACK.
+  Coordinate with the receiver and independently approve new delivery or
+  existing-file recovery according to the receiver's actual private file state.
+- `not_recorded`: neither observation exists. This is not proof that no
+  transmission occurred (including historical ledgers or restored backups).
+
+A revoked grant prohibits further Passport sends; closure offers still require
+a matching closed grant, signed notice and explicit approvals. This snapshot
+does not validate the actual wire, establish consent, schedule retries, verify
+remote state or prevent a concurrent grant change. The existing send and
+receive entry points remain authoritative for every actual transfer. Retain
+original offer files independently; the ledger stores commitments, not a
+reconstructible endpoint configuration. A missing or mismatched local scope
+is refused rather than reported as a negative observation.
+
 ## Local operational snapshot
 
 From the authorized local operator account (not a remote client):
