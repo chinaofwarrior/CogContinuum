@@ -15,7 +15,7 @@ from .ledger import FederationLedger
 from .protocol import canonical, decode, digest
 from .transport import (
     CLOSURE_SCHEMA, _offer, _output, _read_private, client_tls, prepare_receive, prepare_send, receive_once,
-    send_once, server_tls,
+    prepare_recovery, prepare_recovery_attempt, send_once, server_tls,
 )
 
 
@@ -42,6 +42,15 @@ def parser():
     offer_status.add_argument("--ledger", required=True)
     offer_status.add_argument("--local-public-key", required=True)
     offer_status.add_argument("--offer", required=True, help="Retained exact private offer JSON")
+    for name in ("recovery-review", "recovery-create", "recovery-status", "recovery-stop"):
+        cmd = commands.add_parser(name, help="Private exact-offer recovery plan; no network")
+        cmd.add_argument("--ledger", required=True)
+        cmd.add_argument("--local-public-key", required=True)
+        cmd.add_argument("--offer", required=True)
+        if name in ("recovery-review", "recovery-create"):
+            cmd.add_argument("--max-attempts", type=int, choices=range(1, 6), required=True)
+        if name == "recovery-create":
+            cmd.add_argument("--approved-digest", required=True)
     for name in ("revocation-export-review", "revocation-export",
                  "revocation-accept-review", "revocation-accept"):
         cmd = commands.add_parser(name, help="Local signed closure notice; no network")
@@ -63,6 +72,10 @@ def parser():
             cmd.add_argument("--output", required=True, help="Private quarantine file")
             cmd.add_argument("--recover-existing", action="store_true",
                              help="Explicitly review/re-acknowledge exact existing bytes; no overwrite")
+        if name in ("send-review", "send"):
+            cmd.add_argument("--recovery-attempt", type=int, choices=range(1, 6))
+        if name == "send":
+            cmd.add_argument("--recovery-approval", help="Independently approved exact recovery ordinal")
         if name.endswith("review"):
             continue
         cmd.add_argument("--approved-digest", required=True,
@@ -112,6 +125,25 @@ def _revocation(args):
     return {"status": "peer_closure_recorded"}
 
 
+def _recovery(args):
+    import stat
+    if not stat.S_ISREG(Path(args.ledger).lstat().st_mode):
+        raise ValueError("Existing regular ledger required")
+    offer = _offer(decode(_read_private(Path(args.offer), 16384)))
+    if args.command == "recovery-status":
+        return FederationLedger.local_recovery_status(args.ledger, args.local_public_key, offer)
+    if args.command == "recovery-review":
+        observed = FederationLedger.local_offer_status(args.ledger, args.local_public_key, offer)
+        return {"status": "review_only", "offer": offer, "observation": observed,
+                "max_attempts": args.max_attempts,
+                "approval": prepare_recovery(offer, args.max_attempts)}
+    ledger = FederationLedger(args.ledger, args.local_public_key)
+    if args.command == "recovery-stop":
+        return ledger.stop_recovery(offer)
+    return ledger.create_recovery(offer, max_attempts=args.max_attempts,
+                                  approved_digest=args.approved_digest)
+
+
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
@@ -121,6 +153,9 @@ def main(argv=None):
         if args.command == "offer-status":
             offer = _offer(decode(_read_private(Path(args.offer), 16384)))
             _emit(FederationLedger.local_offer_status(args.ledger, args.local_public_key, offer))
+            return 0
+        if args.command.startswith("recovery-"):
+            _emit(_recovery(args))
             return 0
         if args.command.startswith("revocation-"):
             _emit(_revocation(args))
@@ -135,6 +170,9 @@ def main(argv=None):
                 review["output"] = str(Path(args.output).resolve())
                 if args.recover_existing:
                     review["recover_existing"] = True
+            if not receiver and args.recovery_attempt is not None:
+                review["recovery_attempt"] = args.recovery_attempt
+                review["recovery_approval"] = prepare_recovery_attempt(offer, args.recovery_attempt)
             _emit(review)
             return 0
         if not hmac.compare_digest(args.approved_digest, approval):
@@ -165,13 +203,16 @@ def main(argv=None):
             notice = _read_private(Path(args.notice), 2048) if args.notice is not None else None
             result = send_once(ledger, offer, outbound_approval=args.outbound_approval,
                                notice=notice, context=client_tls(**material),
-                               approved_digest=args.approved_digest, timeout=args.timeout)
+                               approved_digest=args.approved_digest, timeout=args.timeout,
+                               recovery_attempt=args.recovery_attempt, recovery_approval=args.recovery_approval)
         _emit(result)
         return 0
     except (ValueError, OSError, RuntimeError, sqlite3.Error):
         # TLS/filesystem exceptions may contain private paths. No traceback or
         # event body goes into routine process logs; the host can review locally.
         reason = ("Ledger status unavailable; review local configuration" if args.command in ("status", "offer-status")
+                  else "Recovery refused or unavailable; review local configuration"
+                  if args.command.startswith("recovery-")
                   else "Revocation refused or unavailable; review local configuration"
                   if args.command.startswith("revocation-")
                   else "Transfer refused or unavailable; review local configuration")
