@@ -96,7 +96,7 @@ def _offer(listener, origin, wire, tls_material):
                       client_cert=client_cert, server_cert=server_cert)
 
 
-def test_mtls_socket_delivery_then_separate_core_review(exchange, tls_material, tmp_path):
+def test_mtls_socket_delivery_then_separate_core_review(exchange, tls_material, tmp_path, monkeypatch):
     origin, b, sb, q, revision, channel, wire, a, outbound = exchange
     client, server, _, _ = tls_material
     path = tmp_path / "quarantine.json"
@@ -104,6 +104,16 @@ def test_mtls_socket_delivery_then_separate_core_review(exchange, tls_material, 
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
         offer = _offer(listener, origin, wire, tls_material)
+        from cogcontinuum_federation.transport import _send_owner
+        original_ack = a._record_transport_ack
+
+        def verify_owner_until_ack(*args, **kwargs):
+            with pytest.raises(ValueError):
+                with _send_owner(a, prepare_send(offer)):
+                    pytest.fail("Ownership released before ACK transaction")
+            return original_ack(*args, **kwargs)
+
+        monkeypatch.setattr(a, "_record_transport_ack", verify_owner_until_ack)
         with ThreadPoolExecutor(max_workers=1) as executor:
             future = executor.submit(
                 receive_once, listener, offer, path, context=server,
@@ -1113,3 +1123,111 @@ def test_recovery_stop_exhaustion_and_revocation_are_durable(exchange, tls_mater
         with pytest.raises(ValueError):
             send(offers[2], 1)
         assert a.local_recovery_status(a.path, origin, offers[2])["admitted"] == 0
+
+
+def test_exact_send_owner_refuses_concurrent_admission_and_releases_on_process_death(
+        exchange, tls_material, tmp_path, monkeypatch):
+    from pathlib import Path
+    from time import monotonic, sleep
+    from cogcontinuum_federation.transport import (
+        _send_owner, prepare_recovery, prepare_recovery_attempt,
+    )
+
+    origin, _, _, _, _, _, wire, a, outbound = exchange
+    client, _, _, _ = tls_material
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        offer = _offer(listener, origin, wire, tls_material)
+    commitment = prepare_send(offer)
+    alternate = dict(offer, port=1 if offer["port"] != 1 else 2)
+
+    def send(attempt=None):
+        return send_once(a, offer, outbound_approval=outbound, context=client,
+                         approved_digest=commitment, recovery_attempt=attempt,
+                         recovery_approval=prepare_recovery_attempt(offer, attempt) if attempt else None)
+
+    def broken_socket(*args, **kwargs):
+        raise OSError("Synthetic connection interruption")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(socket, "socket", broken_socket)
+        with pytest.raises(OSError):
+            send()
+
+    a.create_recovery(offer, max_attempts=2, approved_digest=prepare_recovery(offer, 2))
+    ready = tmp_path / "owner-ready"
+    code = (
+        "import sys; from pathlib import Path; "
+        "from cogcontinuum_federation.ledger import FederationLedger; "
+        "from cogcontinuum_federation.transport import _send_owner; "
+        "a=FederationLedger(sys.argv[1], sys.argv[2]); "
+        "\nwith _send_owner(a, sys.argv[3]):\n"
+        " Path(sys.argv[4]).touch()\n sys.stdin.read()\n"
+    )
+    child = subprocess.Popen([sys.executable, "-c", code, a.path, origin, commitment, str(ready)],
+                             stdin=subprocess.PIPE)
+    try:
+        deadline = monotonic() + 10
+        while not ready.exists() and child.poll() is None and monotonic() < deadline:
+            sleep(0.02)
+        assert ready.exists() and child.poll() is None
+
+        def forbidden_socket(*args, **kwargs):
+            pytest.fail("Concurrent sender opened a socket")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(socket, "socket", forbidden_socket)
+            with pytest.raises(ValueError):
+                send(1)
+            with pytest.raises(ValueError):
+                send()
+        assert a.local_recovery_status(a.path, origin, offer)["admitted"] == 0
+        # Different exact offers must not be serialized by a global ledger lock.
+        with _send_owner(a, prepare_send(alternate)):
+            pass
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.communicate(timeout=10)
+
+    # A dead process does not retain the OS lock, but it does not erase the
+    # durable intent or grant a new disclosure. A reviewed ordinal is required.
+    assert Path(a.path + ".send-" + commitment + ".lock").is_file()
+    assert a.local_offer_status(a.path, origin, offer)["observation"] == "unconfirmed"
+    with monkeypatch.context() as patch:
+        patch.setattr(socket, "socket", broken_socket)
+        with pytest.raises(OSError):
+            send(1)
+    assert a.local_recovery_status(a.path, origin, offer)["admitted"] == 1
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX mode and symlink checks")
+def test_send_ownership_refuses_unsafe_sidecar(exchange, tls_material, tmp_path, monkeypatch):
+    from pathlib import Path
+
+    origin, _, _, _, _, _, wire, a, outbound = exchange
+    client, _, _, _ = tls_material
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        offer = _offer(listener, origin, wire, tls_material)
+    commitment = prepare_send(offer)
+    lock = Path(a.path + ".send-" + commitment + ".lock")
+    target = tmp_path / "unrelated-private-file"
+    target.write_bytes(b"preserve")
+    target.chmod(0o600)
+    lock.symlink_to(target)
+
+    def forbidden_socket(*args, **kwargs):
+        pytest.fail("Unsafe ownership file permitted network I/O")
+
+    monkeypatch.setattr(socket, "socket", forbidden_socket)
+    for _ in range(2):
+        with pytest.raises(ValueError):
+            send_once(a, offer, outbound_approval=outbound, context=client,
+                      approved_digest=commitment)
+        assert a.local_offer_status(a.path, origin, offer)["observation"] == "not_recorded"
+        assert target.read_bytes() == b"preserve"
+        if lock.is_symlink():
+            lock.unlink()
+            lock.touch(mode=0o644)
+            lock.chmod(0o644)
