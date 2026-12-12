@@ -602,3 +602,93 @@ def test_status_does_not_migrate_legacy_receipt_schema(exchange):
     FederationLedger(a.path, origin)
     with sqlite3.connect(a.path) as conn:
         assert conn.execute("SELECT COUNT(*) FROM transport_acks").fetchone() == (0,)
+
+
+def test_revocation_cli_round_trip_and_reciprocal_closure(tmp_path):
+    from cogcontinuum_federation.identity import private_bytes
+
+    ka, kb = new_key(), new_key()
+    a = FederationLedger(tmp_path / "closure-a.db", public_hex(ka))
+    b = FederationLedger(tmp_path / "closure-b.db", public_hex(kb))
+    ad = MemoryDB(str(tmp_path / "closure-core-a.db"))
+    bd = MemoryDB(str(tmp_path / "closure-core-b.db"))
+    try:
+        channel = "e" * 64
+        p, q = ad.create_project("fictional A")["id"], bd.create_project("fictional B")["id"]
+        a.authorize(CognitiveStore(ad), channel=channel, peer_key=public_hex(kb),
+                    project=p, direction="send")
+        b.authorize(CognitiveStore(bd), channel=channel, peer_key=public_hex(ka),
+                    project=q, direction="receive")
+        a.revoke(channel)
+
+        def common(ledger):
+            return ("--ledger", ledger.path, "--local-public-key", ledger._local_public_key)
+
+        def export(source, key, filename):
+            keyfile = tmp_path / (filename + ".key")
+            keyfile.write_bytes(private_bytes(key))
+            keyfile.chmod(0o600)
+            output = tmp_path / filename
+            args = (*common(source), "--channel", channel, "--output", str(output))
+            review = json.loads(_cli("revocation-export-review", *args).stdout)
+            assert not output.exists()
+            assert review["status"] == "review_only"
+            wrong = _cli("revocation-export", *args, "--signing-key", str(keyfile),
+                         "--approved-digest", "0"*64, check=False)
+            assert wrong.returncode == 1 and not output.exists()
+            if os.name == "posix":
+                keyfile.chmod(0o644)
+                refused = _cli("revocation-export", *args, "--signing-key", str(keyfile),
+                               "--approved-digest", review["approval"], check=False)
+                assert refused.returncode == 1 and not output.exists()
+                keyfile.chmod(0o600)
+            run = (*args, "--signing-key", str(keyfile), "--approved-digest", review["approval"])
+            result = _cli("revocation-export", *run)
+            assert json.loads(result.stdout) == {"status": "revocation_file_published"}
+            before = output.read_bytes()
+            assert _cli("revocation-export", *run, check=False).returncode == 1
+            assert output.read_bytes() == before
+            return output
+
+        def accept(target, notice):
+            args = (*common(target), "--notice", str(notice))
+            review = json.loads(_cli("revocation-accept-review", *args).stdout)
+            assert review["status"] == "review_only"
+            prior = FederationLedger.local_status(target.path, target._local_public_key)
+            refused = _cli("revocation-accept", *args, "--approved-digest", "0"*64, check=False)
+            assert refused.returncode == 1 and not refused.stderr
+            assert str(notice) not in refused.stdout and channel not in refused.stdout
+            assert FederationLedger.local_status(target.path, target._local_public_key) == prior
+            if os.name == "posix":
+                link = notice.with_suffix(".link")
+                link.symlink_to(notice)
+                assert _cli("revocation-accept-review", *common(target), "--notice",
+                            str(link), check=False).returncode == 1
+            run = (*args, "--approved-digest", review["approval"])
+            for _ in range(2):
+                assert json.loads(_cli("revocation-accept", *run).stdout) == {
+                    "status": "peer_closure_recorded"}
+            status = json.loads(_cli("status", *common(target)).stdout)
+            assert status["active"]["peer_closure_recorded"] == 0
+            assert status["revoked"]["peer_closure_recorded"] == 1
+
+        first = export(a, ka, "closure-a.json")
+        accept(b, first)
+        assert FederationLedger.local_status(a.path, public_hex(ka))["revoked"]["peer_closure_recorded"] == 0
+        # The already-closed receiver may separately approve its reciprocal
+        # notice. This attests closure, not receipt of a particular packet.
+        second = export(b, kb, "closure-b.json")
+        accept(a, second)
+    finally:
+        ad.close()
+        bd.close()
+
+
+def test_status_does_not_migrate_legacy_revocation_schema(exchange):
+    import sqlite3
+    origin, _, _, _, _, _, _, a, _ = exchange
+    with sqlite3.connect(a.path) as conn:
+        conn.execute("DROP TABLE remote_revocations")
+    assert FederationLedger.local_status(a.path, origin)["revoked"]["peer_closure_recorded"] == 0
+    with sqlite3.connect(a.path) as conn:
+        assert conn.execute("SELECT 1 FROM sqlite_master WHERE name='remote_revocations'").fetchone() is None

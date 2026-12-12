@@ -83,8 +83,8 @@ def _output(path, *, recover_existing=False):
     return output
 
 
-def _existing_wire(path, offer):
-    """Read only an exact, bounded private quarantine in a trusted directory."""
+def _read_private(path, limit):
+    """Read a bounded private regular file inside a trusted directory."""
     before = path.lstat()
     if not stat.S_ISREG(before.st_mode):
         raise ValueError("Regular quarantine file required")
@@ -95,9 +95,15 @@ def _existing_wire(path, offer):
         if (not stat.S_ISREG(info.st_mode) or not os.path.samestat(before, info)
                 or (os.name == "posix" and stat.S_IMODE(info.st_mode) & 0o077)):
             raise ValueError("Private regular quarantine file required")
-        raw = stream.read(MAX_WIRE_BYTES + 1)
-    if not 0 < len(raw) <= MAX_WIRE_BYTES:
-        raise ValueError("Invalid bounded quarantine length")
+        raw = stream.read(limit + 1)
+    if not 0 < len(raw) <= limit:
+        raise ValueError("Invalid bounded private file length")
+    return raw
+
+
+def _existing_wire(path, offer):
+    """Read only an exact, bounded private quarantine in a trusted directory."""
+    raw = _read_private(path, MAX_WIRE_BYTES)
     _wire(raw, offer)
     return raw
 

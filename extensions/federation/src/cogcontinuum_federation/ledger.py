@@ -181,6 +181,9 @@ class FederationLedger:
             has_acks = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='transport_acks'"
             ).fetchone() is not None
+            has_revocations = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='remote_revocations'"
+            ).fetchone() is not None
             for scope, revoked in (("active", 0), ("revoked", 1)):
                 send, receive = (conn.execute(
                     "SELECT COUNT(*) FROM grants WHERE revoked=? AND direction=?",
@@ -192,6 +195,9 @@ class FederationLedger:
                     "SELECT COUNT(DISTINCT a.event_id) FROM transport_acks a "
                     "JOIN events e ON e.event_id=a.event_id JOIN grants g ON e.channel=g.channel "
                     "WHERE g.revoked=? AND g.direction='send'", (revoked,)).fetchone()[0] if has_acks else 0
+                peer_closure_recorded = conn.execute(
+                    "SELECT COUNT(*) FROM remote_revocations r JOIN grants g ON r.channel=g.channel "
+                    "WHERE g.revoked=?", (revoked,)).fetchone()[0] if has_revocations else 0
                 counts = dict.fromkeys(("pending", "reconcile_required", "applied", "declined"), 0)
                 for state, count in conn.execute("""
                     SELECT CASE WHEN e.applied=1 THEN 'applied'
@@ -204,7 +210,7 @@ class FederationLedger:
                     counts[state] = count
                 result[scope] = {"send_grants": send, "receive_grants": receive,
                                  "outbox_published": published, "outbox_ack_recorded": ack_recorded,
-                                 "inbox": counts}
+                                 "peer_closure_recorded": peer_closure_recorded, "inbox": counts}
             return {"status": "local_ledger_snapshot", **result}
         finally:
             conn.close()
