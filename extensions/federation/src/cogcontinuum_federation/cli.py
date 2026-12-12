@@ -193,7 +193,7 @@ def _run_recovery_worklist(args):
     items, paths, approval = _recovery_worklist(args)
     if args.command == "recovery-run-review":
         return 0, {"status": "review_only", "items": len(items), "approval": approval}
-    if not hmac.compare_digest(args.approved_digest, approval):
+    if not hmac.compare_digest(hex_value(args.approved_digest), approval):
         raise ValueError("Unapproved recovery worklist")
     # Read-only identity/scope checks for the whole list before any dispatch.
     for item in items:
