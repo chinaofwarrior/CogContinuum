@@ -134,6 +134,20 @@ def prepare_send(offer):
     return digest(["cogcontinuum/transport-approval/1", "send", _offer(offer)])
 
 
+def prepare_recovery(offer, max_attempts):
+    """Review a fixed finite budget; does not authorize a disclosure."""
+    if type(max_attempts) is not int or not 1 <= max_attempts <= 5:
+        raise ValueError("Recovery budget must be 1..5")
+    return digest(["cogcontinuum/recovery-plan/1", _offer(offer), max_attempts])
+
+
+def prepare_recovery_attempt(offer, attempt):
+    """Independent review of one ordinal for the same exact offer."""
+    if type(attempt) is not int or not 1 <= attempt <= 5:
+        raise ValueError("Invalid recovery ordinal")
+    return digest(["cogcontinuum/recovery-attempt/1", _offer(offer), attempt])
+
+
 def prepare_receive(offer, path, *, recover_existing=False):
     """Bind approval to exact event, destination and new/recovery action."""
     offer = _offer(offer)
@@ -219,7 +233,8 @@ def _write(connection, raw, deadline):
     connection.sendall(raw)
 
 
-def send_once(ledger, offer, *, outbound_approval=None, notice=None, context, approved_digest, timeout=30):
+def send_once(ledger, offer, *, outbound_approval=None, notice=None, context, approved_digest, timeout=30,
+              recovery_attempt=None, recovery_approval=None):
     """Send only an approved durable outbox event under a current local grant.
 
     The durable intent commit is the final local admission check. Revocation
@@ -229,6 +244,11 @@ def send_once(ledger, offer, *, outbound_approval=None, notice=None, context, ap
     offer = _offer(offer)
     if hex_value(approved_digest) != prepare_send(offer):
         raise ValueError("Unapproved transfer")
+    if recovery_attempt is not None:
+        if hex_value(recovery_approval) != prepare_recovery_attempt(offer, recovery_attempt):
+            raise ValueError("Unapproved recovery attempt")
+    elif recovery_approval is not None:
+        raise ValueError("Recovery ordinal required")
     _context(context, client=True)
     if not isinstance(ledger, FederationLedger):
         raise ValueError("Scoped federation outbox required")
@@ -249,7 +269,8 @@ def send_once(ledger, offer, *, outbound_approval=None, notice=None, context, ap
     # A crash or failed ACK after admission leaves an exact durable intent.
     # Recheck the local grant in this transaction; no network call on failure.
     ledger._record_transport_intent(offer["channel"], offer["event_id"], raw,
-                                    offer_digest=prepare_send(offer), closure=closure)
+                                    offer_digest=prepare_send(offer), closure=closure,
+                                    recovery_attempt=recovery_attempt)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as connection:
         connection.settimeout(_remaining(deadline))
         connection.connect((offer["host"], offer["port"]))
