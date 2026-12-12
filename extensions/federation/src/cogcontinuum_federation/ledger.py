@@ -144,6 +144,53 @@ class FederationLedger:
             if "decline_record" not in columns:
                 c.execute("ALTER TABLE events ADD COLUMN decline_record TEXT")
 
+    @staticmethod
+    def local_status(path, local_public_key):
+        """Local owner-only operational counts, not authorization or delivery proof.
+
+        Open an existing ledger in read-only SQLite mode; do not initialize or
+        migrate it. Return no identities, paths, event bodies or approval data.
+        A trusted private directory and host storage ACLs remain prerequisites.
+        """
+        subject = subject_id(local_public_key)
+        path = Path(path).absolute()
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise ValueError("Existing regular ledger required")
+        if os.name == "posix":
+            _check_private_file(path)
+            for suffix in ("-journal", "-wal", "-shm"):
+                _check_private_file(str(path) + suffix, optional=True)
+        conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True,
+                               timeout=5, isolation_level=None)
+        try:
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("BEGIN")
+            if conn.execute("SELECT subject FROM node WHERE id=1").fetchone() != (subject,):
+                raise ValueError("Federation ledger identity mismatch")
+            result = {}
+            for scope, revoked in (("active", 0), ("revoked", 1)):
+                send, receive = (conn.execute(
+                    "SELECT COUNT(*) FROM grants WHERE revoked=? AND direction=?",
+                    (revoked, direction)).fetchone()[0] for direction in ("send", "receive"))
+                published = conn.execute(
+                    "SELECT COUNT(*) FROM events e JOIN grants g ON e.channel=g.channel "
+                    "WHERE g.revoked=? AND g.direction='send'", (revoked,)).fetchone()[0]
+                counts = dict.fromkeys(("pending", "reconcile_required", "applied", "declined"), 0)
+                for state, count in conn.execute("""
+                    SELECT CASE WHEN e.applied=1 THEN 'applied'
+                                WHEN e.decline_record IS NOT NULL THEN 'declined'
+                                WHEN e.apply_attempts>0 THEN 'reconcile_required'
+                                ELSE 'pending' END, COUNT(*)
+                    FROM events e JOIN grants g ON e.channel=g.channel
+                    WHERE g.revoked=? AND g.direction='receive' GROUP BY 1
+                    """, (revoked,)):
+                    counts[state] = count
+                result[scope] = {"send_grants": send, "receive_grants": receive,
+                                 "outbox_published": published, "inbox": counts}
+            return {"status": "local_ledger_snapshot", **result}
+        finally:
+            conn.close()
+
     def authorize(self, store, *, channel, peer_key, project, direction):
         """Trusted operator explicitly pins a peer, core file and local project."""
         from memory_server.cognitive_continuity import _require_project

@@ -34,6 +34,9 @@ def parser():
     root = argparse.ArgumentParser(
         description="CogContinuum private-network one-shot transport. No automatic import.")
     commands = root.add_subparsers(dest="command", required=True)
+    status = commands.add_parser("status", help="Local private-ledger counters only")
+    status.add_argument("--ledger", required=True, help="Existing private ledger")
+    status.add_argument("--local-public-key", required=True)
     for name in ("send-review", "receive-review", "send", "receive"):
         cmd = commands.add_parser(name)
         cmd.add_argument("--offer", required=True, help="Local, independently reviewed offer JSON")
@@ -60,6 +63,9 @@ def parser():
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
+        if args.command == "status":
+            _emit(FederationLedger.local_status(args.ledger, args.local_public_key))
+            return 0
         offer = _read_offer(args.offer)
         receiver = args.command.startswith("receive")
         approval = (prepare_receive(offer, args.output, recover_existing=args.recover_existing)
@@ -103,7 +109,9 @@ def main(argv=None):
     except (ValueError, OSError, RuntimeError, sqlite3.Error):
         # TLS/filesystem exceptions may contain private paths. No traceback or
         # event body goes into routine process logs; the host can review locally.
-        _emit({"status": "failed", "reason": "Transfer refused or unavailable; review local configuration"})
+        reason = ("Ledger status unavailable; review local configuration" if args.command == "status"
+                  else "Transfer refused or unavailable; review local configuration")
+        _emit({"status": "failed", "reason": reason})
         return 1
 
 

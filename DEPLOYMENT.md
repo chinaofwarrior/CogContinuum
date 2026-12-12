@@ -103,6 +103,31 @@ existing `prepare_receive`/`receive` and `prepare_apply`/`apply` APIs with
 independent approvals. `preview_apply` rehearses import under rollback.
 Preserve conflicts for review; do not delete state to bypass them.
 
+## Local operational snapshot
+
+From the authorized local operator account (not a remote client):
+
+```sh
+python -m cogcontinuum_federation.cli status \
+  --ledger /private/federation.db --local-public-key NODE_ED25519_PUBLIC_HEX
+```
+
+This command opens an existing ledger read-only, checks its identity and
+returns counts for active and revoked directional grants, published outbox
+events and inbox states (pending, reconcile_required, applied, declined).
+A published event is **not** evidence of delivery. A reconciliation count
+means an import may already have committed to Core; use the existing
+independently approved apply/replay procedure, not automatic decline or retry.
+The command does not initialize or migrate databases, read Core, authorize
+anything, open a network socket or include event IDs, project IDs, peer
+identities, paths, approvals or Passport bodies in its result. The public key
+selects the expected ledger identity; it is not an authentication credential.
+Run only within the existing private OS-account boundary. Keep even aggregate
+counts private unless separately authorized; they disclose activity levels.
+SQLite read-only access may require existing or writable WAL index sidecars.
+This is a local snapshot, not a readiness check, durable transport receipt,
+integrity audit, remote monitoring endpoint or cross-host health proof.
+
 ## Isolated container runners
 
 ```sh

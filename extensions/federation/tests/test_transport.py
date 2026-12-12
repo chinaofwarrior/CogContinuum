@@ -461,3 +461,71 @@ def test_recovery_refuses_missing_tampered_and_nonprivate_files(exchange, tls_ma
         link.symlink_to(path)
         with pytest.raises(ValueError, match="Regular quarantine"):
             prepare_receive(offer, link, recover_existing=True)
+
+
+def test_local_status_cli_distinguishes_durable_states_without_disclosure(exchange, tmp_path):
+    import sqlite3
+
+    origin, b, sb, q, revision, channel, wire, a, outbound = exchange
+
+    def status(ledger):
+        result = _cli("status", "--ledger", ledger.path,
+                      "--local-public-key", ledger._local_public_key)
+        for private in (ledger.path, ledger.subject, channel, q, origin,
+                        revision["digest"], outbound, "Synthetic constraint"):
+            assert private not in result.stdout
+        return json.loads(result.stdout)
+
+    source = status(a)
+    assert source["status"] == "local_ledger_snapshot"
+    assert source["active"]["outbox_published"] == 1
+    assert source["active"]["send_grants"] == 1
+    assert "acknowledged" not in json.dumps(source)
+    assert status(b)["active"]["inbox"]["pending"] == 0
+    review = b.prepare_receive(wire)
+    event = b.receive(wire, approved_digest=review["approval"])
+    event_id = event["event_id"]
+    assert status(b)["active"]["inbox"]["pending"] == 1
+
+    # Simulate a durable attempt whose Core outcome is not yet known.
+    with sqlite3.connect(b.path) as conn:
+        conn.execute("UPDATE events SET apply_attempts=1 WHERE event_id=?", (event_id,))
+    before = open(b.path, "rb").read()
+    snapshot = status(b)["active"]["inbox"]
+    assert snapshot == {"pending": 0, "reconcile_required": 1, "applied": 0, "declined": 0}
+    assert open(b.path, "rb").read() == before
+    approval = b.prepare_apply(sb, channel, event_id)["approval"]
+    b.apply(sb, channel, event_id, approved_digest=approval)
+    assert status(b)["active"]["inbox"]["applied"] == 1
+    b.revoke(channel)
+    result = status(b)
+    assert result["active"]["inbox"]["applied"] == 0
+    assert result["revoked"]["inbox"]["applied"] == 1
+    assert result["revoked"]["receive_grants"] == 1
+    a.revoke(channel)
+    assert status(a)["revoked"]["outbox_published"] == 1
+
+
+def test_local_status_refuses_missing_wrong_identity_and_insecure_ledger(exchange, tmp_path):
+    origin, b, _, _, _, _, _, a, _ = exchange
+
+    def refused(path, key):
+        result = _cli("status", "--ledger", str(path), "--local-public-key", key, check=False)
+        assert result.returncode == 1
+        assert json.loads(result.stdout) == {
+            "status": "failed", "reason": "Ledger status unavailable; review local configuration"}
+        assert not result.stderr
+
+    missing = tmp_path / "missing-status.db"
+    refused(missing, origin)
+    assert not missing.exists()
+    refused(b.path, origin)
+    if os.name == "posix":
+        link = tmp_path / "status-link.db"
+        link.symlink_to(a.path)
+        refused(link, origin)
+        os.chmod(a.path, 0o644)
+        try:
+            refused(a.path, origin)
+        finally:
+            os.chmod(a.path, 0o600)
