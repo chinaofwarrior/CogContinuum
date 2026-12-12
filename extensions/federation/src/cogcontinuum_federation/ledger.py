@@ -149,6 +149,11 @@ class FederationLedger:
                 offer_digest TEXT NOT NULL,
                 PRIMARY KEY(event_id,offer_digest))""")
 
+            c.execute("""CREATE TABLE IF NOT EXISTS revocation_transport_acks (
+                channel TEXT NOT NULL REFERENCES grants(channel),
+                offer_digest TEXT NOT NULL, wire_digest TEXT NOT NULL,
+                PRIMARY KEY(channel,offer_digest))""")
+
             c.execute("""CREATE TABLE IF NOT EXISTS remote_revocations (
                 channel TEXT PRIMARY KEY REFERENCES grants(channel),
                 wire BLOB NOT NULL, approval TEXT NOT NULL)""")
@@ -184,6 +189,9 @@ class FederationLedger:
             has_revocations = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='remote_revocations'"
             ).fetchone() is not None
+            has_closure_acks = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='revocation_transport_acks'"
+            ).fetchone() is not None
             for scope, revoked in (("active", 0), ("revoked", 1)):
                 send, receive = (conn.execute(
                     "SELECT COUNT(*) FROM grants WHERE revoked=? AND direction=?",
@@ -198,6 +206,10 @@ class FederationLedger:
                 peer_closure_recorded = conn.execute(
                     "SELECT COUNT(*) FROM remote_revocations r JOIN grants g ON r.channel=g.channel "
                     "WHERE g.revoked=?", (revoked,)).fetchone()[0] if has_revocations else 0
+                closure_ack_recorded = conn.execute(
+                    "SELECT COUNT(DISTINCT a.channel) FROM revocation_transport_acks a "
+                    "JOIN grants g ON a.channel=g.channel WHERE g.revoked=?", (revoked,)
+                ).fetchone()[0] if has_closure_acks else 0
                 counts = dict.fromkeys(("pending", "reconcile_required", "applied", "declined"), 0)
                 for state, count in conn.execute("""
                     SELECT CASE WHEN e.applied=1 THEN 'applied'
@@ -210,7 +222,8 @@ class FederationLedger:
                     counts[state] = count
                 result[scope] = {"send_grants": send, "receive_grants": receive,
                                  "outbox_published": published, "outbox_ack_recorded": ack_recorded,
-                                 "peer_closure_recorded": peer_closure_recorded, "inbox": counts}
+                                 "peer_closure_recorded": peer_closure_recorded,
+                                 "closure_ack_recorded": closure_ack_recorded, "inbox": counts}
             return {"status": "local_ledger_snapshot", **result}
         finally:
             conn.close()
@@ -272,6 +285,33 @@ class FederationLedger:
             if hex_value(approved_digest) != approval:
                 raise ValueError("Unapproved revocation export")
             return seal_revocation(key, p)
+
+    def _check_outbound_revocation(self, c, raw):
+        env = verify_revocation(raw, self._local_public_key)
+        p, _ = self._revocation_export(c, env["payload"]["channel"])
+        if env["payload"] != p:
+            raise ValueError("Outbound revocation scope mismatch")
+        return p["channel"]
+
+    def validate_outbound_revocation(self, raw):
+        """Recheck an existing signed closure against the closed local grant."""
+        with _transaction(self.path) as c:
+            return self._check_outbound_revocation(c, raw)
+
+    def _record_revocation_transport_ack(self, raw, *, offer_digest):
+        """Record a local pinned-TLS observation, not peer acceptance."""
+        import hashlib
+        offer_digest = hex_value(offer_digest)
+        wire_digest = hashlib.sha256(raw).hexdigest()
+        with _transaction(self.path) as c:
+            channel = self._check_outbound_revocation(c, raw)
+            prior = c.execute(
+                "SELECT wire_digest FROM revocation_transport_acks WHERE channel=? AND offer_digest=?",
+                (channel, offer_digest)).fetchone()
+            if prior is not None and prior["wire_digest"] != wire_digest:
+                raise ValueError("Revocation acknowledgement record mismatch")
+            c.execute("INSERT OR IGNORE INTO revocation_transport_acks VALUES (?,?,?)",
+                      (channel, offer_digest, wire_digest))
 
     def _remote_revocation(self, c, raw):
         p = inspect_revocation(raw)["payload"]
