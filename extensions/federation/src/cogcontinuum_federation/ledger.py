@@ -184,6 +184,14 @@ class FederationLedger:
                 kind TEXT NOT NULL CHECK(kind IN ('passport','closure')),
                 PRIMARY KEY(channel,offer_digest))""")
 
+            c.execute("""CREATE TABLE IF NOT EXISTS transport_recovery (
+                channel TEXT NOT NULL, offer_digest TEXT NOT NULL,
+                max_attempts INTEGER NOT NULL CHECK(max_attempts BETWEEN 1 AND 5),
+                admitted INTEGER NOT NULL DEFAULT 0 CHECK(admitted BETWEEN 0 AND max_attempts),
+                stopped INTEGER NOT NULL DEFAULT 0 CHECK(stopped IN (0,1)),
+                PRIMARY KEY(channel,offer_digest),
+                FOREIGN KEY(channel,offer_digest) REFERENCES transport_intents(channel,offer_digest))""")
+
             c.execute("""CREATE TABLE IF NOT EXISTS remote_revocations (
                 channel TEXT PRIMARY KEY REFERENCES grants(channel),
                 wire BLOB NOT NULL, approval TEXT NOT NULL)""")
@@ -518,7 +526,88 @@ class FederationLedger:
                 raise ValueError("Outbox integrity mismatch")
             return row["wire"]
 
-    def _record_transport_intent(self, channel, event_id, raw, *, offer_digest, closure):
+    @staticmethod
+    def _recovery_ack(c, channel, event_id, offer_digest, closure):
+        if closure:
+            return c.execute("SELECT 1 FROM revocation_transport_acks WHERE channel=? AND offer_digest=?",
+                             (channel, offer_digest)).fetchone() is not None
+        return c.execute("SELECT 1 FROM transport_acks WHERE event_id=? AND offer_digest=?",
+                         (event_id, offer_digest)).fetchone() is not None
+
+    def create_recovery(self, offer, *, max_attempts, approved_digest):
+        """Adopt one previously admitted, unconfirmed exact offer; no network or consent."""
+        from .transport import CLOSURE_SCHEMA, _offer, prepare_send, prepare_recovery
+        offer = _offer(offer)
+        if hex_value(approved_digest) != prepare_recovery(offer, max_attempts):
+            raise ValueError("Unapproved recovery plan")
+        if subject_id(offer["origin_key"]) != self.subject:
+            raise ValueError("Recovery origin mismatch")
+        channel, event_id, commitment = offer["channel"], offer["event_id"], prepare_send(offer)
+        closure = offer["schema"] == CLOSURE_SCHEMA
+        with _transaction(self.path) as c:
+            g = c.execute("SELECT peer,direction,revoked FROM grants WHERE channel=?", (channel,)).fetchone()
+            if (g is None or g["peer"] != offer["recipient"]
+                    or (closure and not g["revoked"])
+                    or (not closure and (g["revoked"] or g["direction"] != "send"))):
+                raise ValueError("Recovery grant unavailable")
+            intent = c.execute("SELECT event_id,kind FROM transport_intents WHERE channel=? AND offer_digest=?",
+                               (channel, commitment)).fetchone()
+            if intent is None or tuple(intent) != (event_id, "closure" if closure else "passport"):
+                raise ValueError("Exact prior intent required")
+            if self._recovery_ack(c, channel, event_id, commitment, closure):
+                raise ValueError("Exact offer already acknowledged")
+            prior = c.execute("SELECT max_attempts FROM transport_recovery WHERE channel=? AND offer_digest=?",
+                              (channel, commitment)).fetchone()
+            if prior is not None:
+                if prior[0] != max_attempts:
+                    raise ValueError("Recovery budget cannot be replaced")
+            else:
+                c.execute("INSERT INTO transport_recovery(channel,offer_digest,max_attempts) VALUES (?,?,?)",
+                          (channel, commitment, max_attempts))
+        return {"status": "recovery_plan_recorded"}
+
+    def stop_recovery(self, offer):
+        """Trusted local stop is permanent for this plan, and grants nothing."""
+        from .transport import _offer, prepare_send
+        offer = _offer(offer)
+        if subject_id(offer["origin_key"]) != self.subject:
+            raise ValueError("Recovery origin mismatch")
+        with _transaction(self.path) as c:
+            changed = c.execute("UPDATE transport_recovery SET stopped=1 WHERE channel=? AND offer_digest=?",
+                                (offer["channel"], prepare_send(offer))).rowcount
+            if changed != 1:
+                raise ValueError("Unknown recovery plan")
+        return {"status": "recovery_stopped"}
+
+    @staticmethod
+    def local_recovery_status(path, local_public_key, offer):
+        """Read only the exact plan counters; no migration or execution authority."""
+        from .transport import CLOSURE_SCHEMA, _offer, prepare_send
+        offer = _offer(offer)
+        if subject_id(offer["origin_key"]) != subject_id(local_public_key):
+            raise ValueError("Recovery origin mismatch")
+        with _local_snapshot(path, local_public_key) as c:
+            channel, commitment = offer["channel"], prepare_send(offer)
+            grant = c.execute("SELECT peer,direction,revoked FROM grants WHERE channel=?", (channel,)).fetchone()
+            if grant is None or grant[0] != offer["recipient"]:
+                raise ValueError("Recovery scope mismatch")
+            if not c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='transport_recovery'").fetchone():
+                return {"status": "not_planned"}
+            row = c.execute("SELECT max_attempts,admitted,stopped FROM transport_recovery WHERE channel=? AND offer_digest=?",
+                            (channel, commitment)).fetchone()
+            if row is None:
+                return {"status": "not_planned"}
+            limit, admitted, stopped = row
+            closure = offer["schema"] == CLOSURE_SCHEMA
+            eligible = bool(grant[2]) if closure else grant[1] == "send" and not grant[2]
+            ack = FederationLedger._recovery_ack(c, channel, offer["event_id"], commitment, closure)
+            state = ("stopped" if stopped else "ack_recorded" if ack else
+                     "grant_unavailable" if not eligible else "exhausted" if admitted >= limit else "ready")
+            return {"status": state, "max_attempts": limit, "admitted": admitted,
+                    "remaining_budget": limit - admitted, "stopped": bool(stopped), "ack_recorded": ack}
+
+    def _record_transport_intent(self, channel, event_id, raw, *, offer_digest, closure,
+                                 recovery_attempt=None):
         """Durably mark an exact offer before network I/O; no retry authority."""
         event_id, offer_digest = hex_value(event_id), hex_value(offer_digest)
         kind = "closure" if closure else "passport"
@@ -537,6 +626,21 @@ class FederationLedger:
                 (channel, offer_digest)).fetchone()
             if prior is not None and (prior["event_id"], prior["kind"]) != (event_id, kind):
                 raise ValueError("Transport intent scope mismatch")
+            # A managed offer cannot bypass its finite budget via ordinary send.
+            # Consume one ordinal in the same transaction as the final grant gate.
+            plan = c.execute("SELECT max_attempts,admitted,stopped FROM transport_recovery "
+                             "WHERE channel=? AND offer_digest=?", (channel, offer_digest)).fetchone()
+            if plan is None:
+                if recovery_attempt is not None:
+                    raise ValueError("No approved recovery plan")
+            else:
+                limit, admitted, stopped = plan
+                if (type(recovery_attempt) is not int or recovery_attempt != admitted + 1
+                        or stopped or admitted >= limit
+                        or self._recovery_ack(c, channel, event_id, offer_digest, closure)):
+                    raise ValueError("Recovery admission refused")
+                c.execute("UPDATE transport_recovery SET admitted=admitted+1 WHERE channel=? AND offer_digest=?",
+                          (channel, offer_digest))
             c.execute("INSERT OR IGNORE INTO transport_intents VALUES (?,?,?,?)",
                       (channel, offer_digest, event_id, kind))
 
