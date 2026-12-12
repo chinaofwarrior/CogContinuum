@@ -220,6 +220,10 @@ def send_once(ledger, offer, *, outbound_approval, context, approved_digest, tim
             expected = _ACK + bytes.fromhex(offer["wire_sha256"])
             if not hmac.compare_digest(_read(tls, len(expected), deadline), expected):
                 raise ValueError("Invalid quarantine acknowledgement")
+    # Only the actual pinned TLS response reaches this point. A local commit
+    # failure is not reported as success; the peer may already hold the file.
+    ledger._record_transport_ack(offer["channel"], offer["event_id"], raw,
+                                 offer_digest=prepare_send(offer))
     return {"event_id": offer["event_id"], "status": "peer_file_acknowledged"}
 
 

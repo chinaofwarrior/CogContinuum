@@ -84,8 +84,16 @@ Exit code 0 means the one-shot command completed; 1 means refused/unavailable;
 output contains status and event ID only. Errors are generic to avoid leaking
 private paths or contents into service logs; inspect configuration locally.
 
-`peer_file_acknowledged` confirms a quarantined file, not import, truth,
-remote revocation or execution permission. An interrupted ACK may still leave
+On the sender, `peer_file_acknowledged` now means the exact ACK from the
+pinned TLS peer was observed and its event ID and approved offer digest were
+committed to the existing local ledger. This is a historical local observation,
+not a peer-signed receipt, proof of current file availability, import, truth,
+remote revocation or execution permission. Repeated acknowledgement of the
+same event and offer is idempotent. A different approved offer can yield a
+separate observation for the same event. Revocation does not erase history
+or allow another send. A lost ACK or local receipt commit failure can leave
+the remote file present without a recorded observation; use the explicit
+recovery procedure below, never infer non-delivery from absence of a receipt. An interrupted ACK may still leave
 a complete file. If it exists, review the original offer and exact file with
 `receive-review --recover-existing` (same offer and output arguments). Only
 after separately approving that recovery digest, run the same receiver
@@ -114,8 +122,12 @@ python -m cogcontinuum_federation.cli status \
 
 This command opens an existing ledger read-only, checks its identity and
 returns counts for active and revoked directional grants, published outbox
-events and inbox states (pending, reconcile_required, applied, declined).
-A published event is **not** evidence of delivery. A reconciliation count
+events, distinct outbox events with a recorded ACK (`outbox_ack_recorded`),
+and inbox states (pending, reconcile_required, applied, declined).
+A published event is **not** evidence of delivery. Older ledgers lacking the
+receipt table report zero recorded observations without migration; upgrading
+through normal ledger initialization creates the table without backfilling
+unobserved receipts. A reconciliation count
 means an import may already have committed to Core; use the existing
 independently approved apply/replay procedure, not automatic decline or retry.
 The command does not initialize or migrate databases, read Core, authorize
@@ -125,8 +137,9 @@ selects the expected ledger identity; it is not an authentication credential.
 Run only within the existing private OS-account boundary. Keep even aggregate
 counts private unless separately authorized; they disclose activity levels.
 SQLite read-only access may require existing or writable WAL index sidecars.
-This is a local snapshot, not a readiness check, durable transport receipt,
-integrity audit, remote monitoring endpoint or cross-host health proof.
+This is a local snapshot of durable ledger observations, not a readiness
+check, independently verifiable peer receipt, integrity audit, remote
+monitoring endpoint or cross-host health proof.
 
 ## Isolated container runners
 

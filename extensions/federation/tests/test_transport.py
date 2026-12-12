@@ -112,6 +112,8 @@ def test_mtls_socket_delivery_then_separate_core_review(exchange, tls_material, 
                              approved_digest=prepare_send(offer), timeout=10)
             received = future.result(timeout=12)
     assert sent["status"] == "peer_file_acknowledged"
+    assert FederationLedger.local_status(a.path, origin)["active"]["outbox_ack_recorded"] == 1
+    assert FederationLedger.local_status(b.path, b._local_public_key)["active"]["inbox"]["pending"] == 0
     assert received["status"] == "quarantine_file_published"
     assert path.read_bytes() == wire
     exact = "cognitive:{asset_id}@{revision}:{digest}".format(**revision)
@@ -148,6 +150,7 @@ def test_peer_certificate_pin_is_mandatory(exchange, tls_material, tmp_path):
             with pytest.raises(ValueError, match="certificate pin mismatch"):
                 future.result(timeout=12)
     assert not path.exists()
+    assert FederationLedger.local_status(a.path, origin)["active"]["outbox_ack_recorded"] == 0
 
 
 def test_unapproved_and_nonprivate_transfer_fails_before_io(exchange, tls_material, tmp_path):
@@ -316,6 +319,12 @@ def test_independent_cli_processes_transfer_then_restart_and_import(exchange, tl
             receiver.kill()
         receiver.communicate(timeout=15)
     assert output.read_bytes() == wire
+    import sqlite3
+    with sqlite3.connect(a.path) as conn:
+        assert conn.execute("SELECT * FROM transport_acks").fetchall() == [
+            (offer["event_id"], send_review["approval"])]
+    assert json.loads(_cli("status", "--ledger", a.path,
+                           "--local-public-key", origin).stdout)["active"]["outbox_ack_recorded"] == 1
     exact = "cognitive:{asset_id}@{revision}:{digest}".format(**revision)
     assert sb.recall_revision(q, exact) is None  # ACK cannot authorize import.
     # Reopen durable receiver state after the transport process exits.
@@ -415,6 +424,7 @@ def test_lost_ack_requires_explicit_recovery_without_rewriting(exchange, tls_mat
                 with pytest.raises(ConnectionError, match="lost acknowledgement"):
                     future.result(timeout=12)
         assert path.read_bytes() == wire
+        assert FederationLedger.local_status(a.path, origin)["active"]["outbox_ack_recorded"] == 0
         before = path.stat()
         with pytest.raises(ValueError, match="already exists"):
             prepare_receive(offer, path)
@@ -430,6 +440,7 @@ def test_lost_ack_requires_explicit_recovery_without_rewriting(exchange, tls_mat
                              approved_digest=prepare_send(offer), timeout=10)
             assert sent["status"] == "peer_file_acknowledged"
             assert future.result(timeout=12)["status"] == "quarantine_file_reacknowledged"
+    assert FederationLedger.local_status(a.path, origin)["active"]["outbox_ack_recorded"] == 1
     after = path.stat()
     assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
     assert path.read_bytes() == wire
@@ -480,6 +491,7 @@ def test_local_status_cli_distinguishes_durable_states_without_disclosure(exchan
     assert source["status"] == "local_ledger_snapshot"
     assert source["active"]["outbox_published"] == 1
     assert source["active"]["send_grants"] == 1
+    assert source["active"]["outbox_ack_recorded"] == 0
     assert "acknowledged" not in json.dumps(source)
     assert status(b)["active"]["inbox"]["pending"] == 0
     review = b.prepare_receive(wire)
@@ -529,3 +541,64 @@ def test_local_status_refuses_missing_wrong_identity_and_insecure_ledger(exchang
             refused(a.path, origin)
         finally:
             os.chmod(a.path, 0o600)
+
+
+def test_ack_commit_failure_requires_recovery_and_revocation_retains_history(exchange, tls_material, tmp_path, monkeypatch):
+    origin, _, _, _, _, channel, wire, a, outbound = exchange
+    client, server, _, _ = tls_material
+    path = tmp_path / "ack-commit-failure.json"
+
+    def fail_commit(*args, **kwargs):
+        raise OSError("Synthetic local receipt write failure")
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        offer = _offer(listener, origin, wire, tls_material)
+        with monkeypatch.context() as patch:
+            patch.setattr(a, "_record_transport_ack", fail_commit)
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                future = executor.submit(receive_once, listener, offer, path, context=server,
+                                         approved_digest=prepare_receive(offer, path), timeout=10)
+                with pytest.raises(OSError, match="receipt write failure"):
+                    send_once(a, offer, outbound_approval=outbound, context=client,
+                              approved_digest=prepare_send(offer), timeout=10)
+                assert future.result(timeout=12)["status"] == "quarantine_file_published"
+        assert path.read_bytes() == wire
+        assert FederationLedger.local_status(a.path, origin)["active"]["outbox_ack_recorded"] == 0
+
+        # Revoke only after this independently approved recovery was admitted.
+        original_record = a._record_transport_ack
+        def record_after_revoke(*args, **kwargs):
+            a.revoke(channel)
+            return original_record(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(a, "_record_transport_ack", record_after_revoke)
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                future = executor.submit(receive_once, listener, offer, path, context=server,
+                                         approved_digest=prepare_receive(offer, path, recover_existing=True),
+                                         recover_existing=True, timeout=10)
+                assert send_once(a, offer, outbound_approval=outbound, context=client,
+                                 approved_digest=prepare_send(offer), timeout=10)["status"] == "peer_file_acknowledged"
+                assert future.result(timeout=12)["status"] == "quarantine_file_reacknowledged"
+        reopened = FederationLedger(a.path, origin)
+        status = reopened.local_status(a.path, origin)
+        assert status["active"]["outbox_ack_recorded"] == 0
+        assert status["revoked"]["outbox_ack_recorded"] == 1
+        with pytest.raises(ValueError, match="No active scoped grant"):
+            send_once(reopened, offer, outbound_approval=outbound, context=client,
+                      approved_digest=prepare_send(offer), timeout=1)
+
+
+def test_status_does_not_migrate_legacy_receipt_schema(exchange):
+    import sqlite3
+    origin, _, _, _, _, _, _, a, _ = exchange
+    with sqlite3.connect(a.path) as conn:
+        conn.execute("DROP TABLE transport_acks")
+    assert FederationLedger.local_status(a.path, origin)["active"]["outbox_ack_recorded"] == 0
+    with sqlite3.connect(a.path) as conn:
+        assert conn.execute("SELECT 1 FROM sqlite_master WHERE name='transport_acks'").fetchone() is None
+    FederationLedger(a.path, origin)
+    with sqlite3.connect(a.path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM transport_acks").fetchone() == (0,)
