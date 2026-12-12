@@ -38,6 +38,10 @@ def parser():
     status = commands.add_parser("status", help="Local private-ledger counters only")
     status.add_argument("--ledger", required=True, help="Existing private ledger")
     status.add_argument("--local-public-key", required=True)
+    offer_status = commands.add_parser("offer-status", help="Local observation for one exact private offer")
+    offer_status.add_argument("--ledger", required=True)
+    offer_status.add_argument("--local-public-key", required=True)
+    offer_status.add_argument("--offer", required=True, help="Retained exact private offer JSON")
     for name in ("revocation-export-review", "revocation-export",
                  "revocation-accept-review", "revocation-accept"):
         cmd = commands.add_parser(name, help="Local signed closure notice; no network")
@@ -114,6 +118,10 @@ def main(argv=None):
         if args.command == "status":
             _emit(FederationLedger.local_status(args.ledger, args.local_public_key))
             return 0
+        if args.command == "offer-status":
+            offer = _offer(decode(_read_private(Path(args.offer), 16384)))
+            _emit(FederationLedger.local_offer_status(args.ledger, args.local_public_key, offer))
+            return 0
         if args.command.startswith("revocation-"):
             _emit(_revocation(args))
             return 0
@@ -163,7 +171,7 @@ def main(argv=None):
     except (ValueError, OSError, RuntimeError, sqlite3.Error):
         # TLS/filesystem exceptions may contain private paths. No traceback or
         # event body goes into routine process logs; the host can review locally.
-        reason = ("Ledger status unavailable; review local configuration" if args.command == "status"
+        reason = ("Ledger status unavailable; review local configuration" if args.command in ("status", "offer-status")
                   else "Revocation refused or unavailable; review local configuration"
                   if args.command.startswith("revocation-")
                   else "Transfer refused or unavailable; review local configuration")
