@@ -10,10 +10,11 @@ from pathlib import Path
 import socket
 import sqlite3
 
+from .identity import load_private
 from .ledger import FederationLedger
-from .protocol import canonical, decode
+from .protocol import canonical, decode, digest
 from .transport import (
-    _offer, client_tls, prepare_receive, prepare_send, receive_once,
+    _offer, _output, _read_private, client_tls, prepare_receive, prepare_send, receive_once,
     send_once, server_tls,
 )
 
@@ -37,6 +38,20 @@ def parser():
     status = commands.add_parser("status", help="Local private-ledger counters only")
     status.add_argument("--ledger", required=True, help="Existing private ledger")
     status.add_argument("--local-public-key", required=True)
+    for name in ("revocation-export-review", "revocation-export",
+                 "revocation-accept-review", "revocation-accept"):
+        cmd = commands.add_parser(name, help="Local signed closure notice; no network")
+        cmd.add_argument("--ledger", required=True)
+        cmd.add_argument("--local-public-key", required=True)
+        if name.startswith("revocation-export"):
+            cmd.add_argument("--channel", required=True)
+            cmd.add_argument("--output", required=True, help="New private notice file")
+            if not name.endswith("review"):
+                cmd.add_argument("--signing-key", required=True, help="Existing private raw Ed25519 key file")
+        else:
+            cmd.add_argument("--notice", required=True, help="Existing private signed notice file")
+        if not name.endswith("review"):
+            cmd.add_argument("--approved-digest", required=True)
     for name in ("send-review", "receive-review", "send", "receive"):
         cmd = commands.add_parser(name)
         cmd.add_argument("--offer", required=True, help="Local, independently reviewed offer JSON")
@@ -60,11 +75,45 @@ def parser():
     return root
 
 
+def _revocation(args):
+    # No implicit ledger creation or symlink following at the operator boundary.
+    import stat
+    if not stat.S_ISREG(Path(args.ledger).lstat().st_mode):
+        raise ValueError("Existing regular ledger required")
+    ledger = FederationLedger(args.ledger, args.local_public_key)
+    if args.command.startswith("revocation-export"):
+        output = _output(args.output)
+        review = ledger.prepare_revocation_export(args.channel)
+        approval = digest(["cogcontinuum/revocation-file-export/1",
+                           review["approval"], str(output)])
+        if args.command.endswith("review"):
+            return {"status": "review_only", "payload": review["payload"],
+                    "output": str(output), "approval": approval}
+        if not hmac.compare_digest(args.approved_digest, approval):
+            raise ValueError("Unapproved revocation file export")
+        key = load_private(_read_private(Path(args.signing_key), 32))
+        raw = ledger.export_revocation(key, args.channel, approved_digest=review["approval"])
+        from memory_server.passport_cli import _write_new
+        _write_new(output, raw)
+        return {"status": "revocation_file_published"}
+    raw = _read_private(Path(args.notice), 2048)
+    review = ledger.prepare_remote_revocation(raw)
+    if args.command.endswith("review"):
+        return {"status": "review_only", **review}
+    if not hmac.compare_digest(args.approved_digest, review["approval"]):
+        raise ValueError("Unapproved remote revocation")
+    ledger.accept_remote_revocation(raw, approved_digest=args.approved_digest)
+    return {"status": "peer_closure_recorded"}
+
+
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
         if args.command == "status":
             _emit(FederationLedger.local_status(args.ledger, args.local_public_key))
+            return 0
+        if args.command.startswith("revocation-"):
+            _emit(_revocation(args))
             return 0
         offer = _read_offer(args.offer)
         receiver = args.command.startswith("receive")
@@ -110,6 +159,8 @@ def main(argv=None):
         # TLS/filesystem exceptions may contain private paths. No traceback or
         # event body goes into routine process logs; the host can review locally.
         reason = ("Ledger status unavailable; review local configuration" if args.command == "status"
+                  else "Revocation refused or unavailable; review local configuration"
+                  if args.command.startswith("revocation-")
                   else "Transfer refused or unavailable; review local configuration")
         _emit({"status": "failed", "reason": reason})
         return 1
