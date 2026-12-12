@@ -120,7 +120,8 @@ digest, then call `ledger.export_revocation(key, channel, approved_digest=...)`.
 The resulting signed terminal control notice contains only the origin,
 recipient, channel, direction and schema; no Passport, project or local path.
 It is still private routing metadata. Transfer it only through a separately
-authorized authenticated private channel (not the Passport transport CLI).
+authorized authenticated private channel or the explicitly reviewed closure
+transport described below.
 
 The intended peer calls `ledger.prepare_remote_revocation(raw)`, reviews the
 authenticated notice and the exact local grant, independently approves that
@@ -167,8 +168,8 @@ responsibility. Export approval binds the exact notice and destination.
 An existing destination is never overwritten; review a different new
 path and obtain a fresh approval if re-export is needed.
 
-Transfer the notice file separately via an independently authorized
-authenticated private channel. On the intended peer host:
+Transfer the notice file via an independently authorized authenticated
+private channel (including the one-shot closure transport below). On the intended peer host:
 
 ```sh
 python -m cogcontinuum_federation.cli revocation-accept-review \
@@ -191,6 +192,46 @@ not a receipt bound to the original notice, a guarantee of the peer's
 current database state, or automated network synchronization. No socket
 is opened by these commands.
 
+### Reviewed one-shot mTLS closure delivery
+
+A trusted local host may call `transport.make_closure_offer(raw, origin_key=...,
+host=..., port=..., server_cert=..., client_cert=...)` on an existing signed
+closure file and share the canonical offer through an approved private
+channel. Use the same certificate provisioning and independent send/receive
+review commands as for a Passport, but a distinct terminal offer schema
+binds the exact notice bytes and pinned endpoint. The sender must use
+`--notice /private/closure.json` **instead of** `--outbound-approval`:
+
+```sh
+python -m cogcontinuum_federation.cli send \
+  --offer /private/closure-offer.json --ledger /private/federation.db \
+  --local-public-key LOCAL_ED25519_PUBLIC_HEX --notice /private/closure.json \
+  --ca /private/ca.pem --cert /private/sender.pem --key /private/sender.key \
+  --approved-digest CLOSURE_SEND_REVIEW_DIGEST --timeout 30
+```
+
+Use the existing `receive-review` and `receive` commands with the closure offer
+and a new private destination. Both operators independently approve the
+exact routing metadata and transfer. The sender verifies that the signed
+notice exactly matches its own permanently closed grant; the ordinary
+Passport outbox still requires an active send grant. A terminal offer
+cannot carry a Passport. The receiver verifies the signed bounded notice
+and pins before publishing a quarantine file; it does not close a grant.
+Use the separately approved `revocation-accept` procedure afterward.
+
+An observed pinned TLS ACK is committed to the sender's existing ledger
+before success (`peer_closure_file_acknowledged`). This is not a signed peer
+closure declaration or proof of acceptance. If the ACK is lost or the
+local commit fails, use the same explicit `--recover-existing` procedure
+on the receiver, with an independently approved recovery digest; no file
+overwrite or automatic retry. The sender rechecks its closed grant and
+exact signed notice. The status counter `closure_ack_recorded` counts
+distinct channels with a recorded transport ACK, not remote closure.
+Historical ledgers without the table report zero recorded observations
+without migration or backfill. Remote acceptance and current state remain
+separate evidence; a network partition still prevents prompt delivery.
+No automatic notice broadcast or persistent listener is introduced.
+
 ## Local operational snapshot
 
 From the authorized local operator account (not a remote client):
@@ -204,6 +245,7 @@ This command opens an existing ledger read-only, checks its identity and
 returns counts for active and revoked directional grants, published outbox
 events, distinct outbox events with a recorded ACK (`outbox_ack_recorded`),
 counts of locally recorded signed peer closures (`peer_closure_recorded`),
+distinct channels with a recorded closure transport ACK (`closure_ack_recorded`),
 and inbox states (pending, reconcile_required, applied, declined).
 An absent peer closure record does not prove the peer is still active.
 Pre-revocation ledgers report zero peer closure records without migration.

@@ -692,3 +692,118 @@ def test_status_does_not_migrate_legacy_revocation_schema(exchange):
     assert FederationLedger.local_status(a.path, origin)["revoked"]["peer_closure_recorded"] == 0
     with sqlite3.connect(a.path) as conn:
         assert conn.execute("SELECT 1 FROM sqlite_master WHERE name='remote_revocations'").fetchone() is None
+
+
+def test_closed_channel_notice_mtls_and_recovery(exchange, tls_material, tmp_path):
+    import sqlite3
+    from cogcontinuum_federation.protocol import canonical, revocation_payload, seal_revocation
+    from cogcontinuum_federation.transport import make_closure_offer
+
+    # The exchange fixture does not expose its signing key; use an independent
+    # fictional pair so both ledger directions and notice identity are explicit.
+    ka, kb = new_key(), new_key()
+    a = FederationLedger(tmp_path / "terminal-a.db", public_hex(ka))
+    b = FederationLedger(tmp_path / "terminal-b.db", public_hex(kb))
+    ad, bd = MemoryDB(str(tmp_path / "terminal-core-a.db")), MemoryDB(str(tmp_path / "terminal-core-b.db"))
+    try:
+        p, q = ad.create_project("synthetic A")["id"], bd.create_project("synthetic B")["id"]
+        channel = "a" * 64
+        a.authorize(CognitiveStore(ad), channel=channel, peer_key=public_hex(kb), project=p, direction="send")
+        b.authorize(CognitiveStore(bd), channel=channel, peer_key=public_hex(ka), project=q, direction="receive")
+        raw = seal_revocation(ka, revocation_payload(a.subject, b.subject, channel, "send"))
+        client, server, client_pin, server_pin = tls_material
+        path = tmp_path / "terminal.json"
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            host, port = listener.getsockname()
+            offer = make_closure_offer(raw, origin_key=public_hex(ka), host=host, port=port,
+                                       client_cert=client_pin, server_cert=server_pin)
+            approval = prepare_send(offer)
+            with pytest.raises(ValueError, match="Revoke locally"):
+                send_once(a, offer, notice=raw, context=client, approved_digest=approval)
+            a.revoke(channel)
+            review = a.prepare_revocation_export(channel)
+            assert raw == a.export_revocation(ka, channel, approved_digest=review["approval"])
+            with pytest.raises(ValueError, match="Unapproved"):
+                send_once(a, offer, notice=raw, context=client, approved_digest="0"*64)
+            with pytest.raises(ValueError):
+                send_once(a, offer, notice=exchange[6], context=client, approved_digest=approval)
+            with pytest.raises(ValueError, match="Exact signed closure"):
+                send_once(a, offer, outbound_approval="0"*64, context=client, approved_digest=approval)
+
+            for recovery in (False, True):
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    future = executor.submit(receive_once, listener, offer, path, context=server,
+                        approved_digest=prepare_receive(offer, path, recover_existing=recovery),
+                        recover_existing=recovery, timeout=10)
+                    result = send_once(a, offer, notice=raw, context=client,
+                                       approved_digest=approval, timeout=10)
+                    assert result["status"] == "peer_closure_file_acknowledged"
+                    assert future.result(timeout=12)["status"] == (
+                        "closure_file_reacknowledged" if recovery else "closure_file_published")
+                assert path.read_bytes() == raw
+                assert FederationLedger.local_status(a.path, public_hex(ka))["revoked"]["closure_ack_recorded"] == 1
+                assert FederationLedger.local_status(b.path, public_hex(kb))["active"]["receive_grants"] == 1
+            # Transport never substitutes for the independent acceptance.
+            accepted = b.prepare_remote_revocation(raw)
+            b.accept_remote_revocation(raw, approved_digest=accepted["approval"])
+            assert FederationLedger.local_status(b.path, public_hex(kb))["revoked"]["peer_closure_recorded"] == 1
+            reopened = FederationLedger(a.path, public_hex(ka))
+            assert reopened.local_status(a.path, public_hex(ka))["revoked"]["outbox_ack_recorded"] == 0
+            with sqlite3.connect(a.path) as conn:
+                assert conn.execute("SELECT COUNT(*) FROM revocation_transport_acks").fetchone() == (1,)
+            offer_path = tmp_path / "terminal-offer.json"
+            offer_path.write_bytes(canonical(offer))
+            assert json.loads(_cli("send-review", "--offer", str(offer_path)).stdout)["approval"] == approval
+        # Independent CLI processes use the same authoritative transport path.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            host, port = reservation.getsockname()
+            cli_offer = make_closure_offer(raw, origin_key=public_hex(ka), host=host, port=port,
+                                           client_cert=client_pin, server_cert=server_pin)
+        offer_path.write_bytes(canonical(cli_offer))
+        common = ("--offer", str(offer_path))
+        notice = tmp_path / "signed-closure.json"
+        notice.write_bytes(raw)
+        notice.chmod(0o600)
+        output = tmp_path / "cli-terminal.json"
+
+        def material(name):
+            return ("--ca", str(tmp_path / "ca.pem"), "--cert", str(tmp_path / (name + ".pem")),
+                    "--key", str(tmp_path / (name + ".key")), "--timeout", "10")
+
+        sender = (*common, "--ledger", a.path, "--local-public-key", public_hex(ka),
+                  "--notice", str(notice), "--approved-digest", prepare_send(cli_offer),
+                  *material("synthetic-client"))
+        receiver = subprocess.Popen(
+            [sys.executable, "-m", "cogcontinuum_federation.cli", "receive", *common,
+             "--output", str(output), "--approved-digest", prepare_receive(cli_offer, output),
+             *material("synthetic-server")], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            ready = json.loads(receiver.stdout.readline())
+            assert ready["status"] == "listening_for_approved_event"
+            assert json.loads(_cli("send", *sender).stdout)["status"] == "peer_closure_file_acknowledged"
+            stdout, stderr = receiver.communicate(timeout=15)
+            assert receiver.returncode == 0, stderr
+            assert json.loads(stdout)["status"] == "closure_file_published"
+        finally:
+            if receiver.poll() is None:
+                receiver.kill()
+                receiver.communicate(timeout=5)
+        assert output.read_bytes() == raw
+        with sqlite3.connect(a.path) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM revocation_transport_acks").fetchone()[0] in (1, 2)
+    finally:
+        ad.close()
+        bd.close()
+
+
+def test_status_does_not_migrate_legacy_closure_ack_schema(exchange):
+    import sqlite3
+    origin, _, _, _, _, _, _, a, _ = exchange
+    with sqlite3.connect(a.path) as conn:
+        conn.execute("DROP TABLE revocation_transport_acks")
+    assert FederationLedger.local_status(a.path, origin)["revoked"]["closure_ack_recorded"] == 0
+    with sqlite3.connect(a.path) as conn:
+        assert conn.execute("SELECT 1 FROM sqlite_master WHERE name='revocation_transport_acks'").fetchone() is None

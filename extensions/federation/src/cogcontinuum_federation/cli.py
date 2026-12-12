@@ -14,7 +14,7 @@ from .identity import load_private
 from .ledger import FederationLedger
 from .protocol import canonical, decode, digest
 from .transport import (
-    _offer, _output, _read_private, client_tls, prepare_receive, prepare_send, receive_once,
+    CLOSURE_SCHEMA, _offer, _output, _read_private, client_tls, prepare_receive, prepare_send, receive_once,
     send_once, server_tls,
 )
 
@@ -70,8 +70,10 @@ def parser():
         if name == "send":
             cmd.add_argument("--ledger", required=True, help="Existing private source ledger")
             cmd.add_argument("--local-public-key", required=True)
-            cmd.add_argument("--outbound-approval", required=True,
-                             help="Original exact outbox export approval")
+            source = cmd.add_mutually_exclusive_group(required=True)
+            source.add_argument("--outbound-approval",
+                                help="Original exact Passport outbox export approval")
+            source.add_argument("--notice", help="Existing private signed terminal closure file")
     return root
 
 
@@ -147,11 +149,14 @@ def main(argv=None):
                                       recover_existing=args.recover_existing)
         else:
             # An operator typo must not create a new empty ledger.
+            if (offer["schema"] == CLOSURE_SCHEMA) != (args.notice is not None):
+                raise ValueError("Transfer source does not match offer schema")
             if not Path(args.ledger).is_file():
                 raise ValueError("Existing source ledger required")
             ledger = FederationLedger(args.ledger, args.local_public_key)
+            notice = _read_private(Path(args.notice), 2048) if args.notice is not None else None
             result = send_once(ledger, offer, outbound_approval=args.outbound_approval,
-                               context=client_tls(**material),
+                               notice=notice, context=client_tls(**material),
                                approved_digest=args.approved_digest, timeout=args.timeout)
         _emit(result)
         return 0

@@ -17,9 +17,10 @@ from time import monotonic
 
 from .identity import hex_value
 from .ledger import FederationLedger
-from .protocol import MAX_WIRE_BYTES, canonical, decode, digest, verify
+from .protocol import MAX_WIRE_BYTES, canonical, decode, digest, verify, verify_revocation
 
 SCHEMA = "cogcontinuum/federation/transfer-offer/1"
+CLOSURE_SCHEMA = "cogcontinuum/federation/closure-offer/1"
 _FIELDS = {"schema", "host", "port", "server_cert", "client_cert",
            "origin_key", "recipient", "channel", "event_id", "wire_sha256"}
 _NETWORKS = tuple(ipaddress.IPv4Network(n) for n in
@@ -41,7 +42,7 @@ def _host(value):
 
 def _offer(value):
     value = decode(canonical(value))
-    if type(value) is not dict or set(value) != _FIELDS or value["schema"] != SCHEMA:
+    if type(value) is not dict or set(value) != _FIELDS or value["schema"] not in (SCHEMA, CLOSURE_SCHEMA):
         raise ValueError("Invalid transfer offer")
     _host(value["host"])
     if type(value["port"]) is not int or not 1 <= value["port"] <= 65535:
@@ -63,10 +64,30 @@ def make_offer(raw, *, origin_key, host, port, server_cert, client_cert):
                        wire_sha256=hashlib.sha256(raw).hexdigest()))
 
 
-def _wire(raw, offer):
-    env = verify(raw, offer["origin_key"])
+def make_closure_offer(raw, *, origin_key, host, port, server_cert, client_cert):
+    """Bind a signed terminal notice, not a Passport, to the pinned endpoint."""
+    env = verify_revocation(raw, origin_key)
     p = env["payload"]
-    if (env["event_id"] != offer["event_id"] or p["recipient"] != offer["recipient"]
+    return _offer(dict(schema=CLOSURE_SCHEMA, host=host, port=port,
+                       server_cert=server_cert, client_cert=client_cert,
+                       origin_key=origin_key, recipient=p["recipient"],
+                       channel=p["channel"], event_id=digest(p),
+                       wire_sha256=hashlib.sha256(raw).hexdigest()))
+
+
+def _wire_limit(offer):
+    return 2048 if offer["schema"] == CLOSURE_SCHEMA else MAX_WIRE_BYTES
+
+
+def _wire(raw, offer):
+    if offer["schema"] == CLOSURE_SCHEMA:
+        env = verify_revocation(raw, offer["origin_key"])
+        identity = digest(env["payload"])
+    else:
+        env = verify(raw, offer["origin_key"])
+        identity = env["event_id"]
+    p = env["payload"]
+    if (identity != offer["event_id"] or p["recipient"] != offer["recipient"]
             or p["channel"] != offer["channel"]
             or hashlib.sha256(raw).hexdigest() != offer["wire_sha256"]):
         raise ValueError("Wire differs from the exact transfer offer")
@@ -103,7 +124,7 @@ def _read_private(path, limit):
 
 def _existing_wire(path, offer):
     """Read only an exact, bounded private quarantine in a trusted directory."""
-    raw = _read_private(path, MAX_WIRE_BYTES)
+    raw = _read_private(path, _wire_limit(offer))
     _wire(raw, offer)
     return raw
 
@@ -198,7 +219,7 @@ def _write(connection, raw, deadline):
     connection.sendall(raw)
 
 
-def send_once(ledger, offer, *, outbound_approval, context, approved_digest, timeout=30):
+def send_once(ledger, offer, *, outbound_approval=None, notice=None, context, approved_digest, timeout=30):
     """Send only an approved durable outbox event under a current local grant.
 
     The outbox read is the local release decision. Revocation after that read
@@ -211,9 +232,19 @@ def send_once(ledger, offer, *, outbound_approval, context, approved_digest, tim
     _context(context, client=True)
     if not isinstance(ledger, FederationLedger):
         raise ValueError("Scoped federation outbox required")
-    raw = ledger.read_outbound(offer["channel"], offer["event_id"],
-                               approved_digest=outbound_approval)
-    _wire(raw, offer)
+    closure = offer["schema"] == CLOSURE_SCHEMA
+    if closure:
+        if notice is None or outbound_approval is not None:
+            raise ValueError("Exact signed closure required")
+        raw = notice
+        _wire(raw, offer)
+        ledger.validate_outbound_revocation(raw)
+    else:
+        if notice is not None or outbound_approval is None:
+            raise ValueError("Exact approved Passport outbox required")
+        raw = ledger.read_outbound(offer["channel"], offer["event_id"],
+                                   approved_digest=outbound_approval)
+        _wire(raw, offer)
     deadline = _deadline(timeout)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as connection:
         connection.settimeout(_remaining(deadline))
@@ -228,6 +259,9 @@ def send_once(ledger, offer, *, outbound_approval, context, approved_digest, tim
                 raise ValueError("Invalid quarantine acknowledgement")
     # Only the actual pinned TLS response reaches this point. A local commit
     # failure is not reported as success; the peer may already hold the file.
+    if closure:
+        ledger._record_revocation_transport_ack(raw, offer_digest=prepare_send(offer))
+        return {"event_id": offer["event_id"], "status": "peer_closure_file_acknowledged"}
     ledger._record_transport_ack(offer["channel"], offer["event_id"], raw,
                                  offer_digest=prepare_send(offer))
     return {"event_id": offer["event_id"], "status": "peer_file_acknowledged"}
@@ -264,7 +298,7 @@ def receive_once(listener, offer, path, *, context, approved_digest, timeout=30,
         with context.wrap_socket(connection, server_side=True) as tls:
             _pin(tls, offer["client_cert"])
             size = struct.unpack("!I", _read(tls, 4, deadline))[0]
-            if not 0 < size <= MAX_WIRE_BYTES:
+            if not 0 < size <= _wire_limit(offer):
                 raise ValueError("Invalid bounded transfer length")
             raw = _read(tls, size, deadline)
             _wire(raw, offer)
@@ -278,5 +312,8 @@ def receive_once(listener, offer, path, *, context, approved_digest, timeout=30,
                 # complete bytes without overwriting an existing path or symlink.
                 _write_new(output, raw)
             _write(tls, _ACK + bytes.fromhex(offer["wire_sha256"]), deadline)
-    status = "quarantine_file_reacknowledged" if recover_existing else "quarantine_file_published"
+    if offer["schema"] == CLOSURE_SCHEMA:
+        status = "closure_file_reacknowledged" if recover_existing else "closure_file_published"
+    else:
+        status = "quarantine_file_reacknowledged" if recover_existing else "quarantine_file_published"
     return {"event_id": offer["event_id"], "status": status}
