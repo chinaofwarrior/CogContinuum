@@ -1231,3 +1231,101 @@ def test_send_ownership_refuses_unsafe_sidecar(exchange, tls_material, tmp_path,
             lock.unlink()
             lock.touch(mode=0o644)
             lock.chmod(0o644)
+
+
+def test_reviewed_recovery_worklist_stops_on_unknown_and_reopens_without_retry(
+        exchange, tls_material, tmp_path, monkeypatch):
+    from contextlib import ExitStack
+    from cogcontinuum_federation.protocol import canonical
+    from cogcontinuum_federation.transport import prepare_recovery, prepare_recovery_attempt
+
+    origin, b, _, _, _, _, wire, a, outbound = exchange
+    client, server, _, _ = tls_material
+    with ExitStack() as stack:
+        listeners = [stack.enter_context(socket.socket()) for _ in range(3)]
+        for listener in listeners:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            listener.settimeout(10)
+        offers = [_offer(listener, origin, wire, tls_material) for listener in listeners]
+
+        def interrupted(*args, **kwargs):
+            raise OSError("Synthetic interruption before connection")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(socket, "socket", interrupted)
+            for offer in offers:
+                with pytest.raises(OSError):
+                    send_once(a, offer, outbound_approval=outbound, context=client,
+                              approved_digest=prepare_send(offer))
+                a.create_recovery(offer, max_attempts=2, approved_digest=prepare_recovery(offer, 2))
+
+        items = [dict(offer=offer, attempt=1, send_approval=prepare_send(offer),
+                      recovery_approval=prepare_recovery_attempt(offer, 1),
+                      outbound_approval=outbound, notice=None) for offer in offers]
+        manifest = {"schema": "cogcontinuum/federation/recovery-worklist/1", "items": items}
+        file = tmp_path / "private-worklist.json"
+        file.write_bytes(canonical(manifest))
+        file.chmod(0o600)
+        common = ("--ledger", a.path, "--local-public-key", origin, "--manifest", str(file),
+                  "--ca", str(tmp_path / "ca.pem"), "--cert", str(tmp_path / "synthetic-client.pem"),
+                  "--key", str(tmp_path / "synthetic-client.key"), "--timeout", "5")
+        review = json.loads(_cli("recovery-run-review", *common).stdout)
+        assert review["status"] == "review_only" and review["items"] == 3
+
+        def run(proof, check=False):
+            result = _cli("recovery-run", *common, "--approved-digest", proof, check=check)
+            assert not result.stderr
+            for secret in (origin, a.path, outbound, prepare_send(offers[0]), str(file)):
+                assert secret not in result.stdout
+            return result.returncode, json.loads(result.stdout)
+
+        assert run("0" * 64)[0] == 1
+        file.write_bytes(canonical(dict(manifest, items=items + [items[0]])))
+        assert _cli("recovery-run-review", *common, check=False).returncode == 1
+        file.write_bytes(canonical(dict(manifest, items=list(reversed(items)))))
+        assert run(review["approval"])[0] == 1
+        file.write_bytes(canonical(manifest))
+        assert all(a.local_recovery_status(a.path, origin, offer)["admitted"] == 0 for offer in offers)
+
+        destination = tmp_path / "first-recovered.json"
+
+        def disconnect():
+            connection, _ = listeners[1].accept()
+            connection.close()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            received = executor.submit(receive_once, listeners[0], offers[0], destination,
+                                       context=server, approved_digest=prepare_receive(offers[0], destination),
+                                       timeout=10)
+            interrupted_peer = executor.submit(disconnect)
+            code, result = run(review["approval"])
+            received.result(timeout=12)
+            interrupted_peer.result(timeout=12)
+        assert code == 1 and result == {"status": "blocked", "acknowledged": 1,
+                                        "already_acknowledged": 0, "blocked_index": 2}
+        assert destination.read_bytes() == wire
+        assert a.local_recovery_status(a.path, origin, offers[0])["ack_recorded"]
+        assert a.local_recovery_status(a.path, origin, offers[1])["admitted"] == 1
+        assert a.local_recovery_status(a.path, origin, offers[2])["admitted"] == 0
+        assert b.local_status(b.path, b._local_public_key)["active"]["inbox"]["pending"] == 0
+
+        # Reopen in a fresh CLI process: skip a historical exact ACK, but
+        # do not retry the consumed uncertain ordinal or advance to item 3.
+        assert run(review["approval"]) == (1, {"status": "blocked", "acknowledged": 0,
+                                               "already_acknowledged": 1, "blocked_index": 2})
+        assert a.local_recovery_status(a.path, origin, offers[1])["admitted"] == 1
+        for listener in listeners:
+            listener.setblocking(False)
+            with pytest.raises(BlockingIOError):
+                listener.accept()
+
+        # An independently reviewed list containing only the confirmed item
+        # completes without consuming another ordinal or opening a socket.
+        file.write_bytes(canonical(dict(manifest, items=[items[0]])))
+        completed_review = json.loads(_cli("recovery-run-review", *common).stdout)
+        assert run(completed_review["approval"], check=True) == (
+            0, {"status": "completed", "acknowledged": 0, "already_acknowledged": 1})
+        assert a.local_recovery_status(a.path, origin, offers[0])["admitted"] == 1
+        with pytest.raises(BlockingIOError):
+            listeners[0].accept()

@@ -10,11 +10,11 @@ from pathlib import Path
 import socket
 import sqlite3
 
-from .identity import load_private
+from .identity import hex_value, load_private
 from .ledger import FederationLedger
 from .protocol import canonical, decode, digest
 from .transport import (
-    CLOSURE_SCHEMA, _offer, _output, _read_private, client_tls, prepare_receive, prepare_send, receive_once,
+    CLOSURE_SCHEMA, _offer, _output, _read_private, certificate_digest, client_tls, prepare_receive, prepare_send, receive_once,
     prepare_recovery, prepare_recovery_attempt, send_once, server_tls,
 )
 
@@ -33,7 +33,7 @@ def _emit(value):
 
 def parser():
     root = argparse.ArgumentParser(
-        description="CogContinuum private-network one-shot transport. No automatic import.")
+        description="CogContinuum private-network transport. No automatic import.")
     commands = root.add_subparsers(dest="command", required=True)
     status = commands.add_parser("status", help="Local private-ledger counters only")
     status.add_argument("--ledger", required=True, help="Existing private ledger")
@@ -50,6 +50,13 @@ def parser():
         if name in ("recovery-review", "recovery-create"):
             cmd.add_argument("--max-attempts", type=int, choices=range(1, 6), required=True)
         if name == "recovery-create":
+            cmd.add_argument("--approved-digest", required=True)
+    for name in ("recovery-run-review", "recovery-run"):
+        cmd = commands.add_parser(name, help="Bounded, individually approved recovery worklist")
+        for arg in ("ledger", "local-public-key", "manifest", "ca", "cert", "key"):
+            cmd.add_argument("--" + arg, required=True)
+        cmd.add_argument("--timeout", type=int, choices=range(1, 121), default=30)
+        if name == "recovery-run":
             cmd.add_argument("--approved-digest", required=True)
     for name in ("revocation-export-review", "revocation-export",
                  "revocation-accept-review", "revocation-accept"):
@@ -144,6 +151,83 @@ def _recovery(args):
                                   approved_digest=args.approved_digest)
 
 
+def _recovery_worklist(args):
+    """A finite private worklist; the existing ledger is the only progress authority."""
+    manifest = decode(_read_private(Path(args.manifest), 65536))
+    if (type(manifest) is not dict or set(manifest) != {"schema", "items"}
+            or manifest["schema"] != "cogcontinuum/federation/recovery-worklist/1"
+            or type(manifest["items"]) is not list or not 1 <= len(manifest["items"]) <= 16):
+        raise ValueError("Invalid bounded recovery worklist")
+    fields = {"offer", "attempt", "send_approval", "recovery_approval",
+              "outbound_approval", "notice"}
+    seen = set()
+    local_key = hex_value(args.local_public_key)
+    for item in manifest["items"]:
+        if type(item) is not dict or set(item) != fields:
+            raise ValueError("Invalid recovery worklist entry")
+        offer = _offer(item["offer"])
+        commitment = prepare_send(offer)
+        if commitment in seen or offer["origin_key"] != local_key:
+            raise ValueError("Duplicate offer or wrong local origin")
+        seen.add(commitment)
+        if (item["send_approval"] != commitment
+                or item["recovery_approval"] != prepare_recovery_attempt(offer, item["attempt"])):
+            raise ValueError("Exact individual approvals required")
+        if offer["schema"] == CLOSURE_SCHEMA:
+            if (item["outbound_approval"] is not None or type(item["notice"]) is not str
+                    or not Path(item["notice"]).is_absolute()):
+                raise ValueError("Existing absolute closure path required")
+        elif item["notice"] is not None:
+            raise ValueError("Passport cannot carry a closure")
+        else:
+            hex_value(item["outbound_approval"])
+    # Bind the exact ordered manifest, local identity, deployment paths and
+    # timeout. Keep the original file private; reviews are not approvals.
+    paths = {k: os.path.abspath(getattr(args, k)) for k in ("ledger", "ca", "cert", "key")}
+    approval = digest(["cogcontinuum/recovery-worklist-approval/1",
+                       manifest, local_key, paths, args.timeout])
+    return manifest["items"], paths, approval
+
+
+def _run_recovery_worklist(args):
+    items, paths, approval = _recovery_worklist(args)
+    if args.command == "recovery-run-review":
+        return 0, {"status": "review_only", "items": len(items), "approval": approval}
+    if not hmac.compare_digest(hex_value(args.approved_digest), approval):
+        raise ValueError("Unapproved recovery worklist")
+    # Read-only identity/scope checks for the whole list before any dispatch.
+    for item in items:
+        FederationLedger.local_offer_status(paths["ledger"], args.local_public_key, item["offer"])
+    pin = certificate_digest(paths["cert"])
+    if any(item["offer"]["client_cert"] != pin for item in items):
+        raise ValueError("Worklist client certificate differs from reviewed offer")
+    context = client_tls(ca_file=paths["ca"], cert_file=paths["cert"], key_file=paths["key"])
+    ledger = FederationLedger(paths["ledger"], args.local_public_key)
+    result = {"status": "completed", "acknowledged": 0, "already_acknowledged": 0}
+    for index, item in enumerate(items, 1):
+        try:
+            state = ledger.local_recovery_status(ledger.path, args.local_public_key, item["offer"])
+            if state.get("ack_recorded"):
+                result["already_acknowledged"] += 1
+                continue
+            if state["status"] != "ready" or item["attempt"] != state["admitted"] + 1:
+                raise ValueError("Recovery responsibility requires operator reconciliation")
+            notice = (_read_private(Path(item["notice"]), 2048)
+                      if item["notice"] is not None else None)
+            send_once(ledger, item["offer"], outbound_approval=item["outbound_approval"],
+                      notice=notice, context=context, approved_digest=item["send_approval"],
+                      timeout=args.timeout, recovery_attempt=item["attempt"],
+                      recovery_approval=item["recovery_approval"])
+            result["acknowledged"] += 1
+        except (ValueError, OSError, RuntimeError, sqlite3.Error, KeyboardInterrupt):
+            # Never advance after an unknown outcome, and never retry an
+            # admitted ordinal. The same worklist can be reopened: exact ACKs
+            # are skipped, but an unconfirmed consumed ordinal blocks it.
+            result.update(status="blocked", blocked_index=index)
+            return 1, result
+    return 0, result
+
+
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
@@ -154,6 +238,10 @@ def main(argv=None):
             offer = _offer(decode(_read_private(Path(args.offer), 16384)))
             _emit(FederationLedger.local_offer_status(args.ledger, args.local_public_key, offer))
             return 0
+        if args.command in ("recovery-run-review", "recovery-run"):
+            code, result = _run_recovery_worklist(args)
+            _emit(result)
+            return code
         if args.command.startswith("recovery-"):
             _emit(_recovery(args))
             return 0
