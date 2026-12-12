@@ -365,6 +365,79 @@ intent and recovery budget survive: coordinate with the receiver before
 independently approving another ordinal. Local lock release never proves the
 receiver has finished, failed, or imported cognition.
 
+### Bounded local recovery worklist
+
+A trusted operator can run a finite ordered worklist of **existing** recovery
+plans from a private, canonical JSON file, using the same ledger and client
+TLS identity. This is a supervised local lifecycle entry point, not a daemon,
+automatic retry or remote service. Retain the manifest across process restarts.
+It contains no Passport bodies or keys, but does contain private routing and
+approval metadata; keep it outside the repository/build context (0600 on
+POSIX, private ACL on Windows).
+
+Use the existing review and approval procedure for every exact offer and its
+single next ordinal. In a trusted local Python host, construct the canonical
+manifest using `cogcontinuum_federation.protocol.canonical` with this structure
+(the uppercase names below are placeholders for already reviewed values):
+
+```python
+manifest = {
+    "schema": "cogcontinuum/federation/recovery-worklist/1",
+    "items": [{
+        "offer": EXACT_OFFER_OBJECT,
+        "attempt": NEXT_ORDINAL,
+        "send_approval": INDEPENDENT_SEND_APPROVAL,
+        "recovery_approval": INDEPENDENT_ORDINAL_APPROVAL,
+        "outbound_approval": ORIGINAL_EXPORT_APPROVAL,
+        "notice": None,
+    }],
+}
+```
+
+For a closure, set `outbound_approval` to None and `notice` to the absolute
+private path of the signed terminal notice. Review the actual manifest
+locally, including every offer and ordinal, and write its canonical bytes
+to a new private file. A worklist has 1–16 distinct exact offers, with one
+ordinal per offer, not multiple retries of one offer. The same client
+certificate fingerprint must match each offer.
+
+```sh
+python -m cogcontinuum_federation.cli recovery-run-review \
+  --ledger /private/federation.db --local-public-key LOCAL_ED25519_PUBLIC_HEX \
+  --manifest /private/worklist.json --ca /private/ca.pem \
+  --cert /private/sender.pem --key /private/sender.key --timeout 30
+
+python -m cogcontinuum_federation.cli recovery-run \
+  --ledger /private/federation.db --local-public-key LOCAL_ED25519_PUBLIC_HEX \
+  --manifest /private/worklist.json --ca /private/ca.pem \
+  --cert /private/sender.pem --key /private/sender.key --timeout 30 \
+  --approved-digest INDEPENDENT_WORKLIST_APPROVAL
+```
+
+The additional worklist digest binds ordered content, local identity,
+absolute deployment paths and per-transfer timeout, not consent by itself.
+No approval is synthesized; each send uses the existing outbox/closure
+approval, exact ordinal, ownership, current grant and transactional budget.
+The receiver must independently review each transfer and reconcile its file
+state. Start only the corresponding reviewed listeners. This invocation
+processes the list sequentially and stops at the first refused or uncertain
+result; a local stop or revocation remains authoritative at admission.
+
+On reopening the same approved worklist, exact historical ACKs are skipped.
+An already admitted ordinal without an ACK blocks the list: do not advance
+to a new ordinal until independently reconciling the receiver and reviewing
+a new worklist. No cursor, second database, or inferred success is written.
+The existing authoritative intent, recovery budget and ACK are the progress
+evidence. A failure before admission may leave the ordinal unused; even then,
+review the receiver state before another explicit invocation. Output gives
+only counts and the blocked list position, not offer identities, paths or
+approval digests (the review command returns its digest). A completed
+worklist describes local historical transport observations, not remote
+import or cross-machine availability. Do not run this under a restarting
+supervisor to simulate automatic retries. There is no discovery, polling,
+persistent listener, automatic scheduling, distributed failover or
+database rollback protection.
+
 ## Local operational snapshot
 
 From the authorized local operator account (not a remote client):
