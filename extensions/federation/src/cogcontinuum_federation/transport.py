@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import socket
 import ssl
+import stat
 import struct
 from time import monotonic
 
@@ -72,14 +73,33 @@ def _wire(raw, offer):
     return env
 
 
-def _output(path):
+def _output(path, *, recover_existing=False):
     path = Path(path)
     if path.name in ("", ".", ".."):
-        raise ValueError("New quarantine file required")
+        raise ValueError("Quarantine file required")
     output = path.parent.resolve(strict=True) / path.name
-    if os.path.lexists(output):
+    if not recover_existing and os.path.lexists(output):
         raise ValueError("Quarantine file already exists")
     return output
+
+
+def _existing_wire(path, offer):
+    """Read only an exact, bounded private quarantine in a trusted directory."""
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode):
+        raise ValueError("Regular quarantine file required")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    flags |= getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or not os.path.samestat(before, info)
+                or (os.name == "posix" and stat.S_IMODE(info.st_mode) & 0o077)):
+            raise ValueError("Private regular quarantine file required")
+        raw = stream.read(MAX_WIRE_BYTES + 1)
+    if not 0 < len(raw) <= MAX_WIRE_BYTES:
+        raise ValueError("Invalid bounded quarantine length")
+    _wire(raw, offer)
+    return raw
 
 
 def prepare_send(offer):
@@ -87,10 +107,14 @@ def prepare_send(offer):
     return digest(["cogcontinuum/transport-approval/1", "send", _offer(offer)])
 
 
-def prepare_receive(offer, path):
-    """Bind a separate receiver approval to exact event and private output file."""
-    return digest(["cogcontinuum/transport-approval/1", "receive",
-                   _offer(offer), str(_output(path))])
+def prepare_receive(offer, path, *, recover_existing=False):
+    """Bind approval to exact event, destination and new/recovery action."""
+    offer = _offer(offer)
+    output = _output(path, recover_existing=recover_existing)
+    if recover_existing:
+        _existing_wire(output, offer)
+    action = "recover_receive" if recover_existing else "receive"
+    return digest(["cogcontinuum/transport-approval/1", action, offer, str(output)])
 
 
 def client_tls(*, ca_file, cert_file, key_file):
@@ -199,18 +223,20 @@ def send_once(ledger, offer, *, outbound_approval, context, approved_digest, tim
     return {"event_id": offer["event_id"], "status": "peer_file_acknowledged"}
 
 
-def receive_once(listener, offer, path, *, context, approved_digest, timeout=30):
+def receive_once(listener, offer, path, *, context, approved_digest, timeout=30,
+                 recover_existing=False):
     """Accept one connection on an explicitly bound socket, then return.
 
-    Only the exact approved signed bytes are published to a new local
-    quarantine file. The host must separately review and authorize the
-    existing ledger.receive/apply operations. Never automatically retry.
+    Normal delivery publishes to a new quarantine. Explicit recovery only
+    re-acknowledges already stored, matching bytes; it never rewrites them.
+    The host separately authorizes ledger.receive/apply. No automatic retry.
     """
     from memory_server.passport_cli import _write_new
 
     offer = _offer(offer)
-    output = _output(path)
-    if hex_value(approved_digest) != prepare_receive(offer, output):
+    output = _output(path, recover_existing=recover_existing)
+    if hex_value(approved_digest) != prepare_receive(
+            offer, output, recover_existing=recover_existing):
         raise ValueError("Unapproved quarantine transfer")
     _context(context, client=False)
     if (not isinstance(listener, socket.socket) or listener.family != socket.AF_INET
@@ -232,8 +258,15 @@ def receive_once(listener, offer, path, *, context, approved_digest, timeout=30)
                 raise ValueError("Invalid bounded transfer length")
             raw = _read(tls, size, deadline)
             _wire(raw, offer)
-            # Existing core publication helper: stage/fsync, then publish
-            # complete bytes without overwriting an existing path or symlink.
-            _write_new(output, raw)
+            if recover_existing:
+                # Revalidate after the network exchange; never create or replace
+                # the quarantine on recovery, even if it has disappeared.
+                if not hmac.compare_digest(_existing_wire(output, offer), raw):
+                    raise ValueError("Existing quarantine differs from received wire")
+            else:
+                # Existing core publication helper: stage/fsync, then publish
+                # complete bytes without overwriting an existing path or symlink.
+                _write_new(output, raw)
             _write(tls, _ACK + bytes.fromhex(offer["wire_sha256"]), deadline)
-    return {"event_id": offer["event_id"], "status": "quarantine_file_published"}
+    status = "quarantine_file_reacknowledged" if recover_existing else "quarantine_file_published"
+    return {"event_id": offer["event_id"], "status": status}

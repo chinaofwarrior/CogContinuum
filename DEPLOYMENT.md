@@ -86,7 +86,19 @@ private paths or contents into service logs; inspect configuration locally.
 
 `peer_file_acknowledged` confirms a quarantined file, not import, truth,
 remote revocation or execution permission. An interrupted ACK may still leave
-a complete file; reconcile before retrying. The receiver separately uses the
+a complete file. If it exists, review the original offer and exact file with
+`receive-review --recover-existing` (same offer and output arguments). Only
+after separately approving that recovery digest, run the same receiver
+command with `--recover-existing` and the new approval. The sender explicitly
+reruns its original approved send; the active outbox grant is checked again.
+The receiver revalidates the existing private regular file against the signed
+offer before listening and again before re-acknowledging matching bytes.
+It never replaces or creates a file in recovery mode. A missing, different or
+unsafe file is refused; preserve it for local review. If no file was published,
+review and authorize ordinary new delivery instead. No automatic retry, import
+or revocation synchronization is implied. A re-ACK is evidence of exact
+quarantine bytes, not a Core receipt or a power-loss durability guarantee.
+The receiver separately uses the
 existing `prepare_receive`/`receive` and `prepare_apply`/`apply` APIs with
 independent approvals. `preview_apply` rehearses import under rollback.
 Preserve conflicts for review; do not delete state to bypass them.

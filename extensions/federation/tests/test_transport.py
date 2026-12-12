@@ -4,6 +4,7 @@ import ipaddress
 import socket
 import ssl
 import json
+import os
 import subprocess
 import sys
 
@@ -289,6 +290,32 @@ def test_independent_cli_processes_transfer_then_restart_and_import(exchange, tl
             receiver.kill()
         receiver.communicate(timeout=15)
     assert output.read_bytes() == wire
+    # Recovery is also reachable through independent CLI processes. The new
+    # approval is bound to the existing-file action, not the initial receive.
+    recovery = json.loads(_cli("receive-review", *common, "--output", str(output),
+                               "--recover-existing").stdout)
+    assert recovery["recover_existing"] is True
+    assert recovery["approval"] != receive_review["approval"]
+    receiver = subprocess.Popen(
+        [sys.executable, "-m", "cogcontinuum_federation.cli", "receive", *common,
+         "--output", str(output), "--recover-existing", "--approved-digest", recovery["approval"],
+         *material("synthetic-server")], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            ready = executor.submit(receiver.stdout.readline).result(timeout=15)
+        assert json.loads(ready)["status"] == "listening_for_approved_event"
+        sent = _cli("send", *common, "--ledger", a.path, "--local-public-key", origin,
+                    "--outbound-approval", outbound, "--approved-digest", send_review["approval"],
+                    *material("synthetic-client"))
+        assert json.loads(sent.stdout)["status"] == "peer_file_acknowledged"
+        rest, err = receiver.communicate(timeout=15)
+        assert receiver.returncode == 0, err
+        assert json.loads(rest)["status"] == "quarantine_file_reacknowledged"
+    finally:
+        if receiver.poll() is None:
+            receiver.kill()
+        receiver.communicate(timeout=15)
+    assert output.read_bytes() == wire
     exact = "cognitive:{asset_id}@{revision}:{digest}".format(**revision)
     assert sb.recall_revision(q, exact) is None  # ACK cannot authorize import.
     # Reopen durable receiver state after the transport process exits.
@@ -357,3 +384,80 @@ def test_cli_revocation_blocks_new_connection(exchange, tls_material, tmp_path):
         listener.setblocking(False)
         with pytest.raises(BlockingIOError):
             listener.accept()
+
+
+def test_lost_ack_requires_explicit_recovery_without_rewriting(exchange, tls_material, tmp_path, monkeypatch):
+    from cogcontinuum_federation import transport
+
+    origin, b, sb, q, revision, channel, wire, a, outbound = exchange
+    client, server, _, _ = tls_material
+    path = tmp_path / "recover.json"
+    original_write = transport._write
+
+    def drop_ack(connection, raw, deadline):
+        if raw.startswith(transport._ACK):
+            raise ConnectionError("Synthetic lost acknowledgement")
+        return original_write(connection, raw, deadline)
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        offer = _offer(listener, origin, wire, tls_material)
+        normal = prepare_receive(offer, path)
+        with monkeypatch.context() as patch:
+            patch.setattr(transport, "_write", drop_ack)
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                future = executor.submit(receive_once, listener, offer, path, context=server,
+                                         approved_digest=normal, timeout=10)
+                with pytest.raises((ValueError, OSError)):
+                    send_once(a, offer, outbound_approval=outbound, context=client,
+                              approved_digest=prepare_send(offer), timeout=10)
+                with pytest.raises(ConnectionError, match="lost acknowledgement"):
+                    future.result(timeout=12)
+        assert path.read_bytes() == wire
+        before = path.stat()
+        with pytest.raises(ValueError, match="already exists"):
+            prepare_receive(offer, path)
+        recovery = prepare_receive(offer, path, recover_existing=True)
+        assert recovery != normal
+        with pytest.raises(ValueError, match="Unapproved"):
+            receive_once(listener, offer, path, context=server, approved_digest=normal,
+                         recover_existing=True, timeout=1)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(receive_once, listener, offer, path, context=server,
+                                     approved_digest=recovery, recover_existing=True, timeout=10)
+            sent = send_once(a, offer, outbound_approval=outbound, context=client,
+                             approved_digest=prepare_send(offer), timeout=10)
+            assert sent["status"] == "peer_file_acknowledged"
+            assert future.result(timeout=12)["status"] == "quarantine_file_reacknowledged"
+    after = path.stat()
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+    assert path.read_bytes() == wire
+    assert sb.recall_revision(q, "cognitive:{asset_id}@{revision}:{digest}".format(**revision)) is None
+    with pytest.raises(ValueError, match="Unknown received"):
+        b.prepare_apply(sb, channel, offer["event_id"])
+
+
+def test_recovery_refuses_missing_tampered_and_nonprivate_files(exchange, tls_material, tmp_path):
+    origin, _, _, _, _, _, wire, _, _ = exchange
+    path = tmp_path / "existing.json"
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        offer = _offer(listener, origin, wire, tls_material)
+    with pytest.raises(FileNotFoundError):
+        prepare_receive(offer, path, recover_existing=True)
+    path.write_bytes(b"not the approved wire")
+    path.chmod(0o600)
+    with pytest.raises(ValueError):
+        prepare_receive(offer, path, recover_existing=True)
+    assert path.read_bytes() == b"not the approved wire"
+    if os.name == "posix":
+        path.write_bytes(wire)
+        path.chmod(0o644)
+        with pytest.raises(ValueError, match="Private regular"):
+            prepare_receive(offer, path, recover_existing=True)
+        path.chmod(0o600)
+        link = tmp_path / "link.json"
+        link.symlink_to(path)
+        with pytest.raises(ValueError, match="Regular quarantine"):
+            prepare_receive(offer, link, recover_existing=True)

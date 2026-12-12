@@ -5,6 +5,7 @@ approved digests and never import, authorize peers, or create signing keys.
 """
 import argparse
 import hmac
+import os
 from pathlib import Path
 import socket
 import sqlite3
@@ -37,7 +38,9 @@ def parser():
         cmd = commands.add_parser(name)
         cmd.add_argument("--offer", required=True, help="Local, independently reviewed offer JSON")
         if name.startswith("receive"):
-            cmd.add_argument("--output", required=True, help="New private quarantine file")
+            cmd.add_argument("--output", required=True, help="Private quarantine file")
+            cmd.add_argument("--recover-existing", action="store_true",
+                             help="Explicitly review/re-acknowledge exact existing bytes; no overwrite")
         if name.endswith("review"):
             continue
         cmd.add_argument("--approved-digest", required=True,
@@ -59,12 +62,14 @@ def main(argv=None):
     try:
         offer = _read_offer(args.offer)
         receiver = args.command.startswith("receive")
-        approval = (prepare_receive(offer, args.output) if receiver
-                    else prepare_send(offer))
+        approval = (prepare_receive(offer, args.output, recover_existing=args.recover_existing)
+                    if receiver else prepare_send(offer))
         if args.command.endswith("review"):
             review = {"status": "review_only", "offer": offer, "approval": approval}
             if receiver:
                 review["output"] = str(Path(args.output).resolve())
+                if args.recover_existing:
+                    review["recover_existing"] = True
             _emit(review)
             return 0
         if not hmac.compare_digest(args.approved_digest, approval):
@@ -74,11 +79,17 @@ def main(argv=None):
             context = server_tls(**material)
             # Validate approval and TLS material before opening any listener.
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+                # Permit a restarted POSIX listener to reclaim its own port
+                # after TIME_WAIT, not another active listener. Windows has
+                # different SO_REUSEADDR ownership semantics; leave it off.
+                if os.name == "posix":
+                    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 listener.bind((offer["host"], offer["port"]))
                 listener.listen(1)
                 _emit({"status": "listening_for_approved_event", "event_id": offer["event_id"]})
                 result = receive_once(listener, offer, args.output, context=context,
-                                      approved_digest=args.approved_digest, timeout=args.timeout)
+                                      approved_digest=args.approved_digest, timeout=args.timeout,
+                                      recover_existing=args.recover_existing)
         else:
             # An operator typo must not create a new empty ledger.
             if not Path(args.ledger).is_file():
