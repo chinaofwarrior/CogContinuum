@@ -1331,7 +1331,7 @@ def test_reviewed_recovery_worklist_stops_on_unknown_and_reopens_without_retry(
             listeners[0].accept()
 
 
-def test_reviewed_receive_session_mixed_wires_and_fail_closed(exchange, tls_material, tmp_path):
+def test_reviewed_receive_session_mixed_wires_and_fail_closed(exchange, tls_material, tmp_path, monkeypatch):
     from cogcontinuum_federation.protocol import canonical
     from cogcontinuum_federation.transport import make_closure_offer
 
@@ -1387,7 +1387,7 @@ def test_reviewed_receive_session_mixed_wires_and_fail_closed(exchange, tls_mate
         save(original)
         assert not any(output.exists() for output in outputs)
 
-        def run_session(approval, dispatch):
+        def run_session(approval, dispatch, *, with_process=False):
             process = subprocess.Popen(
                 [sys.executable, "-m", "cogcontinuum_federation.cli", "receive-run", *common,
                  "--approved-digest", approval], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -1395,7 +1395,10 @@ def test_reviewed_receive_session_mixed_wires_and_fail_closed(exchange, tls_mate
                 with ThreadPoolExecutor(max_workers=1) as executor:
                     ready = executor.submit(process.stdout.readline).result(timeout=15)
                 assert json.loads(ready) == {"status": "listening_for_approved_worklist", "items": 2}
-                dispatch()
+                if with_process:
+                    dispatch(process)
+                else:
+                    dispatch()
                 rest, err = process.communicate(timeout=15)
                 assert not err
                 for private in (origin, public_hex(key), str(manifest_path), passport_offer["event_id"]):
@@ -1430,5 +1433,116 @@ def test_reviewed_receive_session_mixed_wires_and_fail_closed(exchange, tls_mate
             1, {"status": "blocked", "acknowledged": 0, "blocked_index": 1})
         assert [output.read_bytes() for output in outputs] == [wire, closure]
         assert run_session(recovery["approval"], send_both) == (0, {"status": "completed", "acknowledged": 2})
+
+        if os.name == "posix":
+            import signal
+            from cogcontinuum_federation import transport
+
+            def stop_during_first(process):
+                original = transport._write
+
+                def request_then_write(connection, raw, deadline):
+                    # The receiver has completed TLS admission and is waiting
+                    # for the current wire. Finish it; never admit the next.
+                    os.kill(process.pid, signal.SIGTERM)
+                    monkeypatch.setattr(transport, "_write", original)
+                    return original(connection, raw, deadline)
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(transport, "_write", request_then_write)
+                    assert send_once(a, passport_offer, outbound_approval=outbound, context=client,
+                                     approved_digest=prepare_send(passport_offer), timeout=10)["status"] == "peer_file_acknowledged"
+
+            assert run_session(recovery["approval"], stop_during_first, with_process=True) == (
+                2, {"status": "stopped", "acknowledged": 1, "next_index": 2})
+            assert [output.read_bytes() for output in outputs] == [wire, closure]
     finally:
         db.close()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process termination semantics")
+def test_recovery_worklist_sigterm_drains_ack_and_preserves_next_budget(
+        exchange, tls_material, tmp_path, monkeypatch):
+    import signal
+    from contextlib import ExitStack
+    from cogcontinuum_federation import transport
+    from cogcontinuum_federation.protocol import canonical
+
+    origin, _, _, _, _, _, wire, a, outbound = exchange
+    client, server, _, _ = tls_material
+    with ExitStack() as stack:
+        listeners = [stack.enter_context(socket.socket()) for _ in range(2)]
+        for listener in listeners:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            listener.settimeout(10)
+        offers = [_offer(listener, origin, wire, tls_material) for listener in listeners]
+
+        def interrupted(*args, **kwargs):
+            raise OSError("Synthetic interruption before connection")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(socket, "socket", interrupted)
+            for offer in offers:
+                with pytest.raises(OSError):
+                    send_once(a, offer, outbound_approval=outbound, context=client,
+                              approved_digest=prepare_send(offer))
+                a.create_recovery(offer, max_attempts=2,
+                                  approved_digest=transport.prepare_recovery(offer, 2))
+        items = [dict(offer=offer, attempt=1, send_approval=prepare_send(offer),
+                      recovery_approval=transport.prepare_recovery_attempt(offer, 1),
+                      outbound_approval=outbound, notice=None) for offer in offers]
+        file = tmp_path / "stop-worklist.json"
+        file.write_bytes(canonical({"schema": "cogcontinuum/federation/recovery-worklist/1", "items": items}))
+        file.chmod(0o600)
+        common = ["--ledger", a.path, "--local-public-key", origin, "--manifest", str(file),
+                  "--ca", str(tmp_path / "ca.pem"), "--cert", str(tmp_path / "synthetic-client.pem"),
+                  "--key", str(tmp_path / "synthetic-client.key"), "--timeout", "10"]
+        approval = json.loads(_cli("recovery-run-review", *common).stdout)["approval"]
+        cmd = [*common, "--approved-digest", approval]
+        first, second = [tmp_path / name for name in ("stop-first.json", "stop-second.json")]
+        process = subprocess.Popen(
+            [sys.executable, "-m", "cogcontinuum_federation.cli", "recovery-run", *cmd],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        original = transport._write
+
+        def stop_before_ack(connection, raw, deadline):
+            os.kill(process.pid, signal.SIGTERM)
+            return original(connection, raw, deadline)
+
+        try:
+            with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as executor:
+                patch.setattr(transport, "_write", stop_before_ack)
+                received = executor.submit(receive_once, listeners[0], offers[0], first,
+                                           context=server, approved_digest=prepare_receive(offers[0], first),
+                                           timeout=10)
+                output, err = process.communicate(timeout=15)
+                received.result(timeout=12)
+            assert not err and process.returncode == 2
+            assert json.loads(output) == {"status": "stopped", "acknowledged": 1,
+                                          "already_acknowledged": 0, "next_index": 2}
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.communicate(timeout=15)
+
+        assert first.read_bytes() == wire and not second.exists()
+        assert a.local_recovery_status(a.path, origin, offers[0])["ack_recorded"]
+        assert a.local_recovery_status(a.path, origin, offers[1])["admitted"] == 0
+        listeners[1].setblocking(False)
+        with pytest.raises(BlockingIOError):
+            listeners[1].accept()
+
+        # Explicit restart of the same approved list skips the exact durable
+        # ACK and executes the untouched ordinal, not a hidden automatic retry.
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            received = executor.submit(receive_once, listeners[1], offers[1], second,
+                                       context=server, approved_digest=prepare_receive(offers[1], second),
+                                       timeout=10)
+            result = _cli("recovery-run", *cmd)
+            received.result(timeout=12)
+        assert json.loads(result.stdout) == {"status": "completed", "acknowledged": 1,
+                                              "already_acknowledged": 1}
+        assert second.read_bytes() == wire
+        assert a.local_recovery_status(a.path, origin, offers[0])["admitted"] == 1
+        assert a.local_recovery_status(a.path, origin, offers[1])["admitted"] == 1
