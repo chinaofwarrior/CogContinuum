@@ -536,6 +536,96 @@ Do not use a supervisor to silently reapprove, replay or reset worklists.
 This is a finite supervised invocation, not a persistent job intake service
 or cross-host execution ownership protocol.
 
+### Private supervised worklist intake (POSIX)
+
+An owner-controlled local supervisor can remain idle and admit new explicitly
+approved worklists without restarting the process. This is not remote job
+submission, discovery, automatic approval or automatic recovery. Use one
+private inbox per node and direction, on a trusted local filesystem that
+supports stable OS locks, atomic no-overwrite publication and directory fsync.
+Use a dedicated owner account and an existing canonical absolute directory
+(mode 0700). Keep all inboxes, manifests, credentials and approval digests
+outside the checkout. Do not use shared/network filesystems or copy an inbox
+as a failover mechanism. Windows is not supported by this intake command.
+
+For example, with existing independently reviewed recovery worklists:
+
+```sh
+python -m cogcontinuum_federation.cli supervise-recovery \
+  --inbox /private/recovery-inbox --ledger /private/federation.db \
+  --local-public-key NODE_ED25519_PUBLIC_HEX --ca /private/ca.pem \
+  --cert /private/sender.pem --key /private/sender.key --timeout 30
+python -m cogcontinuum_federation.cli supervise-receive \
+  --inbox /private/receive-inbox --ca /private/ca.pem \
+  --cert /private/receiver.pem --key /private/receiver.key --timeout 30
+```
+
+The operator first performs the existing per-item and whole-worklist reviews
+and independently authorizes the exact worklist. Publish a private canonical
+JSON envelope named `<worklist-approval-digest>.job.local.json` into the
+appropriate inbox, atomically and without replacing any existing file. Its
+only fields are:
+
+```python
+{
+    "schema": "cogcontinuum/federation/supervisor-job/1",
+    "manifest": "/private/approved-worklist.json",
+}
+```
+
+Use the existing trusted-host atomic private file writer, and sync the inbox
+directory after publication. The envelope is the operator's local admission
+request, not proof of human consent; a calculated review digest alone never
+authorizes real data disclosure. The owner must protect the entire inbox
+and referenced manifests/TLS material. The supervisor recomputes the exact
+existing worklist approval using its fixed deployment configuration before
+claim, and the existing runner independently checks it again before dispatch.
+Job order is lexicographic by digest among locally visible pending jobs,
+not a cross-node order; coordinate paired worklists explicitly, and submit
+one pair at a time unless the receiver/sender ordering is already assured.
+
+Only one cooperating supervisor holds an inbox's local OS lock. The service
+polls locally while idle, commits an immutable private claim file and syncs
+the directory before dispatch, then uses the existing bounded worklist
+runner. A successful local worklist return publishes a separate result
+marker. All claim and result records are local observations, not transport
+ACKs, peer import evidence or grant changes. The federation ledger remains
+the authority for actual sender recovery budget and receipts. Do not delete,
+edit or roll back the envelope, claim or result history. The supervisor emits
+aggregate local progress only; keep even these counts private.
+
+A stop request drains the admitted bounded item, and prevents further intake
+once observed. Any claimed job without a result blocks the entire inbox on
+restart, including newly submitted jobs. A failed or interrupted worklist
+is never automatically re-executed. Independently inspect the sender ledger,
+quarantine and peer observations; if needed use the existing explicitly
+approved recovery commands to reconcile. To retire an uncertain job without
+asserting delivery, first independently review the exact local retirement:
+
+```sh
+python -m cogcontinuum_federation.cli supervisor-retire-review \
+  --inbox /private/recovery-inbox --job EXACT_WORKLIST_APPROVAL
+python -m cogcontinuum_federation.cli supervisor-retire \
+  --inbox /private/recovery-inbox --job EXACT_WORKLIST_APPROVAL \
+  --approved-digest INDEPENDENT_RETIREMENT_APPROVAL
+```
+
+Retirement preserves the original claim and marks the job retired, not
+completed. It neither cancels an in-flight effect nor changes a grant,
+quarantine, ACK or recovery budget. A newly reviewed job may be submitted
+only after the operator has resolved or explicitly accepted the uncertainty.
+A retired or completed digest cannot be submitted again in that inbox.
+Run the retirement commands only while the supervisor is stopped; both use
+the same nonblocking local ownership lock. The supervisor exits blocked on
+a malformed history, uncertain claim or worklist refusal rather than
+skipping it. Configure no automatic process restart; explicit restart after
+inspection will skip terminal jobs and wait for new ones. Retain records
+privately and plan disk capacity; there is no automatic pruning, quota,
+database/filesystem rollback defense or cross-host scheduler fencing.
+
+This provides local persistent task intake and graceful process supervision,
+not production multi-machine operation or autonomous cognition transfer.
+
 ## Local operational snapshot
 
 From the authorized local operator account (not a remote client):
