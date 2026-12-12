@@ -1724,7 +1724,8 @@ def test_supervisor_status_is_read_only_and_distinguishes_history(tmp_path, caps
 
     expected = {"status": "local_snapshot", "pending": 0,
                 "unresolved_claims": 0, "completed": 0, "retired": 0,
-                "ownership": "not_recorded"}
+                "ownership": "not_recorded", "entries": 0,
+                "entry_limit": cli._SUPERVISOR_ENTRY_LIMIT}
     assert observe() == expected
     assert not list(inbox.iterdir())
 
@@ -1739,12 +1740,12 @@ def test_supervisor_status_is_read_only_and_distinguishes_history(tmp_path, caps
             cli._supervisor_publish(inbox, inbox / (job + cli._RESULT),
                                     {"job": job, "status": result})
 
-    expected.update(pending=1, unresolved_claims=1, completed=1, retired=1)
+    expected.update(pending=1, unresolved_claims=1, completed=1, retired=1, entries=9)
     before = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in inbox.iterdir()}
     assert observe() == expected
     assert {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in inbox.iterdir()} == before
     with _local_owner(lock):
-        expected["ownership"] = "held_at_probe"
+        expected.update(ownership="held_at_probe", entries=10)
         assert observe() == expected
     expected["ownership"] = "unheld_at_probe"
     assert observe() == expected
@@ -1766,3 +1767,84 @@ def test_supervisor_status_is_read_only_and_distinguishes_history(tmp_path, caps
     assert json.loads(failure)["status"] == "failed"
     assert str(inbox) not in failure
     assert lock.is_symlink()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Private POSIX durable intake")
+def test_supervisor_capacity_reserves_markers_and_never_prunes(tmp_path, monkeypatch, capsys):
+    from argparse import Namespace
+    from cogcontinuum_federation import cli
+
+    monkeypatch.setattr(cli, "_SUPERVISOR_ENTRY_LIMIT", 5)
+    inbox = tmp_path / "inbox"
+    inbox.mkdir(mode=0o700)
+    job = "a" * 64
+    envelope = inbox / (job + cli._JOB)
+    cli._supervisor_publish(inbox, envelope, {
+        "schema": "cogcontinuum/federation/supervisor-job/1",
+        "manifest": str(tmp_path / "synthetic-manifest.json"),
+    })
+    extras = [inbox / name for name in ("unrelated-a", "unrelated-b")]
+    for path in extras:
+        path.touch()
+    args = Namespace(command="supervise-recovery", inbox=str(inbox))
+    calls = []
+    stopped = []
+    monkeypatch.setattr(cli, "_recovery_worklist", lambda work: (None, job))
+
+    def execute(work, stop):
+        assert (inbox / (job + cli._CLAIM)).exists()
+        calls.append(work.approved_digest)
+        stopped.append(True)
+        return 0, {}
+
+    monkeypatch.setattr(cli, "_run_recovery_worklist", execute)
+    # Three existing entries plus the supervisor lock leave only one slot.
+    with pytest.raises(cli._SupervisorCapacity):
+        cli._supervise(args, lambda: False)
+    assert not calls and not (inbox / (job + cli._CLAIM)).exists()
+    assert envelope.exists() and all(path.exists() for path in extras)
+    # Remove only unrelated synthetic clutter; never delete durable history.
+    extras[0].unlink()
+    assert cli._supervise(args, lambda: bool(stopped)) == (2, {"status": "stopped", "completed": 1})
+    assert calls == [job]
+    observed = cli._supervisor_status(args)
+    assert observed["entries"] == observed["entry_limit"] == 5
+    assert observed["completed"] == 1
+    # Overflow includes unrelated names; no partial counts or success.
+    extras[0].touch()
+    capsys.readouterr()
+    assert cli.main(["supervisor-status", "--inbox", str(inbox)]) == 1
+    failure = json.loads(capsys.readouterr().out)
+    assert failure == {"status": "failed",
+                       "reason": "Private supervisor capacity exceeded; review local history"}
+    assert len(list(inbox.iterdir())) == 6
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Private POSIX durable intake")
+def test_supervisor_retirement_respects_capacity_without_losing_claim(tmp_path, monkeypatch):
+    from argparse import Namespace
+    from cogcontinuum_federation import cli
+
+    monkeypatch.setattr(cli, "_SUPERVISOR_ENTRY_LIMIT", 4)
+    inbox = tmp_path / "inbox"
+    inbox.mkdir(mode=0o700)
+    job = "a" * 64
+    cli._supervisor_publish(inbox, inbox / (job + cli._JOB), {
+        "schema": "cogcontinuum/federation/supervisor-job/1",
+        "manifest": str(tmp_path / "synthetic-manifest.json"),
+    })
+    claim = inbox / (job + cli._CLAIM)
+    cli._supervisor_publish(inbox, claim, {"job": job})
+    extra = inbox / "unrelated"
+    extra.touch()
+    args = Namespace(command="supervisor-retire-review", inbox=str(inbox), job=job)
+    approval = cli._supervisor_retire(args)["approval"]
+    args.command = "supervisor-retire"
+    args.approved_digest = approval
+    with pytest.raises(cli._SupervisorCapacity):
+        cli._supervisor_retire(args)
+    assert claim.exists() and not (inbox / (job + cli._RESULT)).exists()
+    extra.unlink()
+    assert cli._supervisor_retire(args) == {"status": "retired"}
+    assert claim.exists()
+    assert cli._supervisor_status(args)["retired"] == 1

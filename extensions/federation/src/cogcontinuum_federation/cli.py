@@ -361,6 +361,13 @@ def _run_receive_worklist(args, stop_requested=lambda: False):
 _JOB = ".job.local.json"
 _CLAIM = ".claim.local.json"
 _RESULT = ".result.local.json"
+# Bound a single history scan, including unrelated directory entries. This
+# is an operational reference limit, not a filesystem storage quota.
+_SUPERVISOR_ENTRY_LIMIT = 4096
+
+
+class _SupervisorCapacity(ValueError):
+    """Private intake needs operator capacity review; never prune history."""
 
 
 def _supervisor_inbox(value):
@@ -389,10 +396,17 @@ def _supervisor_publish(inbox, path, value):
 
 def _supervisor_history(inbox):
     groups = {suffix: set() for suffix in (_JOB, _CLAIM, _RESULT)}
-    for path in inbox.iterdir():
-        for suffix, group in groups.items():
-            if path.name.endswith(suffix):
-                group.add(hex_value(path.name[:-len(suffix)]))
+    entries = 0
+    # Path.iterdir on supported Python versions may materialize os.listdir.
+    # Stream instead, refusing an oversized directory before opening markers.
+    with os.scandir(inbox) as scan:
+        for entry in scan:
+            entries += 1
+            if entries > _SUPERVISOR_ENTRY_LIMIT:
+                raise _SupervisorCapacity("Private intake history limit exceeded")
+            for suffix, group in groups.items():
+                if entry.name.endswith(suffix):
+                    group.add(hex_value(entry.name[:-len(suffix)]))
     jobs, claims, results = (groups[suffix] for suffix in (_JOB, _CLAIM, _RESULT))
     if not results <= claims <= jobs:
         raise ValueError("Incomplete private intake history")
@@ -408,18 +422,18 @@ def _supervisor_history(inbox):
             retired.add(job)
         else:
             raise ValueError("Invalid intake result")
-    return jobs - claims, claims - results, completed, retired
+    return jobs - claims, claims - results, completed, retired, entries
 
 
 def _supervisor_jobs(inbox):
-    pending, uncertain, _, _ = _supervisor_history(inbox)
+    pending, uncertain, _, _, _ = _supervisor_history(inbox)
     return pending, uncertain
 
 
 def _supervisor_status(args):
     """Observe existing local history without creating or changing any marker."""
     inbox = _supervisor_inbox(args.inbox)
-    pending, unresolved, completed, retired = _supervisor_history(inbox)
+    pending, unresolved, completed, retired, entries = _supervisor_history(inbox)
     try:
         with _local_owner(inbox / ".supervisor.lock", probe=True):
             ownership = "unheld_at_probe"
@@ -431,14 +445,15 @@ def _supervisor_status(args):
     # transaction or a liveness assertion. An unresolved claim can be active.
     return {"status": "local_snapshot", "pending": len(pending),
             "unresolved_claims": len(unresolved), "completed": len(completed),
-            "retired": len(retired), "ownership": ownership}
+            "retired": len(retired), "ownership": ownership,
+            "entries": entries, "entry_limit": _SUPERVISOR_ENTRY_LIMIT}
 
 
 def _supervisor_retire(args):
     inbox = _supervisor_inbox(args.inbox)
     job = hex_value(args.job)
     with _local_owner(inbox / ".supervisor.lock"):
-        _, uncertain = _supervisor_jobs(inbox)
+        _, uncertain, _, _, entries = _supervisor_history(inbox)
         if job not in uncertain:
             raise ValueError("Uncertain claimed job required")
         approval = digest(["cogcontinuum/supervisor-retire/1", str(inbox), job])
@@ -446,6 +461,8 @@ def _supervisor_retire(args):
             return {"status": "review_only", "approval": approval}
         if not hmac.compare_digest(hex_value(args.approved_digest), approval):
             raise ValueError("Independent retirement approval required")
+        if entries >= _SUPERVISOR_ENTRY_LIMIT:
+            raise _SupervisorCapacity("No space in history for retirement marker")
         # This is not a transfer ACK, cancellation, budget reset or import.
         _supervisor_publish(inbox, inbox / (job + _RESULT),
                             {"job": job, "status": "retired"})
@@ -461,12 +478,17 @@ def _supervise(args, stop_requested):
     with _local_owner(inbox / ".supervisor.lock"):
         _emit({"status": "supervising_private_inbox"})
         while not stop_requested():
-            pending, uncertain = _supervisor_jobs(inbox)
+            pending, uncertain, _, _, entries = _supervisor_history(inbox)
             if uncertain:
                 return 1, {"status": "blocked", "completed": completed}
             if not pending:
                 sleep(0.25)
                 continue
+            # Reserve both durable marker slots before reviewing or claiming
+            # work. This is not a disk-space guarantee: the owner must also
+            # reserve physical storage and avoid concurrent overpublication.
+            if entries + 2 > _SUPERVISOR_ENTRY_LIMIT:
+                raise _SupervisorCapacity("No space in history for claim and result")
             job = min(pending)
             envelope = decode(_read_private(inbox / (job + _JOB), 8192))
             if (type(envelope) is not dict or set(envelope) != {"schema", "manifest"}
@@ -577,6 +599,9 @@ def main(argv=None):
                                recovery_attempt=args.recovery_attempt, recovery_approval=args.recovery_approval)
         _emit(result)
         return 0
+    except _SupervisorCapacity:
+        _emit({"status": "failed", "reason": "Private supervisor capacity exceeded; review local history"})
+        return 1
     except (ValueError, OSError, RuntimeError, sqlite3.Error):
         # TLS/filesystem exceptions may contain private paths. No traceback or
         # event body goes into routine process logs; the host can review locally.

@@ -620,8 +620,27 @@ the same nonblocking local ownership lock. The supervisor exits blocked on
 a malformed history, uncertain claim or worklist refusal rather than
 skipping it. Configure no automatic process restart; explicit restart after
 inspection will skip terminal jobs and wait for new ones. Retain records
-privately and plan disk capacity; there is no automatic pruning, quota,
+privately and plan disk capacity; there is no automatic pruning, disk quota,
 database/filesystem rollback defense or cross-host scheduler fencing.
+
+The reference supervisor bounds each scan to 4096 directory entries, including
+unrelated names and the ownership file. Before claiming a job it checks that
+there is room for two additional persistent entries (claim and result).
+Retirement checks for one additional entry. At capacity it refuses new work
+before claim or transport and reports a private capacity error; an idle
+inbox can still be observed at the limit. Above the limit no partial history
+is interpreted, including by retirement and status. Keep spare entries and
+physical disk space for atomic publication, including temporary files.
+This count is not a byte/inode filesystem quota or an atomic reservation
+against concurrent submissions; the trusted owner must control publication.
+Stop submission before reaching the limit. If exceeded, stop the supervisor
+and inspect the private directory; remove only independently identified
+unrelated clutter, never job/claim/result history or the ownership inode.
+If genuine history exhausts the bound, suspend this intake pending a reviewed
+history-preserving migration. Do not rotate to an empty inbox or delete
+terminal markers to evade replay protection. Bounded scanning does not
+provide indefinite retention, archival, disk exhaustion recovery or rollback
+protection.
 
 This provides local persistent task intake and graceful process supervision,
 not production multi-machine operation or autonomous cognition transfer.
@@ -678,6 +697,9 @@ network connection and grants no authority. It reports only aggregate counts:
 `completed` and `retired` (distinct valid result markers).
 An unresolved claim may be an active job, not a crashed job. A pending
 marker is not proof that its manifest is authorized or executable.
+`entries` and `entry_limit` report the observed directory count and scan
+ceiling; reserve headroom for claim/result and temporary publication files.
+These counters are private local observations, not storage quota guarantees.
 
 The ownership field is a separate nonblocking shared-lock observation of
 the existing validated local inode: `held_at_probe`, `unheld_at_probe` or
