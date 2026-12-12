@@ -492,7 +492,7 @@ Coordinate sender and receiver order explicitly: an unexpected connection
 fails the session rather than being silently ignored or routed.
 
 The listener closes after the final item or first refusal, timeout,
-interruption or Ctrl-C. Output contains aggregate acknowledgements and
+interruption or observed graceful stop (see below). Output contains aggregate acknowledgements and
 the blocked index, not event identifiers or private paths. A blocked item
 may already have published a file before an ACK failure. No completed
 session, historical file or process exit establishes sender receipt or
@@ -502,6 +502,39 @@ quarantines are never overwritten. No automatic restart, remote queue,
 signal-based distributed fencing or rollback protection is introduced.
 A hard process kill may leave a publication or acknowledgement uncertain;
 do not treat it as a clean stop.
+
+### Graceful stop of approved worklists
+
+For `recovery-run` and `receive-run`, the CLI installs local SIGINT and
+SIGTERM handlers while executing. A request to stop is observed at an
+item boundary. If an item is already admitted, allow its bounded transport
+and receipt/publication handling to finish; do not interrupt its durable
+transaction. No subsequent item is admitted after the stop is observed.
+On an idle receiver already waiting for a connection, the current item
+can remain in progress until the configured transfer timeout. A failed
+or uncertain item still reports `blocked` (exit 1), not a clean stop.
+
+A clean stop with remaining work returns exit 2 and a private aggregate
+JSON result with `status: "stopped"` and a one-based `next_index`. If the
+last item finishes successfully, completion is reported normally (exit 0).
+The stop index describes this process's local observations; it is not a
+peer receipt, authorization, or durable scheduling cursor. On an explicit
+sender restart, the existing ledger skips exact ACKs and blocks consumed
+unconfirmed ordinals. On the receiver, inspect quarantines and independently
+review the remaining/recovery manifest before reopening. Do not resume
+an old manifest by guessing from a process exit code.
+
+For local process supervision, configure a dedicated private service account,
+one explicit approved command per invocation, no automatic restart
+(`Restart=no` for systemd), and SIGTERM as the normal stop signal on POSIX.
+Allow at least the reviewed transfer timeout plus adequate local transaction
+and filesystem completion time before considering escalation. The transport
+deadline is not a guarantee of total process shutdown latency. Windows
+forced process termination is not a graceful signal. Hard kills, failures
+during startup and host loss remain uncertain and require reconciliation.
+Do not use a supervisor to silently reapprove, replay or reset worklists.
+This is a finite supervised invocation, not a persistent job intake service
+or cross-host execution ownership protocol.
 
 ## Local operational snapshot
 
