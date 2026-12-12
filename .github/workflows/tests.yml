@@ -50,6 +50,9 @@ jobs:
       - run: docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges cogcontinuum-ci mcp-check
       - run: docker build --target core -t cogcontinuum-core-ci .
       - run: docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges cogcontinuum-core-ci
+      - run: docker build --target federation -t cogcontinuum-federation-ci .
+      - run: docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges cogcontinuum-federation-ci --help
+      - run: docker compose -f deploy/compose.yaml config --quiet
   federation-reference:
     runs-on: ubuntu-latest
     timeout-minutes: 15

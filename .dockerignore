@@ -42,3 +42,14 @@ palace/**
 !pipeline/
 pipeline/**
 !pipeline/__init__.py
+!extensions/
+extensions/**
+!extensions/federation/
+extensions/federation/**
+!extensions/federation/pyproject.toml
+!extensions/federation/README.md
+!extensions/federation/LICENSE
+!extensions/federation/NOTICE
+!extensions/federation/src/
+!extensions/federation/src/cogcontinuum_federation/
+!extensions/federation/src/cogcontinuum_federation/*.py

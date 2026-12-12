@@ -1,0 +1,35 @@
+# One-shot private transport runners; no public ports or shared node storage.
+# Prepare ./private/a and ./private/b separately as described in DEPLOYMENT.md.
+services:
+  node-a:
+    build:
+      context: ..
+      target: federation
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - ./private/a:/state
+    tmpfs: [/tmp]
+    networks:
+      cognitive:
+        ipv4_address: 172.30.0.2
+  node-b:
+    build:
+      context: ..
+      target: federation
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - ./private/b:/state
+    tmpfs: [/tmp]
+    networks:
+      cognitive:
+        ipv4_address: 172.30.0.3
+networks:
+  cognitive:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
