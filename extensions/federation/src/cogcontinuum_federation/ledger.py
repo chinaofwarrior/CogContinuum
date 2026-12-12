@@ -109,6 +109,28 @@ def _transaction(path):
         conn.close()
 
 
+@contextmanager
+def _local_snapshot(path, local_public_key):
+    subject = subject_id(local_public_key)
+    path = Path(path).absolute()
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError("Existing regular ledger required")
+    if os.name == "posix":
+        _check_private_file(path)
+        for suffix in ("-journal", "-wal", "-shm"):
+            _check_private_file(str(path) + suffix, optional=True)
+    conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True,
+                           timeout=5, isolation_level=None)
+    try:
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("BEGIN")
+        if conn.execute("SELECT subject FROM node WHERE id=1").fetchone() != (subject,):
+            raise ValueError("Federation ledger identity mismatch")
+        yield conn
+    finally:
+        conn.close()
+
+
 class FederationLedger:
     """Use a private, durable SQLite file distinct from all core stores.
 
@@ -174,21 +196,7 @@ class FederationLedger:
         migrate it. Return no identities, paths, event bodies or approval data.
         A trusted private directory and host storage ACLs remain prerequisites.
         """
-        subject = subject_id(local_public_key)
-        path = Path(path).absolute()
-        if not stat.S_ISREG(path.lstat().st_mode):
-            raise ValueError("Existing regular ledger required")
-        if os.name == "posix":
-            _check_private_file(path)
-            for suffix in ("-journal", "-wal", "-shm"):
-                _check_private_file(str(path) + suffix, optional=True)
-        conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True,
-                               timeout=5, isolation_level=None)
-        try:
-            conn.execute("PRAGMA query_only=ON")
-            conn.execute("BEGIN")
-            if conn.execute("SELECT subject FROM node WHERE id=1").fetchone() != (subject,):
-                raise ValueError("Federation ledger identity mismatch")
+        with _local_snapshot(path, local_public_key) as conn:
             result = {}
             # Read-only inspection of pre-receipt ledgers remains supported.
             has_acks = conn.execute(
@@ -256,8 +264,63 @@ class FederationLedger:
                                  "transport_offers_started": started,
                                  "transport_offers_unconfirmed": unconfirmed, "inbox": counts}
             return {"status": "local_ledger_snapshot", **result}
-        finally:
-            conn.close()
+    @staticmethod
+    def local_offer_status(path, local_public_key, offer):
+        """Inspect one supplied exact offer without creating authority or sending bytes."""
+        from .transport import CLOSURE_SCHEMA, _offer, prepare_send
+        offer = _offer(offer)
+        subject = subject_id(local_public_key)
+        if subject_id(offer["origin_key"]) != subject:
+            raise ValueError("Offer origin differs from local identity")
+        channel, event_id = offer["channel"], offer["event_id"]
+        offer_digest = prepare_send(offer)
+        closure = offer["schema"] == CLOSURE_SCHEMA
+        kind = "closure" if closure else "passport"
+        with _local_snapshot(path, local_public_key) as conn:
+            grant = conn.execute(
+                "SELECT peer,direction,revoked FROM grants WHERE channel=?", (channel,)
+            ).fetchone()
+            if grant is None or grant[0] != offer["recipient"]:
+                raise ValueError("Unknown local offer scope")
+            peer, direction, revoked = grant
+            if closure:
+                if event_id != digest(revocation_payload(subject, peer, channel, direction)):
+                    raise ValueError("Closure offer scope mismatch")
+            elif direction != "send" or not conn.execute(
+                    "SELECT 1 FROM events WHERE channel=? AND event_id=?",
+                    (channel, event_id)).fetchone():
+                raise ValueError("Unknown outbound event")
+
+            def has_table(name):
+                return conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+                ).fetchone() is not None
+
+            intent = (conn.execute(
+                "SELECT event_id,kind FROM transport_intents WHERE channel=? AND offer_digest=?",
+                (channel, offer_digest)).fetchone() if has_table("transport_intents") else None)
+            if intent is not None and intent != (event_id, kind):
+                raise ValueError("Transport intent scope mismatch")
+            if closure:
+                ack = (conn.execute(
+                    "SELECT wire_digest FROM revocation_transport_acks WHERE channel=? AND offer_digest=?",
+                    (channel, offer_digest)).fetchone()
+                    if has_table("revocation_transport_acks") else None)
+                if ack is not None and ack != (offer["wire_sha256"],):
+                    raise ValueError("Closure acknowledgement record mismatch")
+            else:
+                ack = (conn.execute(
+                    "SELECT 1 FROM transport_acks WHERE event_id=? AND offer_digest=?",
+                    (event_id, offer_digest)).fetchone() if has_table("transport_acks") else None)
+            return {
+                "status": "local_offer_snapshot",
+                "kind": kind,
+                "grant": "revoked" if revoked else "active",
+                "intent_recorded": intent is not None,
+                "ack_recorded": ack is not None,
+                "observation": ("ack_recorded" if ack is not None else
+                                "unconfirmed" if intent is not None else "not_recorded"),
+            }
 
     def authorize(self, store, *, channel, peer_key, project, direction):
         """Trusted operator explicitly pins a peer, core file and local project."""

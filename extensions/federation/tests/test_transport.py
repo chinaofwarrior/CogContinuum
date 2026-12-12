@@ -753,6 +753,13 @@ def test_closed_channel_notice_mtls_and_recovery(exchange, tls_material, tmp_pat
                 assert snapshot["closure_ack_recorded"] == 1
                 assert snapshot["transport_offers_started"] == 1
                 assert snapshot["transport_offers_unconfirmed"] == 0
+                exact = FederationLedger.local_offer_status(a.path, public_hex(ka), offer)
+                assert exact == {"status": "local_offer_snapshot", "kind": "closure",
+                                 "grant": "revoked", "intent_recorded": True,
+                                 "ack_recorded": True, "observation": "ack_recorded"}
+                alternate = dict(offer, port=1 if port != 1 else 2)
+                assert FederationLedger.local_offer_status(
+                    a.path, public_hex(ka), alternate)["observation"] == "not_recorded"
                 assert FederationLedger.local_status(b.path, public_hex(kb))["active"]["receive_grants"] == 1
             # Transport never substitutes for the independent acceptance.
             accepted = b.prepare_remote_revocation(raw)
@@ -873,6 +880,35 @@ def test_transport_intent_precedes_socket_and_is_exact_offer_scoped(exchange, tl
             send_once(a, third, outbound_approval=outbound, context=client,
                       approved_digest=prepare_send(third))
     assert a.local_status(a.path, origin)["revoked"]["transport_offers_started"] == 2
+    from cogcontinuum_federation.protocol import canonical
+    import sqlite3
+
+    def inspect_offer(value):
+        file = tmp_path / "private-offer.json"
+        file.write_bytes(canonical(value))
+        file.chmod(0o600)
+        result = _cli("offer-status", "--ledger", a.path, "--local-public-key", origin,
+                      "--offer", str(file))
+        for private in (a.path, channel, value["event_id"], value["recipient"],
+                        origin, value["wire_sha256"], outbound, prepare_send(value)):
+            assert private not in result.stdout
+        return json.loads(result.stdout)
+
+    before = open(a.path, "rb").read()
+    assert inspect_offer(offer) == {"status": "local_offer_snapshot", "kind": "passport",
+                                   "grant": "revoked", "intent_recorded": True,
+                                   "ack_recorded": True, "observation": "ack_recorded"}
+    assert inspect_offer(second)["observation"] == "unconfirmed"
+    assert inspect_offer(third)["observation"] == "not_recorded"
+    assert open(a.path, "rb").read() == before
+    # Old ACKs remain visible even where no durable intent was recorded.
+    with sqlite3.connect(a.path) as conn:
+        conn.execute("DROP TABLE transport_intents")
+    legacy = inspect_offer(offer)
+    assert legacy["ack_recorded"] and not legacy["intent_recorded"]
+    assert legacy["observation"] == "ack_recorded"
+    with sqlite3.connect(a.path) as conn:
+        assert conn.execute("SELECT 1 FROM sqlite_master WHERE name='transport_intents'").fetchone() is None
 
 
 def test_status_does_not_backfill_legacy_transport_intents(exchange):
@@ -887,3 +923,41 @@ def test_status_does_not_backfill_legacy_transport_intents(exchange):
     FederationLedger(a.path, origin)
     with sqlite3.connect(a.path) as conn:
         assert conn.execute("SELECT COUNT(*) FROM transport_intents").fetchone() == (0,)
+
+
+def test_exact_offer_status_refuses_wrong_scope_and_unsafe_input(exchange, tls_material, tmp_path):
+    from cogcontinuum_federation.protocol import canonical
+
+    origin, b, _, _, _, _, wire, a, _ = exchange
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        offer = _offer(listener, origin, wire, tls_material)
+    assert FederationLedger.local_offer_status(a.path, origin, offer)["observation"] == "not_recorded"
+    for field in ("recipient", "channel", "event_id", "origin_key"):
+        other = dict(offer, **{field: "0" * 64})
+        with pytest.raises(ValueError):
+            FederationLedger.local_offer_status(a.path, origin, other)
+    with pytest.raises(ValueError):
+        FederationLedger.local_offer_status(b.path, b._local_public_key, offer)
+    private = tmp_path / "offer.json"
+    private.write_bytes(canonical(offer))
+    private.chmod(0o600)
+
+    def refused(ledger_path, offer_path):
+        result = _cli("offer-status", "--ledger", str(ledger_path),
+                      "--local-public-key", origin, "--offer", str(offer_path), check=False)
+        assert result.returncode == 1
+        assert json.loads(result.stdout) == {
+            "status": "failed", "reason": "Ledger status unavailable; review local configuration"}
+        assert not result.stderr
+
+    missing = tmp_path / "missing.db"
+    refused(missing, private)
+    assert not missing.exists()
+    if os.name == "posix":
+        private.chmod(0o644)
+        refused(a.path, private)
+        private.chmod(0o600)
+        link = tmp_path / "linked-offer.json"
+        link.symlink_to(private)
+        refused(a.path, link)
