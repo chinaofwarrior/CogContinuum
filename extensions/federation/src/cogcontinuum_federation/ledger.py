@@ -154,6 +154,14 @@ class FederationLedger:
                 offer_digest TEXT NOT NULL, wire_digest TEXT NOT NULL,
                 PRIMARY KEY(channel,offer_digest))""")
 
+            # A durable intent is scoped to one exact reviewed offer. It is
+            # not proof of network activity and never grants retry authority.
+            c.execute("""CREATE TABLE IF NOT EXISTS transport_intents (
+                channel TEXT NOT NULL REFERENCES grants(channel),
+                offer_digest TEXT NOT NULL, event_id TEXT NOT NULL,
+                kind TEXT NOT NULL CHECK(kind IN ('passport','closure')),
+                PRIMARY KEY(channel,offer_digest))""")
+
             c.execute("""CREATE TABLE IF NOT EXISTS remote_revocations (
                 channel TEXT PRIMARY KEY REFERENCES grants(channel),
                 wire BLOB NOT NULL, approval TEXT NOT NULL)""")
@@ -192,6 +200,9 @@ class FederationLedger:
             has_closure_acks = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='revocation_transport_acks'"
             ).fetchone() is not None
+            has_intents = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='transport_intents'"
+            ).fetchone() is not None
             for scope, revoked in (("active", 0), ("revoked", 1)):
                 send, receive = (conn.execute(
                     "SELECT COUNT(*) FROM grants WHERE revoked=? AND direction=?",
@@ -210,6 +221,24 @@ class FederationLedger:
                     "SELECT COUNT(DISTINCT a.channel) FROM revocation_transport_acks a "
                     "JOIN grants g ON a.channel=g.channel WHERE g.revoked=?", (revoked,)
                 ).fetchone()[0] if has_closure_acks else 0
+                started = unconfirmed = 0
+                if has_intents:
+                    started = conn.execute(
+                        "SELECT COUNT(*) FROM transport_intents i JOIN grants g ON i.channel=g.channel "
+                        "WHERE g.revoked=?", (revoked,)).fetchone()[0]
+                    # A missing receipt means unknown, not failed. Match the
+                    # exact offer, never an ACK for a different endpoint.
+                    passport_ack = ("NOT EXISTS (SELECT 1 FROM transport_acks a "
+                                    "WHERE a.event_id=i.event_id AND a.offer_digest=i.offer_digest)"
+                                    if has_acks else "1")
+                    closure_ack = ("NOT EXISTS (SELECT 1 FROM revocation_transport_acks a "
+                                   "WHERE a.channel=i.channel AND a.offer_digest=i.offer_digest)"
+                                   if has_closure_acks else "1")
+                    unconfirmed = conn.execute(
+                        "SELECT COUNT(*) FROM transport_intents i JOIN grants g ON i.channel=g.channel "
+                        "WHERE g.revoked=? AND ((i.kind='passport' AND " + passport_ack +
+                        ") OR (i.kind='closure' AND " + closure_ack + "))",
+                        (revoked,)).fetchone()[0]
                 counts = dict.fromkeys(("pending", "reconcile_required", "applied", "declined"), 0)
                 for state, count in conn.execute("""
                     SELECT CASE WHEN e.applied=1 THEN 'applied'
@@ -223,7 +252,9 @@ class FederationLedger:
                 result[scope] = {"send_grants": send, "receive_grants": receive,
                                  "outbox_published": published, "outbox_ack_recorded": ack_recorded,
                                  "peer_closure_recorded": peer_closure_recorded,
-                                 "closure_ack_recorded": closure_ack_recorded, "inbox": counts}
+                                 "closure_ack_recorded": closure_ack_recorded,
+                                 "transport_offers_started": started,
+                                 "transport_offers_unconfirmed": unconfirmed, "inbox": counts}
             return {"status": "local_ledger_snapshot", **result}
         finally:
             conn.close()
@@ -423,6 +454,28 @@ class FederationLedger:
                     or p["sequence"] != row["sequence"] or row["approval"] != approved_digest):
                 raise ValueError("Outbox integrity mismatch")
             return row["wire"]
+
+    def _record_transport_intent(self, channel, event_id, raw, *, offer_digest, closure):
+        """Durably mark an exact offer before network I/O; no retry authority."""
+        event_id, offer_digest = hex_value(event_id), hex_value(offer_digest)
+        kind = "closure" if closure else "passport"
+        with _transaction(self.path) as c:
+            if closure:
+                if self._check_outbound_revocation(c, raw) != channel:
+                    raise ValueError("Closure intent scope mismatch")
+            else:
+                self._grant(c, channel, "send")
+                row = c.execute("SELECT wire FROM events WHERE channel=? AND event_id=?",
+                                (channel, event_id)).fetchone()
+                if row is None or row["wire"] != raw:
+                    raise ValueError("Transport intent outbox mismatch")
+            prior = c.execute(
+                "SELECT event_id,kind FROM transport_intents WHERE channel=? AND offer_digest=?",
+                (channel, offer_digest)).fetchone()
+            if prior is not None and (prior["event_id"], prior["kind"]) != (event_id, kind):
+                raise ValueError("Transport intent scope mismatch")
+            c.execute("INSERT OR IGNORE INTO transport_intents VALUES (?,?,?,?)",
+                      (channel, offer_digest, event_id, kind))
 
     def _record_transport_ack(self, channel, event_id, raw, *, offer_digest):
         """Trusted transport only: persist an observed exact mTLS ACK, not import.
