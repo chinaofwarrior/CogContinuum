@@ -1,0 +1,100 @@
+"""Explicit one-shot deployment entry point for the existing transport.
+
+Review commands do not grant consent. Transfer commands require independently
+approved digests and never import, authorize peers, or create signing keys.
+"""
+import argparse
+import hmac
+from pathlib import Path
+import socket
+import sqlite3
+
+from .ledger import FederationLedger
+from .protocol import canonical, decode
+from .transport import (
+    _offer, client_tls, prepare_receive, prepare_send, receive_once,
+    send_once, server_tls,
+)
+
+
+def _read_offer(path):
+    with Path(path).open("rb") as stream:
+        raw = stream.read(16385)
+    if len(raw) > 16384:
+        raise ValueError("Bounded transfer offer required")
+    return _offer(decode(raw))
+
+
+def _emit(value):
+    print(canonical(value).decode("utf-8"), flush=True)
+
+
+def parser():
+    root = argparse.ArgumentParser(
+        description="CogContinuum private-network one-shot transport. No automatic import.")
+    commands = root.add_subparsers(dest="command", required=True)
+    for name in ("send-review", "receive-review", "send", "receive"):
+        cmd = commands.add_parser(name)
+        cmd.add_argument("--offer", required=True, help="Local, independently reviewed offer JSON")
+        if name.startswith("receive"):
+            cmd.add_argument("--output", required=True, help="New private quarantine file")
+        if name.endswith("review"):
+            continue
+        cmd.add_argument("--approved-digest", required=True,
+                         help="Independently approved transport review digest")
+        for material in ("ca", "cert", "key"):
+            cmd.add_argument("--" + material, required=True, help="Provisioned TLS PEM file")
+        cmd.add_argument("--timeout", type=int, choices=range(1, 121), default=30,
+                         metavar="1..120")
+        if name == "send":
+            cmd.add_argument("--ledger", required=True, help="Existing private source ledger")
+            cmd.add_argument("--local-public-key", required=True)
+            cmd.add_argument("--outbound-approval", required=True,
+                             help="Original exact outbox export approval")
+    return root
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    try:
+        offer = _read_offer(args.offer)
+        receiver = args.command.startswith("receive")
+        approval = (prepare_receive(offer, args.output) if receiver
+                    else prepare_send(offer))
+        if args.command.endswith("review"):
+            review = {"status": "review_only", "offer": offer, "approval": approval}
+            if receiver:
+                review["output"] = str(Path(args.output).resolve())
+            _emit(review)
+            return 0
+        if not hmac.compare_digest(args.approved_digest, approval):
+            raise ValueError("Unapproved transfer")
+        material = dict(ca_file=args.ca, cert_file=args.cert, key_file=args.key)
+        if receiver:
+            context = server_tls(**material)
+            # Validate approval and TLS material before opening any listener.
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+                listener.bind((offer["host"], offer["port"]))
+                listener.listen(1)
+                _emit({"status": "listening_for_approved_event", "event_id": offer["event_id"]})
+                result = receive_once(listener, offer, args.output, context=context,
+                                      approved_digest=args.approved_digest, timeout=args.timeout)
+        else:
+            # An operator typo must not create a new empty ledger.
+            if not Path(args.ledger).is_file():
+                raise ValueError("Existing source ledger required")
+            ledger = FederationLedger(args.ledger, args.local_public_key)
+            result = send_once(ledger, offer, outbound_approval=args.outbound_approval,
+                               context=client_tls(**material),
+                               approved_digest=args.approved_digest, timeout=args.timeout)
+        _emit(result)
+        return 0
+    except (ValueError, OSError, RuntimeError, sqlite3.Error):
+        # TLS/filesystem exceptions may contain private paths. No traceback or
+        # event body goes into routine process logs; the host can review locally.
+        _emit({"status": "failed", "reason": "Transfer refused or unavailable; review local configuration"})
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

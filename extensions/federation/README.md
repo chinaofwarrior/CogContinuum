@@ -130,6 +130,13 @@ identity verification, multi-host interoperability, sustained-service quotas,
 partition/failover testing and external-effect fencing are still required. No model output confers authority.
 No mining, currency or reward issuance is included in this package.
 
+The opt-in `cogcontinuum-federation` command wraps these transport APIs for
+operator-run deployment. `send-review` and `receive-review` print exact reviews;
+`send` and `receive` require separate approvals and handle one event only.
+See [deployment instructions](../../DEPLOYMENT.md) for private-host commands,
+independent container runners and acceptance stages. Installation and import
+never start a listener.
+
 ## Optional one-shot private-network transfer
 
 Each operator provisions its own Ed25519 signing key and trusted TLS CA,

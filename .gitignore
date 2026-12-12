@@ -54,3 +54,7 @@ desktop.ini
 benchmark-results/
 *.prof
 *.trace
+# Local deployment state: never publish keys, ledgers, offers or quarantines.
+deploy/private/
+!website/dist/
+!website/dist/index.html

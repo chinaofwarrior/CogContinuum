@@ -6,6 +6,8 @@ Local-first infrastructure for verifiable cognitive continuity and an eventual f
 
 [简体中文](README.zh-CN.md) · [Deployment](COMMUNITY.md) · [Technical reference](REFERENCE.md) · [Contributing](CONTRIBUTING.md) · [Engineering charter](AGENTS.md) · [License](LICENSE)
 
+[Project website](https://cogcontinuum.benjamin0123.chatgpt.site) · [Private-node deployment and acceptance](DEPLOYMENT.md)
+
 [![Regression tests](https://github.com/chinaofwarrior/CogContinuum/actions/workflows/tests.yml/badge.svg)](https://github.com/chinaofwarrior/CogContinuum/actions/workflows/tests.yml)
 
 CogContinuum separates durable knowledge, constraints, provenance, responsibilities and evidence from a replaceable model. Agents and models are participants, not the network itself. Today it provides local cognition and portable, explicitly authorized Passport exchange. The federated network is a development goal, not a deployed public service.

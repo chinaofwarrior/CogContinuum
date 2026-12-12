@@ -1,0 +1,147 @@
+# CogContinuum deployment and operational acceptance
+
+The project website is https://cogcontinuum.benjamin0123.chatgpt.site . Its audience
+is configured separately from the open-source repository. It contains static
+project information and has no access to cognitive stores, keys or participant
+data. Its source is in `website/`. Website publication does not deploy the
+Python cognition service or federation nodes.
+
+## Installation and local service
+
+Use Python 3.10–3.12. From a fresh checkout:
+
+```sh
+python -I -S run_server.py --core node-check
+python -m venv .venv
+# Linux/macOS:
+source .venv/bin/activate
+# Windows PowerShell: .\.venv\Scripts\Activate.ps1
+python -m pip install '.[dev]' -e './extensions/federation[dev]'
+cogcontinuum node-check
+cogcontinuum mcp-check
+python -m cogcontinuum_federation.cli --help
+```
+
+The existing `--stdio` MCP entry point remains local to the owner. See
+[COMMUNITY.md](COMMUNITY.md) for independent MCP accounts and database volumes.
+Use a private OS account per independent operator, with separately provisioned
+secrets and backups. Keep the owner HTTP endpoint on loopback.
+
+## Private federation transport
+
+The deployment CLI reuses the scoped durable outbox and mTLS transport.
+It handles one approved event, exits on completion or timeout, and never
+retries or imports automatically. It does not provision memberships, export
+private histories, issue certificates or choose approval digests.
+
+Follow [the trusted-host reference](extensions/federation/README.md) first:
+provision separate Ed25519 identities, private ledgers and core files,
+project-bound directional grants and independently approved Passport export.
+The sender's `publish` returns signed bytes; retain its original exact outbound
+approval. Provision and independently verify a trusted CA, IP SAN server
+certificate, client certificate, private keys and both leaf pins. Protect TLS
+keys, ledgers, core stores and backups in private directories. Only numeric
+loopback/RFC1918 IPv4 endpoints are supported.
+
+The trusted sender uses `transport.make_offer` on the approved wire and writes
+the offer with `protocol.canonical(offer)` (no trailing newline). Share this
+offer with the intended receiver through an approved private channel. Offers
+contain routing identities and event commitments; do not publish them in
+GitHub or on the website.
+
+Each operator reviews the exact signed content, identities, channel, endpoint
+and pins. The receiver also reviews its new private quarantine path. Run the
+corresponding review command on each respective host:
+
+```sh
+python -m cogcontinuum_federation.cli receive-review \
+  --offer /private/offer.json --output /private/quarantine/event.json
+
+python -m cogcontinuum_federation.cli send-review --offer /private/offer.json
+```
+
+A computed review digest is not consent. After independent approval, launch
+the receiver first, then the sender:
+
+```sh
+# Receiver: one exact event, maximum 30 seconds.
+python -m cogcontinuum_federation.cli receive \
+  --offer /private/offer.json --output /private/quarantine/event.json \
+  --ca /private/ca.pem --cert /private/receiver.pem --key /private/receiver.key \
+  --approved-digest RECEIVER_REVIEW_DIGEST --timeout 30
+
+# Sender: reads the existing outbox and rechecks the active scoped grant.
+python -m cogcontinuum_federation.cli send \
+  --offer /private/offer.json --ledger /private/federation.db \
+  --local-public-key SENDER_ED25519_PUBLIC_HEX \
+  --outbound-approval ORIGINAL_EXPORT_APPROVAL \
+  --ca /private/ca.pem --cert /private/sender.pem --key /private/sender.key \
+  --approved-digest SENDER_REVIEW_DIGEST --timeout 30
+```
+
+Exit code 0 means the one-shot command completed; 1 means refused/unavailable;
+2 means invalid arguments. Review output contains local review data; transfer
+output contains status and event ID only. Errors are generic to avoid leaking
+private paths or contents into service logs; inspect configuration locally.
+
+`peer_file_acknowledged` confirms a quarantined file, not import, truth,
+remote revocation or execution permission. An interrupted ACK may still leave
+a complete file; reconcile before retrying. The receiver separately uses the
+existing `prepare_receive`/`receive` and `prepare_apply`/`apply` APIs with
+independent approvals. `preview_apply` rehearses import under rollback.
+Preserve conflicts for review; do not delete state to bypass them.
+
+## Isolated container runners
+
+```sh
+docker build --target federation -t cogcontinuum:federation .
+docker run --rm --network none cogcontinuum:federation --help
+docker compose -f deploy/compose.yaml config --quiet
+```
+
+`deploy/compose.yaml` defines two non-root runners on an internal network,
+independent bind-mounted state, no public ports and read-only root filesystems.
+Create `deploy/private/a` and `deploy/private/b` privately (0700) for runtime
+UID/GID 10001 and provision each participant's files separately. Review
+existing state before changing its ownership or permissions. No state is
+provisioned by the compose file. Keys, offers, ledgers and quarantines in these
+directories are excluded from Git and Docker build context.
+
+Each runner sees its directory as `/state`: approval digests must bind those
+container paths. The configured receiver address is `172.30.0.3` and its
+certificate must contain that IP SAN. If the subnet overlaps another network,
+choose and review a different private subnet, certificate and offer.
+
+Set the exact reviewed command through a local Compose override, using an
+argument array, and run `docker compose up node-b` before `node-a`. For example
+the receiver's override `services.node-b.command` is an array beginning
+`["receive", "--offer", "/state/offer.json", ...]`, containing all independently
+reviewed arguments above. Keep this override in private storage; do not commit
+real offers or approval values. The default command prints help and exits;
+the containers are intentionally one-shot runners. This bridge is single-host
+only. On two physical machines, use their verified private addresses and the
+host-installed CLI.
+
+## Acceptance and remaining production work
+
+| Stage | Required evidence |
+| --- | --- |
+| Implemented | Source SHA, preserved cognition contracts, scoped transport CLI and independent runner configuration |
+| Locally verified | Two independent CLI processes, real mTLS socket, exact quarantine bytes, separate approved import, durable reopen and duplicate-safe application |
+| Remotely wired | Two operator-controlled hosts, verified identities/certificates, private firewall rules, independent volumes and backup/restore procedure |
+| Operationally verified | Source/config versions on each host, send/receive/import receipts, process restart, grant revocation and interrupted-delivery reconciliation |
+| Outcome verified | Held-out cross-provider tasks against a single-node baseline, measured continuity/correctness/privacy/cost/latency |
+
+Run `python -m pytest extensions/federation/tests/test_transport.py` for actual
+CLI process integration with fresh fictional certificates and databases. It
+proves local process/socket behavior only. The wider federation suite covers
+conflicts, revocation, causal order and fenced commitment ownership. Synthetic
+test approvals do not authorize disclosure of real memories.
+
+Physical multi-host deployment and ongoing public federation are not asserted.
+Sustained sessions, quotas, monitoring, independent identity verification,
+remote revocation, partition/failover evaluation and external-effect fencing
+remain before an untrusted public service. Keep one authoritative writer per
+commitment domain; use a proven consensus-backed coordinator if automatic
+failover becomes a requirement. The reference coordinator is not consensus.
+

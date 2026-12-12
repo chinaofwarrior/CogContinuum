@@ -3,6 +3,9 @@ from datetime import datetime, timedelta, timezone
 import ipaddress
 import socket
 import ssl
+import json
+import subprocess
+import sys
 
 import pytest
 from cryptography import x509
@@ -238,3 +241,119 @@ def test_wrong_server_pin_releases_no_wire(exchange, tls_material, monkeypatch):
                           approved_digest=prepare_send(offer), timeout=10)
             assert future.result(timeout=12) == b""
         assert writes == []  # Neither the length prefix nor payload was sent.
+
+
+def _cli(*args, check=True):
+    return subprocess.run([sys.executable, "-m", "cogcontinuum_federation.cli", *args],
+                          capture_output=True, text=True, timeout=20, check=check)
+
+
+def test_independent_cli_processes_transfer_then_restart_and_import(exchange, tls_material, tmp_path):
+    from cogcontinuum_federation.protocol import canonical
+
+    origin, b, sb, q, revision, channel, wire, a, outbound = exchange
+    # Reserve a local test endpoint; the receiver process owns the actual socket.
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        offer = _offer(reservation, origin, wire, tls_material)
+    offer_path, output = tmp_path / "offer.json", tmp_path / "cli-quarantine.json"
+    offer_path.write_bytes(canonical(offer))
+    common = ["--offer", str(offer_path)]
+    receive_review = json.loads(_cli("receive-review", *common, "--output", str(output)).stdout)
+    send_review = json.loads(_cli("send-review", *common).stdout)
+    assert receive_review["status"] == send_review["status"] == "review_only"
+    assert not output.exists()
+    assert sb.recall_revision(q, "cognitive:{asset_id}@{revision}:{digest}".format(**revision)) is None
+
+    def material(name):
+        return ["--ca", str(tmp_path / "ca.pem"), "--cert", str(tmp_path / (name + ".pem")),
+                "--key", str(tmp_path / (name + ".key")), "--timeout", "10"]
+
+    receiver = subprocess.Popen(
+        [sys.executable, "-m", "cogcontinuum_federation.cli", "receive", *common,
+         "--output", str(output), "--approved-digest", receive_review["approval"],
+         *material("synthetic-server")], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            ready = executor.submit(receiver.stdout.readline).result(timeout=15)
+        assert json.loads(ready)["status"] == "listening_for_approved_event"
+        sent = _cli("send", *common, "--ledger", a.path, "--local-public-key", origin,
+                    "--outbound-approval", outbound, "--approved-digest", send_review["approval"],
+                    *material("synthetic-client"))
+        assert json.loads(sent.stdout)["status"] == "peer_file_acknowledged"
+        rest, err = receiver.communicate(timeout=15)
+        assert receiver.returncode == 0, err
+        assert json.loads(rest)["status"] == "quarantine_file_published"
+    finally:
+        if receiver.poll() is None:
+            receiver.kill()
+        receiver.communicate(timeout=15)
+    assert output.read_bytes() == wire
+    exact = "cognitive:{asset_id}@{revision}:{digest}".format(**revision)
+    assert sb.recall_revision(q, exact) is None  # ACK cannot authorize import.
+    # Reopen durable receiver state after the transport process exits.
+    b = FederationLedger(b.path, b._local_public_key)
+    incoming = b.prepare_receive(wire)
+    pending = b.receive(wire, approved_digest=incoming["approval"])
+    review = b.prepare_apply(sb, channel, pending["event_id"])
+    assert b.apply(sb, channel, pending["event_id"], approved_digest=review["approval"])["status"] == "applied"
+    assert b.apply(sb, channel, pending["event_id"], approved_digest=review["approval"])["status"] == "already_applied"
+    restarted_db = MemoryDB(str(tmp_path / "b-core.db"))
+    try:
+        assert CognitiveStore(restarted_db).recall_revision(q, exact)["asset"]["digest"] == revision["digest"]
+    finally:
+        restarted_db.close()
+
+
+def test_cli_bounds_offer_without_private_logs(tmp_path):
+    offer_path = tmp_path / "sensitive-offer.json"
+    offer_path.write_bytes(b"x" * 16385)
+    result = _cli("send-review", "--offer", str(offer_path), check=False)
+    assert result.returncode == 1
+    assert json.loads(result.stdout)["status"] == "failed"
+    assert str(offer_path) not in result.stdout + result.stderr
+    assert not result.stderr
+
+
+def test_cli_invalid_approval_opens_no_listener(exchange, tls_material, tmp_path):
+    from cogcontinuum_federation.protocol import canonical
+
+    origin, _, _, _, _, _, wire, _, _ = exchange
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        offer = _offer(reservation, origin, wire, tls_material)
+        offer_path = tmp_path / "unapproved.json"
+        offer_path.write_bytes(canonical(offer))
+        output = tmp_path / "must-not-exist.json"
+        # The endpoint is still occupied. A permission refusal must happen
+        # before even attempting to bind it or loading absent TLS files.
+        result = _cli("receive", "--offer", str(offer_path), "--output", str(output),
+                      "--approved-digest", "0" * 64, "--ca", "absent-ca.pem",
+                      "--cert", "absent-cert.pem", "--key", "absent-key.pem", check=False)
+    assert result.returncode == 1
+    assert json.loads(result.stdout)["status"] == "failed"
+    assert "listening" not in result.stdout
+    assert not output.exists()
+
+
+def test_cli_revocation_blocks_new_connection(exchange, tls_material, tmp_path):
+    from cogcontinuum_federation.protocol import canonical
+
+    origin, _, _, _, _, channel, wire, a, outbound = exchange
+    offer_path = tmp_path / "revoked-offer.json"
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        offer = _offer(listener, origin, wire, tls_material)
+        offer_path.write_bytes(canonical(offer))
+        approval = json.loads(_cli("send-review", "--offer", str(offer_path)).stdout)["approval"]
+        a.revoke(channel)
+        result = _cli("send", "--offer", str(offer_path), "--ledger", a.path,
+                      "--local-public-key", origin, "--outbound-approval", outbound,
+                      "--approved-digest", approval, "--ca", str(tmp_path / "ca.pem"),
+                      "--cert", str(tmp_path / "synthetic-client.pem"),
+                      "--key", str(tmp_path / "synthetic-client.key"), check=False)
+        assert result.returncode == 1
+        listener.setblocking(False)
+        with pytest.raises(BlockingIOError):
+            listener.accept()
