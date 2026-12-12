@@ -111,6 +111,36 @@ existing `prepare_receive`/`receive` and `prepare_apply`/`apply` APIs with
 independent approvals. `preview_apply` rehearses import under rollback.
 Preserve conflicts for review; do not delete state to bypass them.
 
+## Explicit peer revocation (trusted-host API)
+
+Either operator may close its local directional grant with the existing
+`ledger.revoke(channel)`. Closing is permanent. To communicate that closure,
+review `ledger.prepare_revocation_export(channel)`, independently approve its
+digest, then call `ledger.export_revocation(key, channel, approved_digest=...)`.
+The resulting signed terminal control notice contains only the origin,
+recipient, channel, direction and schema; no Passport, project or local path.
+It is still private routing metadata. Transfer it only through a separately
+authorized authenticated private channel (not the Passport transport CLI).
+
+The intended peer calls `ledger.prepare_remote_revocation(raw)`, reviews the
+authenticated notice and the exact local grant, independently approves that
+digest, then calls `ledger.accept_remote_revocation(raw, approved_digest=...)`.
+The pinned Ed25519 key, intended recipient, channel and opposite directional
+grant must match. This closes the local grant and persists the notice in one
+SQLite transaction. Duplicate delivery after restart is idempotent. No
+previous cognition or receipts are deleted; pending operations are refused
+through the existing active-grant gate. A fresh channel requires independent
+provisioning. Older ledgers acquire an empty notice table during normal
+initialization; historical local closures are not backfilled as peer notices.
+
+This control notice is not an automatic network broadcast, remote receipt,
+proof that a peer received it, recall of released bytes or cancellation of
+an already admitted in-flight send. During a partition, a disconnected peer
+cannot know of an undelivered closure. Keep the local grant closed, suspend
+affected transfers until reconciliation, and verify the peer's closure
+out of band. A notice bypasses Passport sequence gaps only to remove
+authority, never to create it or import content. No remote endpoint is added.
+
 ## Local operational snapshot
 
 From the authorized local operator account (not a remote client):
@@ -190,7 +220,7 @@ test approvals do not authorize disclosure of real memories.
 
 Physical multi-host deployment and ongoing public federation are not asserted.
 Sustained sessions, quotas, monitoring, independent identity verification,
-remote revocation, partition/failover evaluation and external-effect fencing
+automated revocation delivery and confirmation, partition/failover evaluation and external-effect fencing
 remain before an untrusted public service. Keep one authoritative writer per
 commitment domain; use a proven consensus-backed coordinator if automatic
 failover becomes a requirement. The reference coordinator is not consensus.
