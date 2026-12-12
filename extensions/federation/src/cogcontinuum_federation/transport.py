@@ -222,8 +222,8 @@ def _write(connection, raw, deadline):
 def send_once(ledger, offer, *, outbound_approval=None, notice=None, context, approved_digest, timeout=30):
     """Send only an approved durable outbox event under a current local grant.
 
-    The outbox read is the local release decision. Revocation after that read
-    cannot retract bytes from an already admitted in-flight transfer.
+    The durable intent commit is the final local admission check. Revocation
+    after that commit cannot retract bytes from an admitted in-flight transfer.
     ACK is not a core import receipt.
     """
     offer = _offer(offer)
@@ -246,6 +246,10 @@ def send_once(ledger, offer, *, outbound_approval=None, notice=None, context, ap
                                    approved_digest=outbound_approval)
         _wire(raw, offer)
     deadline = _deadline(timeout)
+    # A crash or failed ACK after admission leaves an exact durable intent.
+    # Recheck the local grant in this transaction; no network call on failure.
+    ledger._record_transport_intent(offer["channel"], offer["event_id"], raw,
+                                    offer_digest=prepare_send(offer), closure=closure)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as connection:
         connection.settimeout(_remaining(deadline))
         connection.connect((offer["host"], offer["port"]))
