@@ -79,6 +79,12 @@ def parser():
         cmd.add_argument("--timeout", type=int, choices=range(1, 121), default=30)
     supervisor_status = commands.add_parser("supervisor-status", help="Private local intake history observation; no network")
     supervisor_status.add_argument("--inbox", required=True)
+    for name in ("supervisor-archive-review", "supervisor-archive"):
+        cmd = commands.add_parser(name, help="Preserve one terminal job in private archive; no network")
+        cmd.add_argument("--inbox", required=True)
+        cmd.add_argument("--job", required=True)
+        if name == "supervisor-archive":
+            cmd.add_argument("--approved-digest", required=True)
     for name in ("supervisor-retire-review", "supervisor-retire"):
         cmd = commands.add_parser(name, help="Explicitly retire an uncertain local job; no network")
         cmd.add_argument("--inbox", required=True)
@@ -361,6 +367,8 @@ def _run_receive_worklist(args, stop_requested=lambda: False):
 _JOB = ".job.local.json"
 _CLAIM = ".claim.local.json"
 _RESULT = ".result.local.json"
+_ARCHIVE = ".terminal-history"
+_ARCHIVE_LIMIT = 24576
 # Bound a single history scan, including unrelated directory entries. This
 # is an operational reference limit, not a filesystem storage quota.
 _SUPERVISOR_ENTRY_LIMIT = 4096
@@ -382,16 +390,127 @@ def _supervisor_inbox(value):
     return path
 
 
+def _sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _supervisor_publish(inbox, path, value):
     # Reuse the existing atomic no-overwrite publication. Sync the containing
     # directory as well: no dispatch before the durable claim is committed.
     from memory_server.passport_cli import _write_new
     _write_new(path, canonical(value))
-    fd = os.open(inbox, os.O_RDONLY | os.O_DIRECTORY)
+    _sync_directory(inbox)
+
+
+def _job_envelope(raw):
+    envelope = decode(raw)
+    if (type(envelope) is not dict or set(envelope) != {"schema", "manifest"}
+            or envelope["schema"] != "cogcontinuum/federation/supervisor-job/1"
+            or type(envelope["manifest"]) is not str
+            or not Path(envelope["manifest"]).is_absolute()):
+        raise ValueError("Invalid private approved job")
+    return envelope
+
+
+def _archive_directory(inbox):
+    path = inbox / _ARCHIVE
     try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+        path.lstat()
+    except FileNotFoundError:
+        return None
+    return _supervisor_inbox(str(path))
+
+
+def _marker_bytes(inbox, job):
+    markers = {}
+    for suffix, limit in ((_JOB, 8192), (_CLAIM, 1024), (_RESULT, 1024)):
+        try:
+            markers[suffix] = _read_private(inbox / (job + suffix), limit).hex()
+        except FileNotFoundError:
+            pass
+    return markers
+
+
+def _validate_archive(record, job):
+    if (type(record) is not dict or set(record) != {"schema", "job", "markers"}
+            or record["schema"] != "cogcontinuum/federation/supervisor-archive/1"
+            or record["job"] != job or type(record["markers"]) is not dict
+            or set(record["markers"]) != {_JOB, _CLAIM, _RESULT}):
+        raise ValueError("Invalid terminal archive")
+    markers = record["markers"]
+    decoded = {}
+    for suffix, limit in ((_JOB, 8192), (_CLAIM, 1024), (_RESULT, 1024)):
+        value = markers[suffix]
+        if type(value) is not str or not 0 < len(value) <= 2 * limit:
+            raise ValueError("Invalid archived marker")
+        raw = bytes.fromhex(value)
+        if raw.hex() != value:
+            raise ValueError("Invalid archived marker")
+        decoded[suffix] = raw
+    _job_envelope(decoded[_JOB])
+    if (decode(decoded[_CLAIM]) != {"job": job}
+            or decode(decoded[_RESULT]) not in (
+                {"job": job, "status": "completed"}, {"job": job, "status": "retired"})):
+        raise ValueError("Terminal job history required")
+    return record
+
+
+def _archived_record(directory, job):
+    if directory is None:
+        return None
+    try:
+        raw = _read_private(directory / (job + ".local.json"), _ARCHIVE_LIMIT)
+    except FileNotFoundError:
+        return None
+    return _validate_archive(decode(raw), job)
+
+
+def _match_archive(markers, record):
+    if any(record["markers"].get(suffix) != raw for suffix, raw in markers.items()):
+        raise ValueError("Active markers conflict with terminal archive")
+
+
+def _supervisor_archive(args):
+    inbox = _supervisor_inbox(args.inbox)
+    job = hex_value(args.job)
+    with _local_owner(inbox / ".supervisor.lock"):
+        directory = _archive_directory(inbox)
+        markers = _marker_bytes(inbox, job)
+        record = _archived_record(directory, job)
+        if record is None:
+            record = _validate_archive({
+                "schema": "cogcontinuum/federation/supervisor-archive/1",
+                "job": job, "markers": markers,
+            }, job)
+        else:
+            _match_archive(markers, record)
+        approval = digest(["cogcontinuum/supervisor-archive/1", str(inbox), record])
+        if args.command.endswith("review"):
+            return {"status": "review_only", "approval": approval}
+        if not hmac.compare_digest(hex_value(args.approved_digest), approval):
+            raise ValueError("Independent archive approval required")
+        if directory is None:
+            (inbox / _ARCHIVE).mkdir(mode=0o700)
+            directory = _archive_directory(inbox)
+        # Persist both directory and exact archive bytes before removing ANY
+        # active marker. Retrying after a crash verifies the immutable archive.
+        _sync_directory(inbox)
+        target = directory / (job + ".local.json")
+        if _archived_record(directory, job) is None:
+            _supervisor_publish(directory, target, record)
+        if _archived_record(directory, job) != record:
+            raise ValueError("Terminal archive changed")
+        _sync_directory(directory)
+        _match_archive(_marker_bytes(inbox, job), record)
+        for suffix in (_RESULT, _CLAIM, _JOB):
+            if suffix in markers:
+                (inbox / (job + suffix)).unlink()
+        _sync_directory(inbox)
+        return {"status": "archived"}
 
 
 def _supervisor_history(inbox):
@@ -408,6 +527,18 @@ def _supervisor_history(inbox):
                 if entry.name.endswith(suffix):
                     group.add(hex_value(entry.name[:-len(suffix)]))
     jobs, claims, results = (groups[suffix] for suffix in (_JOB, _CLAIM, _RESULT))
+    # The archive is a permanent terminal tombstone. Check only exact active
+    # IDs (not an unbounded archive scan); interrupted compaction and exact
+    # duplicate submission must never be interpreted as fresh work.
+    directory = _archive_directory(inbox)
+    if directory is not None:
+        for job in jobs | claims | results:
+            record = _archived_record(directory, job)
+            if record is not None:
+                _match_archive(_marker_bytes(inbox, job), record)
+                jobs.discard(job)
+                claims.discard(job)
+                results.discard(job)
     if not results <= claims <= jobs:
         raise ValueError("Incomplete private intake history")
     for job in claims:
@@ -446,7 +577,8 @@ def _supervisor_status(args):
     return {"status": "local_snapshot", "pending": len(pending),
             "unresolved_claims": len(unresolved), "completed": len(completed),
             "retired": len(retired), "ownership": ownership,
-            "entries": entries, "entry_limit": _SUPERVISOR_ENTRY_LIMIT}
+            "entries": entries, "entry_limit": _SUPERVISOR_ENTRY_LIMIT,
+            "history_scope": "active_directory"}
 
 
 def _supervisor_retire(args):
@@ -490,12 +622,7 @@ def _supervise(args, stop_requested):
             if entries + 2 > _SUPERVISOR_ENTRY_LIMIT:
                 raise _SupervisorCapacity("No space in history for claim and result")
             job = min(pending)
-            envelope = decode(_read_private(inbox / (job + _JOB), 8192))
-            if (type(envelope) is not dict or set(envelope) != {"schema", "manifest"}
-                    or envelope["schema"] != "cogcontinuum/federation/supervisor-job/1"
-                    or type(envelope["manifest"]) is not str
-                    or not Path(envelope["manifest"]).is_absolute()):
-                raise ValueError("Invalid private approved job")
+            envelope = _job_envelope(_read_private(inbox / (job + _JOB), 8192))
             work = argparse.Namespace(**vars(args))
             work.command = "recovery-run" if recovery else "receive-run"
             work.manifest = envelope["manifest"]
@@ -523,6 +650,9 @@ def main(argv=None):
     try:
         if args.command == "supervisor-status":
             _emit(_supervisor_status(args))
+            return 0
+        if args.command.startswith("supervisor-archive"):
+            _emit(_supervisor_archive(args))
             return 0
         if args.command.startswith("supervisor-retire"):
             _emit(_supervisor_retire(args))
