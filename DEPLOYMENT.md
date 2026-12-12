@@ -636,11 +636,39 @@ against concurrent submissions; the trusted owner must control publication.
 Stop submission before reaching the limit. If exceeded, stop the supervisor
 and inspect the private directory; remove only independently identified
 unrelated clutter, never job/claim/result history or the ownership inode.
-If genuine history exhausts the bound, suspend this intake pending a reviewed
-history-preserving migration. Do not rotate to an empty inbox or delete
-terminal markers to evade replay protection. Bounded scanning does not
-provide indefinite retention, archival, disk exhaustion recovery or rollback
-protection.
+To reclaim active directory entries without discarding history, stop the
+supervisor and pause trusted submissions. Select one terminal job (completed
+or explicitly retired, never an unresolved claim) and review its exact
+archive operation:
+
+```sh
+python -m cogcontinuum_federation.cli supervisor-archive-review \
+  --inbox /private/recovery-inbox --job EXACT_WORKLIST_APPROVAL
+python -m cogcontinuum_federation.cli supervisor-archive \
+  --inbox /private/recovery-inbox --job EXACT_WORKLIST_APPROVAL \
+  --approved-digest INDEPENDENT_ARCHIVE_APPROVAL
+```
+
+The approval binds the canonical inbox, job digest and exact original
+job/claim/result bytes. Under the existing local owner lock, the operation
+publishes a private immutable record in `.terminal-history/` and syncs both
+directories before removing any active marker. If interrupted, repeat the
+same approved archive operation: every remaining marker must match the
+durable archive byte-for-byte. An archived job is terminal, including during
+partial removal. The supervisor looks up exact active job IDs in the archive
+before interpreting them, so an identical resubmission cannot execute and a
+conflicting envelope fails closed. No network operation, ACK, budget change
+or authorization follows from archival. The archive operation can handle
+one exact terminal job even above the active scan limit; it does not
+interpret the rest of an overflowing directory.
+
+Preserve the archive directory, every archive record, original referenced
+manifests and related ledger/quarantine evidence privately. Back them up
+together; never downgrade to code that ignores the archive or rotate to an
+empty inbox. Archival reduces active scan entries, not total disk usage.
+It does not provide physical disk quotas, archive-wide integrity scanning,
+hostile-owner protection or rollback resistance. Do not delete an archive
+record to re-enable a previously executed job.
 
 This provides local persistent task intake and graceful process supervision,
 not production multi-machine operation or autonomous cognition transfer.
@@ -700,6 +728,10 @@ marker is not proof that its manifest is authorized or executable.
 `entries` and `entry_limit` report the observed directory count and scan
 ceiling; reserve headroom for claim/result and temporary publication files.
 These counters are private local observations, not storage quota guarantees.
+`history_scope: active_directory` makes explicit that completed and retired
+counts exclude archived jobs; exact archive lookups prevent replay without
+an unbounded archive-wide scan. Do not interpret active counts as lifetime
+communication totals.
 
 The ownership field is a separate nonblocking shared-lock observation of
 the existing validated local inode: `held_at_probe`, `unheld_at_probe` or
