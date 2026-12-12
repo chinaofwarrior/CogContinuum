@@ -1725,7 +1725,8 @@ def test_supervisor_status_is_read_only_and_distinguishes_history(tmp_path, caps
     expected = {"status": "local_snapshot", "pending": 0,
                 "unresolved_claims": 0, "completed": 0, "retired": 0,
                 "ownership": "not_recorded", "entries": 0,
-                "entry_limit": cli._SUPERVISOR_ENTRY_LIMIT}
+                "entry_limit": cli._SUPERVISOR_ENTRY_LIMIT,
+                "history_scope": "active_directory"}
     assert observe() == expected
     assert not list(inbox.iterdir())
 
@@ -1848,3 +1849,104 @@ def test_supervisor_retirement_respects_capacity_without_losing_claim(tmp_path, 
     assert cli._supervisor_retire(args) == {"status": "retired"}
     assert claim.exists()
     assert cli._supervisor_status(args)["retired"] == 1
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Private POSIX durable intake")
+@pytest.mark.parametrize("terminal", ["completed", "retired"])
+def test_supervisor_terminal_archive_preserves_exact_history_and_blocks_replay(
+        tmp_path, monkeypatch, capsys, terminal):
+    from argparse import Namespace
+    from cogcontinuum_federation import cli
+
+    inbox = tmp_path / "inbox"
+    inbox.mkdir(mode=0o700)
+    job = "a" * 64
+    envelope = inbox / (job + cli._JOB)
+    claim = inbox / (job + cli._CLAIM)
+    result = inbox / (job + cli._RESULT)
+    cli._supervisor_publish(inbox, envelope, {
+        "schema": "cogcontinuum/federation/supervisor-job/1",
+        "manifest": str(tmp_path / "synthetic-manifest.json"),
+    })
+    cli._supervisor_publish(inbox, claim, {"job": job})
+    cli._supervisor_publish(inbox, result, {"job": job, "status": terminal})
+    original = {p.name: p.read_bytes() for p in (envelope, claim, result)}
+    # The archive command can reclaim a terminal job even when the bounded
+    # active scan is already full. No active execution is permitted there.
+    monkeypatch.setattr(cli, "_SUPERVISOR_ENTRY_LIMIT", 4)
+    args = ["--inbox", str(inbox), "--job", job]
+    assert cli.main(["supervisor-archive-review", *args]) == 0
+    approval = json.loads(capsys.readouterr().out)["approval"]
+    assert not (inbox / cli._ARCHIVE).exists()
+    assert cli.main(["supervisor-archive", *args, "--approved-digest", "0" * 64]) == 1
+    capsys.readouterr()
+    assert all(p.exists() for p in (envelope, claim, result))
+    archive = Namespace(command="supervisor-archive", inbox=str(inbox),
+                        job=job, approved_digest=approval)
+    unlink = type(envelope).unlink
+
+    def interrupted(path, *a, **kw):
+        if path == claim:
+            raise OSError("Synthetic interruption after first marker removal")
+        return unlink(path, *a, **kw)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(envelope), "unlink", interrupted)
+        with pytest.raises(OSError):
+            cli._supervisor_archive(archive)
+    target = inbox / cli._ARCHIVE / (job + ".local.json")
+    record = json.loads(target.read_bytes())
+    assert record["markers"] == {suffix: original[job + suffix].hex()
+                                  for suffix in (cli._JOB, cli._CLAIM, cli._RESULT)}
+    assert envelope.exists() and claim.exists() and not result.exists()
+    # An interrupted archive is terminal, never an uncertain claim or a
+    # fresh job. The active count remains bounded and excludes archived IDs.
+    assert cli._supervisor_jobs(inbox) == (set(), set())
+    assert cli._supervisor_archive(archive) == {"status": "archived"}
+    assert not any(p.exists() for p in (envelope, claim, result))
+    observed = cli._supervisor_status(archive)
+    assert observed["entries"] == 2
+    assert observed["history_scope"] == "active_directory"
+    assert observed["completed"] == observed["retired"] == 0
+    # Exact re-submission cannot execute, even after restart/cleanup.
+    envelope.write_bytes(original[envelope.name])
+    envelope.chmod(0o600)
+    assert cli._supervisor_jobs(inbox) == (set(), set())
+    assert cli._supervisor_archive(archive) == {"status": "archived"}
+    assert target.read_bytes() and not envelope.exists()
+    # A changed envelope or invalid archive fails closed rather than
+    # interpreting the digest as fresh authorization.
+    cli._supervisor_publish(inbox, envelope, {
+        "schema": "cogcontinuum/federation/supervisor-job/1",
+        "manifest": str(tmp_path / "different.json"),
+    })
+    with pytest.raises(ValueError, match="conflict"):
+        cli._supervisor_jobs(inbox)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Private POSIX durable intake")
+def test_supervisor_archive_refuses_uncertain_job_and_unsafe_archive(tmp_path):
+    from argparse import Namespace
+    from cogcontinuum_federation import cli
+
+    inbox = tmp_path / "inbox"
+    inbox.mkdir(mode=0o700)
+    job = "a" * 64
+    envelope = inbox / (job + cli._JOB)
+    claim = inbox / (job + cli._CLAIM)
+    cli._supervisor_publish(inbox, envelope, {
+        "schema": "cogcontinuum/federation/supervisor-job/1",
+        "manifest": str(tmp_path / "synthetic-manifest.json"),
+    })
+    cli._supervisor_publish(inbox, claim, {"job": job})
+    args = Namespace(command="supervisor-archive-review", inbox=str(inbox), job=job)
+    with pytest.raises(ValueError):
+        cli._supervisor_archive(args)
+    assert envelope.exists() and claim.exists()
+    assert cli._supervisor_jobs(inbox) == (set(), {job})
+    outside = tmp_path / "outside"
+    outside.mkdir(mode=0o700)
+    (inbox / cli._ARCHIVE).symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValueError):
+        cli._supervisor_jobs(inbox)
+    assert not list(outside.iterdir())

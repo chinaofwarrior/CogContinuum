@@ -64,3 +64,6 @@ deploy/private/
 
 # Private supervised intake ownership (job and result files match *.local.json).
 .supervisor.lock
+
+# Private terminal job archives, including temporary publication files.
+.terminal-history/
