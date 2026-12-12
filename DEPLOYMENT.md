@@ -289,6 +289,58 @@ original offer files independently; the ledger stores commitments, not a
 reconstructible endpoint configuration. A missing or mismatched local scope
 is refused rather than reported as a negative observation.
 
+### Adopt a finite recovery plan
+
+An exact previously admitted but unconfirmed offer can be adopted by the
+local operator into a durable, non-resettable recovery plan. Keep the same
+private offer file and coordinate actual receiver state before every attempt.
+Use the same local ledger and public key flags as for `offer-status`.
+
+```sh
+python -m cogcontinuum_federation.cli recovery-review \
+  --ledger /private/federation.db --local-public-key LOCAL_ED25519_PUBLIC_HEX \
+  --offer /private/offer.json --max-attempts 2
+python -m cogcontinuum_federation.cli recovery-create \
+  --ledger /private/federation.db --local-public-key LOCAL_ED25519_PUBLIC_HEX \
+  --offer /private/offer.json --max-attempts 2 --approved-digest PLAN_APPROVAL
+python -m cogcontinuum_federation.cli recovery-status \
+  --ledger /private/federation.db --local-public-key LOCAL_ED25519_PUBLIC_HEX \
+  --offer /private/offer.json
+```
+
+A plan has 1–5 additional admission ordinals. Creating it does not send,
+schedule, authorize import, or replace the original disclosure approval.
+Once adopted, ordinary sends of that exact offer are refused. Review the
+next ordinal with `send-review --offer /private/offer.json --recovery-attempt 1`;
+independently approve both the original send review and the additional
+ordinal digest. Use the ordinary send command with the original export
+approval (or exact closure notice), TLS material and send approval, plus
+`--recovery-attempt 1 --recovery-approval ORDINAL_APPROVAL`.
+The receiver independently approves ordinary delivery or existing-file
+recovery as before. Do not attempt another ordinal while a prior transfer
+may still be running; reconcile it with the receiver first.
+
+Each ordinal is consumed transactionally at final local admission before a
+socket opens, even if a crash or connection failure follows. Replayed or
+skipped ordinals, exhausted or stopped plans, exact acknowledged offers and
+unavailable grants are refused. The count is admissions, not failed sends.
+Recreating the same plan cannot replenish the budget. To stop permanently:
+
+```sh
+python -m cogcontinuum_federation.cli recovery-stop \
+  --ledger /private/federation.db --local-public-key LOCAL_ED25519_PUBLIC_HEX \
+  --offer /private/offer.json
+```
+
+Stop cannot retract an already admitted in-flight transfer. Plan state and
+historical ACK are not remote-state or per-attempt outcome evidence. There
+is no automatic retry, listener, queue scheduler, distributed lease or
+rollback-resistant counter. Plans apply only to the exact adopted offer;
+other offers still require their own original approvals. Do not use new
+offers to bypass a stopped plan. Run a single trusted operator per offer,
+upgrade all ledger writers together, and reconcile restored backups before
+any new admission. No private routing or content is added to aggregate logs.
+
 ## Local operational snapshot
 
 From the authorized local operator account (not a remote client):
