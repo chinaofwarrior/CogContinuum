@@ -141,6 +141,56 @@ affected transfers until reconciliation, and verify the peer's closure
 out of band. A notice bypasses Passport sequence gaps only to remove
 authority, never to create it or import content. No remote endpoint is added.
 
+### Local operator CLI for signed closure notices
+
+The same trusted-host ledger APIs are available as one-shot local commands.
+First close the channel through the existing local operator API. On the
+origin host, review the exact new private destination before export:
+
+```sh
+python -m cogcontinuum_federation.cli revocation-export-review \
+  --ledger /private/federation.db --local-public-key LOCAL_ED25519_PUBLIC_HEX \
+  --channel CHANNEL_HEX --output /private/closure.json
+
+python -m cogcontinuum_federation.cli revocation-export \
+  --ledger /private/federation.db --local-public-key LOCAL_ED25519_PUBLIC_HEX \
+  --channel CHANNEL_HEX --output /private/closure.json \
+  --signing-key /private/ed25519.raw --approved-digest EXPORT_FILE_APPROVAL
+```
+
+The signing file must be an existing raw 32-byte Ed25519 private key, not a
+TLS PEM key. Provision it through the trusted local key custodian; these
+commands never generate, display or transfer private keys. POSIX inputs
+must be private regular files, and symlink inputs are rejected. Keep all
+paths in trusted private directories; Windows ACLs remain the host's
+responsibility. Export approval binds the exact notice and destination.
+An existing destination is never overwritten; review a different new
+path and obtain a fresh approval if re-export is needed.
+
+Transfer the notice file separately via an independently authorized
+authenticated private channel. On the intended peer host:
+
+```sh
+python -m cogcontinuum_federation.cli revocation-accept-review \
+  --ledger /private/federation.db --local-public-key PEER_ED25519_PUBLIC_HEX \
+  --notice /private/closure.json
+
+python -m cogcontinuum_federation.cli revocation-accept \
+  --ledger /private/federation.db --local-public-key PEER_ED25519_PUBLIC_HEX \
+  --notice /private/closure.json --approved-digest ACCEPTANCE_APPROVAL
+```
+
+Review output contains private routing and local scope metadata; do not
+publish it. Execution output reports only the local result. Review is
+not approval; both sides use independent approvals. The commands require
+an existing ledger; ordinary ledger initialization may migrate its schema.
+The receiver can independently approve a reciprocal terminal notice.
+Its peer can accept that notice even when already closed, obtaining
+durable signed evidence of the peer's asserted channel closure. This is
+not a receipt bound to the original notice, a guarantee of the peer's
+current database state, or automated network synchronization. No socket
+is opened by these commands.
+
 ## Local operational snapshot
 
 From the authorized local operator account (not a remote client):
@@ -153,7 +203,12 @@ python -m cogcontinuum_federation.cli status \
 This command opens an existing ledger read-only, checks its identity and
 returns counts for active and revoked directional grants, published outbox
 events, distinct outbox events with a recorded ACK (`outbox_ack_recorded`),
+counts of locally recorded signed peer closures (`peer_closure_recorded`),
 and inbox states (pending, reconcile_required, applied, declined).
+An absent peer closure record does not prove the peer is still active.
+Pre-revocation ledgers report zero peer closure records without migration.
+A recorded closure is a local observation of an accepted signed notice,
+not proof of delivery of a particular outgoing notice.
 A published event is **not** evidence of delivery. Older ledgers lacking the
 receipt table report zero recorded observations without migration; upgrading
 through normal ledger initialization creates the table without backfilling
