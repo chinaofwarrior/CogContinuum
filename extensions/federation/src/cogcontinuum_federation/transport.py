@@ -4,6 +4,7 @@ No automatic discovery, background listener, provider call, core mutation,
 or retry. Operators provision TLS certificates and approve exact offers.
 Receiving an encrypted file is not authorization to import its cognition.
 """
+from contextlib import contextmanager
 import hashlib
 import hmac
 import ipaddress
@@ -233,6 +234,54 @@ def _write(connection, raw, deadline):
     connection.sendall(raw)
 
 
+@contextmanager
+def _send_owner(ledger, commitment):
+    """Nonblocking local process ownership of one exact offer.
+
+    Hold through the socket and receipt transaction. The OS releases ownership
+    on process exit, but the durable intent remains unknown until reconciled.
+    Never unlink the lock inode: another process may already have opened it.
+    """
+    commitment = hex_value(commitment)
+    database = Path(ledger.path)
+    if database.stat().st_nlink != 1:
+        raise ValueError("A single canonical local ledger file is required")
+    path = database.with_name(database.name + ".send-" + commitment + ".lock")
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    flags |= getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        before = path.lstat()
+    except FileNotFoundError:
+        before = None
+    if before is not None and not stat.S_ISREG(before.st_mode):
+        raise ValueError("Private regular send ownership file required")
+    fd = os.open(path, flags, 0o600)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != 0
+                or not os.path.samestat(info, path.lstat())
+                or (before is not None and not os.path.samestat(before, info))
+                or (os.name == "posix" and stat.S_IMODE(info.st_mode) & 0o077)):
+            raise ValueError("Private regular send ownership file required")
+        if os.name == "posix":
+            import fcntl
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise ValueError("Exact offer already in flight") from exc
+        elif os.name == "nt":
+            import msvcrt
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                raise ValueError("Exact offer ownership unavailable") from exc
+        else:
+            raise ValueError("Unsupported local send ownership platform")
+        yield
+    finally:
+        os.close(fd)
+
+
 def send_once(ledger, offer, *, outbound_approval=None, notice=None, context, approved_digest, timeout=30,
               recovery_attempt=None, recovery_approval=None):
     """Send only an approved durable outbox event under a current local grant.
@@ -265,31 +314,33 @@ def send_once(ledger, offer, *, outbound_approval=None, notice=None, context, ap
         raw = ledger.read_outbound(offer["channel"], offer["event_id"],
                                    approved_digest=outbound_approval)
         _wire(raw, offer)
-    deadline = _deadline(timeout)
-    # A crash or failed ACK after admission leaves an exact durable intent.
-    # Recheck the local grant in this transaction; no network call on failure.
-    ledger._record_transport_intent(offer["channel"], offer["event_id"], raw,
-                                    offer_digest=prepare_send(offer), closure=closure,
-                                    recovery_attempt=recovery_attempt)
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as connection:
-        connection.settimeout(_remaining(deadline))
-        connection.connect((offer["host"], offer["port"]))
-        connection.settimeout(_remaining(deadline))
-        with context.wrap_socket(connection, server_hostname=offer["host"]) as tls:
-            _pin(tls, offer["server_cert"])
-            _write(tls, struct.pack("!I", len(raw)), deadline)
-            _write(tls, raw, deadline)
-            expected = _ACK + bytes.fromhex(offer["wire_sha256"])
-            if not hmac.compare_digest(_read(tls, len(expected), deadline), expected):
-                raise ValueError("Invalid quarantine acknowledgement")
-    # Only the actual pinned TLS response reaches this point. A local commit
-    # failure is not reported as success; the peer may already hold the file.
-    if closure:
-        ledger._record_revocation_transport_ack(raw, offer_digest=prepare_send(offer))
-        return {"event_id": offer["event_id"], "status": "peer_closure_file_acknowledged"}
-    ledger._record_transport_ack(offer["channel"], offer["event_id"], raw,
-                                 offer_digest=prepare_send(offer))
-    return {"event_id": offer["event_id"], "status": "peer_file_acknowledged"}
+    commitment = prepare_send(offer)
+    with _send_owner(ledger, commitment):
+        deadline = _deadline(timeout)
+        # A crash or failed ACK after admission leaves an exact durable intent.
+        # Recheck the local grant in this transaction; no network call on failure.
+        ledger._record_transport_intent(offer["channel"], offer["event_id"], raw,
+                                        offer_digest=commitment, closure=closure,
+                                        recovery_attempt=recovery_attempt)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as connection:
+            connection.settimeout(_remaining(deadline))
+            connection.connect((offer["host"], offer["port"]))
+            connection.settimeout(_remaining(deadline))
+            with context.wrap_socket(connection, server_hostname=offer["host"]) as tls:
+                _pin(tls, offer["server_cert"])
+                _write(tls, struct.pack("!I", len(raw)), deadline)
+                _write(tls, raw, deadline)
+                expected = _ACK + bytes.fromhex(offer["wire_sha256"])
+                if not hmac.compare_digest(_read(tls, len(expected), deadline), expected):
+                    raise ValueError("Invalid quarantine acknowledgement")
+        # Only the actual pinned TLS response reaches this point. A local commit
+        # failure is not reported as success; the peer may already hold the file.
+        if closure:
+            ledger._record_revocation_transport_ack(raw, offer_digest=commitment)
+            return {"event_id": offer["event_id"], "status": "peer_closure_file_acknowledged"}
+        ledger._record_transport_ack(offer["channel"], offer["event_id"], raw,
+                                     offer_digest=commitment)
+        return {"event_id": offer["event_id"], "status": "peer_file_acknowledged"}
 
 
 def receive_once(listener, offer, path, *, context, approved_digest, timeout=30,

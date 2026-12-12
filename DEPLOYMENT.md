@@ -337,9 +337,33 @@ historical ACK are not remote-state or per-attempt outcome evidence. There
 is no automatic retry, listener, queue scheduler, distributed lease or
 rollback-resistant counter. Plans apply only to the exact adopted offer;
 other offers still require their own original approvals. Do not use new
-offers to bypass a stopped plan. Run a single trusted operator per offer,
-upgrade all ledger writers together, and reconcile restored backups before
-any new admission. No private routing or content is added to aggregate logs.
+offers to bypass a stopped plan. Upgrade all ledger writers together, and
+reconcile restored backups before any new admission. No private routing or
+content is added to aggregate logs.
+
+### Local in-flight ownership
+
+Every ordinary or managed send (Passport or closure) now takes nonblocking
+OS file ownership for the exact offer before durable admission, retaining it
+until the socket closes and the ACK commit returns or fails. A competing
+local invocation is refused without consuming an ordinal or opening a socket.
+Unrelated exact offers have separate ownership files. Stop and revocation
+still update the ledger independently; they cannot retract an admitted send.
+
+Use a single canonical ledger path on a trusted private **local** filesystem
+(no hard links, shared network filesystem, path replacement, or live backup
+restore). Empty private `*.send-*.lock` sidecars contain no cognition, but their
+names commit to private offer metadata: keep them with the ledger, never
+publish them or remove/rename them while any writer may be active. The file
+remaining on disk does not mean ownership is held. Ownership is released by
+closing the descriptor or process termination; do not fork a child retaining
+the descriptor during a send. POSIX uses flock, Windows uses a byte-range
+lock and requires host-provisioned ACLs. This is not a distributed lease or a
+fencing epoch for separate ledger copies or hosts. No stale-time takeover or
+automatic retry is introduced. After a process crash, the existing durable
+intent and recovery budget survive: coordinate with the receiver before
+independently approving another ordinal. Local lock release never proves the
+receiver has finished, failed, or imported cognition.
 
 ## Local operational snapshot
 

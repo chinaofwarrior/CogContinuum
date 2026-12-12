@@ -58,3 +58,6 @@ benchmark-results/
 deploy/private/
 !website/dist/
 !website/dist/index.html
+
+# Private exact-offer ownership sidecars; never publish routing commitments.
+*.send-*.lock

@@ -53,3 +53,6 @@ extensions/federation/**
 !extensions/federation/src/
 !extensions/federation/src/cogcontinuum_federation/
 !extensions/federation/src/cogcontinuum_federation/*.py
+
+# Private exact-offer ownership sidecars; never publish routing commitments.
+**/*.send-*.lock
