@@ -1319,3 +1319,13 @@ def test_reviewed_recovery_worklist_stops_on_unknown_and_reopens_without_retry(
             listener.setblocking(False)
             with pytest.raises(BlockingIOError):
                 listener.accept()
+
+        # An independently reviewed list containing only the confirmed item
+        # completes without consuming another ordinal or opening a socket.
+        file.write_bytes(canonical(dict(manifest, items=[items[0]])))
+        completed_review = json.loads(_cli("recovery-run-review", *common).stdout)
+        assert run(completed_review["approval"], check=True) == (
+            0, {"status": "completed", "acknowledged": 0, "already_acknowledged": 1})
+        assert a.local_recovery_status(a.path, origin, offers[0])["admitted"] == 1
+        with pytest.raises(BlockingIOError):
+            listeners[0].accept()
