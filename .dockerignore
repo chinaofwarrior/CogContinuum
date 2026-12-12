@@ -56,3 +56,9 @@ extensions/federation/**
 
 # Private exact-offer ownership sidecars; never publish routing commitments.
 **/*.send-*.lock
+
+# Private supervised intake metadata, including under the extension tree.
+**/.supervisor.lock
+**/*.job.local.json
+**/*.claim.local.json
+**/*.result.local.json
