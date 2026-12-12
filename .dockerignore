@@ -62,3 +62,7 @@ extensions/federation/**
 **/*.job.local.json
 **/*.claim.local.json
 **/*.result.local.json
+
+# Private terminal job archives.
+**/.terminal-history/
+**/.terminal-history/**
