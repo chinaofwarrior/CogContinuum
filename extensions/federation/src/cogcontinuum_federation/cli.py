@@ -4,9 +4,11 @@ Review commands do not grant consent. Transfer commands require independently
 approved digests and never import, authorize peers, or create signing keys.
 """
 import argparse
+from contextlib import contextmanager
 import hmac
 import os
 from pathlib import Path
+import signal
 import socket
 import sqlite3
 
@@ -196,7 +198,31 @@ def _recovery_worklist(args):
     return manifest["items"], paths, approval
 
 
-def _run_recovery_worklist(args):
+@contextmanager
+def _worklist_stop():
+    """Defer CLI termination to an item boundary; never interrupt an ACK write."""
+    requested = False
+    previous = {}
+
+    def request_stop(signum, frame):
+        nonlocal requested
+        requested = True
+
+    try:
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            previous[signum] = signal.signal(signum, request_stop)
+        yield lambda: requested
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
+def _stopped(result, index):
+    result.update(status="stopped", next_index=index)
+    return 2, result
+
+
+def _run_recovery_worklist(args, stop_requested=lambda: False):
     items, paths, approval = _recovery_worklist(args)
     if args.command == "recovery-run-review":
         return 0, {"status": "review_only", "items": len(items), "approval": approval}
@@ -212,6 +238,8 @@ def _run_recovery_worklist(args):
     ledger = FederationLedger(paths["ledger"], args.local_public_key)
     result = {"status": "completed", "acknowledged": 0, "already_acknowledged": 0}
     for index, item in enumerate(items, 1):
+        if stop_requested():
+            return _stopped(result, index)
         try:
             state = ledger.local_recovery_status(ledger.path, args.local_public_key, item["offer"])
             if state.get("ack_recorded"):
@@ -221,6 +249,8 @@ def _run_recovery_worklist(args):
                 raise ValueError("Recovery responsibility requires operator reconciliation")
             notice = (_read_private(Path(item["notice"]), 2048)
                       if item["notice"] is not None else None)
+            if stop_requested():
+                return _stopped(result, index)
             send_once(ledger, item["offer"], outbound_approval=item["outbound_approval"],
                       notice=notice, context=context, approved_digest=item["send_approval"],
                       timeout=args.timeout, recovery_attempt=item["attempt"],
@@ -280,7 +310,7 @@ def _bind_listener(listener, host, port):
     listener.listen(1)
 
 
-def _run_receive_worklist(args):
+def _run_receive_worklist(args, stop_requested=lambda: False):
     items, endpoint, paths, approval = _receive_worklist(args)
     if args.command == "receive-run-review":
         return 0, {"status": "review_only", "items": len(items), "approval": approval}
@@ -289,11 +319,15 @@ def _run_receive_worklist(args):
     context = server_tls(ca_file=paths["ca"], cert_file=paths["cert"], key_file=paths["key"])
     result = {"status": "completed", "acknowledged": 0}
     index = 1
+    if stop_requested():
+        return _stopped(result, index)
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
             _bind_listener(listener, endpoint[0], endpoint[1])
             _emit({"status": "listening_for_approved_worklist", "items": len(items)})
             for index, item in enumerate(items, 1):
+                if stop_requested():
+                    return _stopped(result, index)
                 receive_once(listener, item["offer"], item["output"], context=context,
                              approved_digest=item["receive_approval"], timeout=args.timeout,
                              recover_existing=item["recover_existing"])
@@ -316,13 +350,18 @@ def main(argv=None):
             offer = _offer(decode(_read_private(Path(args.offer), 16384)))
             _emit(FederationLedger.local_offer_status(args.ledger, args.local_public_key, offer))
             return 0
-        if args.command in ("recovery-run-review", "recovery-run"):
-            code, result = _run_recovery_worklist(args)
+        if args.command in ("recovery-run-review", "receive-run-review"):
+            run = (_run_recovery_worklist if args.command.startswith("recovery-")
+                   else _run_receive_worklist)
+            code, result = run(args)
             _emit(result)
             return code
-        if args.command in ("receive-run-review", "receive-run"):
-            code, result = _run_receive_worklist(args)
-            _emit(result)
+        if args.command in ("recovery-run", "receive-run"):
+            run = (_run_recovery_worklist if args.command.startswith("recovery-")
+                   else _run_receive_worklist)
+            with _worklist_stop() as stop_requested:
+                code, result = run(args, stop_requested)
+                _emit(result)
             return code
         if args.command.startswith("recovery-"):
             _emit(_recovery(args))
