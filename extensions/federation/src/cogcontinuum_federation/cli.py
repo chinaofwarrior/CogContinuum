@@ -5,6 +5,7 @@ approved digests and never import, authorize peers, or create signing keys.
 """
 import argparse
 import hmac
+import os
 from pathlib import Path
 import socket
 import sqlite3
@@ -78,6 +79,11 @@ def main(argv=None):
             context = server_tls(**material)
             # Validate approval and TLS material before opening any listener.
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+                # Permit a restarted POSIX listener to reclaim its own port
+                # after TIME_WAIT, not another active listener. Windows has
+                # different SO_REUSEADDR ownership semantics; leave it off.
+                if os.name == "posix":
+                    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 listener.bind((offer["host"], offer["port"]))
                 listener.listen(1)
                 _emit({"status": "listening_for_approved_event", "event_id": offer["event_id"]})
