@@ -438,6 +438,71 @@ supervisor to simulate automatic retries. There is no discovery, polling,
 persistent listener, automatic scheduling, distributed failover or
 database rollback protection.
 
+### Bounded ordered receiver session
+
+The sender worklist can be paired with a finite receiver session on one
+explicitly reviewed private endpoint. It keeps one mutually authenticated
+listener open for an ordered list of 1–16 distinct exact offers for the same
+recipient and server certificate. This is not an arbitrary message listener,
+discovery service, import service or unattended retry loop. A different
+offer, unapproved peer or interrupted connection stops the session.
+
+In a trusted local host, create a private canonical JSON manifest using the
+existing `canonical` helper. Each item contains the same exact offer object
+used by its sender and the independent receive review for that specific
+destination and action:
+
+```python
+manifest = {
+    "schema": "cogcontinuum/federation/receive-worklist/1",
+    "items": [{
+        "offer": EXACT_OFFER_OBJECT,
+        "output": ABSOLUTE_CANONICAL_QUARANTINE_PATH,
+        "recover_existing": False,
+        "receive_approval": INDEPENDENT_RECEIVE_APPROVAL,
+    }],
+}
+```
+
+The output paths must be distinct canonical absolute paths in trusted
+private directories. Use the existing `receive-review` command for each
+entry; use `--recover-existing` only after checking the actual existing
+quarantine and independently reviewing that exact re-ack action. Protect
+the manifest as private (0600 on POSIX, private ACL on Windows); never
+commit its routing or approval metadata.
+
+```sh
+python -m cogcontinuum_federation.cli receive-run-review \
+  --manifest /private/receive-worklist.json --ca /private/ca.pem \
+  --cert /private/receiver.pem --key /private/receiver.key --timeout 30
+python -m cogcontinuum_federation.cli receive-run \
+  --manifest /private/receive-worklist.json --ca /private/ca.pem \
+  --cert /private/receiver.pem --key /private/receiver.key --timeout 30 \
+  --approved-digest INDEPENDENT_SESSION_APPROVAL
+```
+
+The additional session digest binds the ordered manifest, absolute TLS
+material paths and per-transfer timeout. It is a review commitment, not
+consent itself. All entries, destinations, exact individual approvals and
+the leaf certificate fingerprint are checked before binding the listener.
+The existing receive transport revalidates the offer, client pin, signed
+wire and destination at every transfer. No ledger or Core is opened; the
+receiver must separately approve grant changes or cognition imports.
+Coordinate sender and receiver order explicitly: an unexpected connection
+fails the session rather than being silently ignored or routed.
+
+The listener closes after the final item or first refusal, timeout,
+interruption or Ctrl-C. Output contains aggregate acknowledgements and
+the blocked index, not event identifiers or private paths. A blocked item
+may already have published a file before an ACK failure. No completed
+session, historical file or process exit establishes sender receipt or
+remote cognition import. Inspect actual files and coordinate with the sender
+before preparing a newly reviewed remaining/recovery list. Existing
+quarantines are never overwritten. No automatic restart, remote queue,
+signal-based distributed fencing or rollback protection is introduced.
+A hard process kill may leave a publication or acknowledgement uncertain;
+do not treat it as a clean stop.
+
 ## Local operational snapshot
 
 From the authorized local operator account (not a remote client):
