@@ -756,6 +756,44 @@ def test_closed_channel_notice_mtls_and_recovery(exchange, tls_material, tmp_pat
             offer_path = tmp_path / "terminal-offer.json"
             offer_path.write_bytes(canonical(offer))
             assert json.loads(_cli("send-review", "--offer", str(offer_path)).stdout)["approval"] == approval
+        # Independent CLI processes use the same authoritative transport path.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            host, port = reservation.getsockname()
+            cli_offer = make_closure_offer(raw, origin_key=public_hex(ka), host=host, port=port,
+                                           client_cert=client_pin, server_cert=server_pin)
+        offer_path.write_bytes(canonical(cli_offer))
+        common = ("--offer", str(offer_path))
+        notice = tmp_path / "signed-closure.json"
+        notice.write_bytes(raw)
+        notice.chmod(0o600)
+        output = tmp_path / "cli-terminal.json"
+
+        def material(name):
+            return ("--ca", str(tmp_path / "ca.pem"), "--cert", str(tmp_path / (name + ".pem")),
+                    "--key", str(tmp_path / (name + ".key")), "--timeout", "10")
+
+        sender = (*common, "--ledger", a.path, "--local-public-key", public_hex(ka),
+                  "--notice", str(notice), "--approved-digest", prepare_send(cli_offer),
+                  *material("synthetic-client"))
+        receiver = subprocess.Popen(
+            [sys.executable, "-m", "cogcontinuum_federation.cli", "receive", *common,
+             "--output", str(output), "--approved-digest", prepare_receive(cli_offer, output),
+             *material("synthetic-server")], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            ready = json.loads(receiver.stdout.readline())
+            assert ready["status"] == "listening_for_approved_event"
+            assert json.loads(_cli("send", *sender).stdout)["status"] == "peer_closure_file_acknowledged"
+            stdout, stderr = receiver.communicate(timeout=15)
+            assert receiver.returncode == 0, stderr
+            assert json.loads(stdout)["status"] == "closure_file_published"
+        finally:
+            if receiver.poll() is None:
+                receiver.kill()
+                receiver.communicate(timeout=5)
+        assert output.read_bytes() == raw
+        with sqlite3.connect(a.path) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM revocation_transport_acks").fetchone()[0] in (1, 2)
     finally:
         ad.close()
         bd.close()
