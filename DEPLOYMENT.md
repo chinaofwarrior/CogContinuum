@@ -232,6 +232,29 @@ without migration or backfill. Remote acceptance and current state remain
 separate evidence; a network partition still prevents prompt delivery.
 No automatic notice broadcast or persistent listener is introduced.
 
+## Durable sender admission
+
+Before opening a socket, the sender commits an intent for the exact reviewed
+offer to the existing private ledger and rechecks the local grant (active
+for Passport, permanently closed for a signed closure). Failure to commit
+prevents network I/O. Revocation after this final local admission check
+cannot retract already admitted bytes. The record stores routing commitments,
+not another copy of the Passport or approval authority.
+
+The counters `transport_offers_started` and `transport_offers_unconfirmed`
+count distinct admitted offers, grouped by current grant status. An
+unconfirmed offer has no recorded ACK for that exact offer; an ACK for a
+different endpoint/offer cannot resolve it. Repeating the same offer is
+idempotent at this level; a matching historical ACK resolves the offer
+but does not describe the outcome of every later invocation. A started
+offer may never have reached a socket. Unconfirmed means unknown, including
+an interrupted local receipt commit. This is not an automatic queue or a
+per-attempt log. Reopen the ledger after restart and use the independently
+approved normal delivery or existing-file recovery procedure as appropriate.
+The intent cannot create consent, bypass a closed grant, or schedule retries.
+Older ledgers report zero intent counts without migration or inferred
+backfill; historical ACK counters remain intact.
+
 ## Local operational snapshot
 
 From the authorized local operator account (not a remote client):
