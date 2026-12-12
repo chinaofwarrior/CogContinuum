@@ -143,6 +143,10 @@ class FederationLedger:
                 c.execute("ALTER TABLE events ADD COLUMN apply_attempts INTEGER NOT NULL DEFAULT 1 CHECK(apply_attempts>=0)")
             if "decline_record" not in columns:
                 c.execute("ALTER TABLE events ADD COLUMN decline_record TEXT")
+            c.execute("""CREATE TABLE IF NOT EXISTS transport_acks (
+                event_id TEXT NOT NULL REFERENCES events(event_id),
+                offer_digest TEXT NOT NULL,
+                PRIMARY KEY(event_id,offer_digest))""")
 
     @staticmethod
     def local_status(path, local_public_key):
@@ -168,6 +172,10 @@ class FederationLedger:
             if conn.execute("SELECT subject FROM node WHERE id=1").fetchone() != (subject,):
                 raise ValueError("Federation ledger identity mismatch")
             result = {}
+            # Read-only inspection of pre-receipt ledgers remains supported.
+            has_acks = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='transport_acks'"
+            ).fetchone() is not None
             for scope, revoked in (("active", 0), ("revoked", 1)):
                 send, receive = (conn.execute(
                     "SELECT COUNT(*) FROM grants WHERE revoked=? AND direction=?",
@@ -175,6 +183,10 @@ class FederationLedger:
                 published = conn.execute(
                     "SELECT COUNT(*) FROM events e JOIN grants g ON e.channel=g.channel "
                     "WHERE g.revoked=? AND g.direction='send'", (revoked,)).fetchone()[0]
+                ack_recorded = conn.execute(
+                    "SELECT COUNT(DISTINCT a.event_id) FROM transport_acks a "
+                    "JOIN events e ON e.event_id=a.event_id JOIN grants g ON e.channel=g.channel "
+                    "WHERE g.revoked=? AND g.direction='send'", (revoked,)).fetchone()[0] if has_acks else 0
                 counts = dict.fromkeys(("pending", "reconcile_required", "applied", "declined"), 0)
                 for state, count in conn.execute("""
                     SELECT CASE WHEN e.applied=1 THEN 'applied'
@@ -186,7 +198,8 @@ class FederationLedger:
                     """, (revoked,)):
                     counts[state] = count
                 result[scope] = {"send_grants": send, "receive_grants": receive,
-                                 "outbox_published": published, "inbox": counts}
+                                 "outbox_published": published, "outbox_ack_recorded": ack_recorded,
+                                 "inbox": counts}
             return {"status": "local_ledger_snapshot", **result}
         finally:
             conn.close()
@@ -294,6 +307,24 @@ class FederationLedger:
                     or p["sequence"] != row["sequence"] or row["approval"] != approved_digest):
                 raise ValueError("Outbox integrity mismatch")
             return row["wire"]
+
+    def _record_transport_ack(self, channel, event_id, raw, *, offer_digest):
+        """Trusted transport only: persist an observed exact mTLS ACK, not import.
+
+        Historical observation can be recorded after local revocation: this
+        method grants no permission to read or send an event again. It is not
+        a remotely verifiable receipt or a public assertion API.
+        """
+        event_id, offer_digest = hex_value(event_id), hex_value(offer_digest)
+        with _transaction(self.path) as c:
+            row = c.execute(
+                "SELECT e.wire FROM events e JOIN grants g ON e.channel=g.channel "
+                "WHERE e.channel=? AND e.event_id=? AND g.direction='send'",
+                (channel, event_id)).fetchone()
+            if row is None or row["wire"] != raw:
+                raise ValueError("Transport acknowledgement outbox mismatch")
+            c.execute("INSERT OR IGNORE INTO transport_acks VALUES (?,?)",
+                      (event_id, offer_digest))
 
     def _incoming(self, c, raw):
         # Inspect only to find the local grant; verify with its pinned key.
