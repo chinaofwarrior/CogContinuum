@@ -133,7 +133,12 @@ that future application will succeed: the real import still requires its own
 approval and rechecks the live destination. No data is automatically sent
 back to the source.
 Revocation is enforced by the local journal and cannot recall bytes
-already disclosed or revoke another independently administered node.
+already disclosed. Either operator can explicitly export a signed, recipient-bound
+terminal revocation notice after local closure. The other operator can independently
+review and accept it, closing only the matching opposite-direction grant and
+journaling the notice atomically. No notice is sent or accepted automatically;
+see [deployment instructions](../../DEPLOYMENT.md#explicit-peer-revocation-trusted-host-api).
+An undelivered notice does not close a remote grant.
 
 The signed event bodies contain potentially private data and are NOT encrypted
 by this package. On POSIX, the federation ledger and commitment coordinator
@@ -152,7 +157,7 @@ core store as well. Windows ACL provisioning remains the host's responsibility. 
 checks assume a trusted private parent directory and are not an ACL audit,
 encryption, rollback protection or defense against hostile path replacement.
 Use authenticated encrypted transport. Do not expose this reference to untrusted
-network clients. Rollback-resistant key custody, remote revocation propagation, independent
+network clients. Rollback-resistant key custody, automatic revocation delivery and confirmation, independent
 identity verification, multi-host interoperability, sustained-service quotas,
 partition/failover testing and external-effect fencing are still required. No model output confers authority.
 No mining, currency or reward issuance is included in this package.
