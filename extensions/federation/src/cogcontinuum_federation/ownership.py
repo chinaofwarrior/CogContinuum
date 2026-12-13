@@ -28,6 +28,7 @@ class CommitmentCoordinator:
     def __init__(self, path):
         self.path = str(Path(path).resolve())
         self._anchor = None
+        self._expected_checkpoint = None
         with _transaction(self.path) as c:
             c.execute("""CREATE TABLE IF NOT EXISTS ownership (
                 domain TEXT PRIMARY KEY, owner TEXT NOT NULL, epoch INTEGER NOT NULL)""")
@@ -42,27 +43,36 @@ class CommitmentCoordinator:
                 PRIMARY KEY(domain,owner,epoch,client_cert))""")
 
     @classmethod
-    def open_existing(cls, path, *, anchor=None):
+    def open_existing(cls, path, *, anchor=None, expected_checkpoint=None):
         """Select an existing authority; optional trusted-host rollback guard.
 
         The anchor must provide linearizable read() and durable
         compare_and_set(old_digest, new_digest) -> bool. Provision it
         independently, never from an unreviewed recovery candidate. The
         trusted host must prevent unguarded access and use one authority;
-        this API is not consensus or automatic failover.
+        this API is not consensus or automatic failover. Alternatively,
+        expected_checkpoint pins an independently retained exact pre-state
+        for one reviewed operation, without advancing an online anchor.
         """
+        if anchor is not None and expected_checkpoint is not None:
+            raise ValueError("Select either an online anchor or an exact pre-state checkpoint")
         if anchor is not None and not all(callable(getattr(anchor, name, None))
                                           for name in ("read", "compare_and_set")):
             raise ValueError("Independent authority anchor interface required")
         coordinator = cls.__new__(cls)
         coordinator.path = str(_existing_authority_path(path))
         coordinator._anchor = anchor
+        coordinator._expected_checkpoint = (None if expected_checkpoint is None
+                                            else hex_value(expected_checkpoint))
         return coordinator
 
     @contextmanager
     def _authority_transaction(self):
         with _transaction(_existing_authority_path(self.path), create=False) as c:
             if self._anchor is None:
+                if (self._expected_checkpoint is not None and not hmac.compare_digest(
+                        _authority_state_digest(c), self._expected_checkpoint)):
+                    raise ValueError("Authority transaction checkpoint mismatch")
                 yield c
                 return
             previous = _authority_state_digest(c)
@@ -216,11 +226,14 @@ def prepare_remote_commit(raw, *, owner_key, coordinator=None):
     _verify_commit_request(raw, owner_key)
     if coordinator is not None and not isinstance(coordinator, CommitmentCoordinator):
         raise ValueError("Authoritative commitment coordinator required")
-    return digest({"schema": _COMMIT_SCHEMA,
-                   "role": "authority" if coordinator is not None else "writer",
-                   "request_sha256": hashlib.sha256(raw).hexdigest(),
-                   "owner_key": owner_key,
-                   "authority_file": coordinator.path if coordinator is not None else None})
+    review = {"schema": _COMMIT_SCHEMA,
+              "role": "authority" if coordinator is not None else "writer",
+              "request_sha256": hashlib.sha256(raw).hexdigest(),
+              "owner_key": owner_key,
+              "authority_file": coordinator.path if coordinator is not None else None}
+    if coordinator is not None and coordinator._expected_checkpoint is not None:
+        review["expected_checkpoint"] = coordinator._expected_checkpoint
+    return digest(review)
 
 
 def submit_remote_commit(raw, *, owner_key, context, approved_digest, timeout=30):
@@ -449,7 +462,7 @@ def execute_fenced_inspection(coordinator, store, proposal, raw, *, owner_key,
         raise ValueError("Commitment differs from reviewed inspection")
     path = _existing_authority_path(coordinator.path)
     _core_path(store, path)
-    with _transaction(path, create=False) as c:
+    with coordinator._authority_transaction() as c:
         coordinator._current(c, p["domain"], p["owner"], p["epoch"])
         coordinator._require_remote_grant(c, p["domain"], p["owner"],
                                           p["epoch"], p["client_cert"])

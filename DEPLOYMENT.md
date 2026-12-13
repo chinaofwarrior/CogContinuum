@@ -1325,3 +1325,49 @@ The in-memory test adapter only exercises the protocol and failure paths.
 An independently administered anchor implementation, authenticated
 transport, credential provisioning, deployment wiring, forced-crash and
 physical cross-host acceptance remain outstanding.
+
+
+### Optional checkpoint-bound live admission
+
+For a bounded, individually reviewed commitment, the trusted operator may
+pin an independently retained current authority digest to the admission.
+Use `CommitmentCoordinator.open_existing(path, expected_checkpoint=digest)`
+when calculating the individual server approval with `prepare_remote_commit`,
+and include the same `expected_checkpoint` (64 lowercase hex characters)
+in the existing private commitment-admission worklist. Review it with
+`commit-admit-review --require-checkpoint` and run the existing
+`supervise-commit-authority --require-checkpoint` with the usual private
+arguments. This mode rejects worklists that omit the checkpoint. The
+checkpoint is sensitive metadata; retain it and the worklist privately.
+Never compute the expected value from an untrusted recovery candidate.
+
+The coordinator compares the existing logical checkpoint under its
+`BEGIN IMMEDIATE` transaction, before checking or changing authority,
+including for guarded host handoff, grants, revocation, commitment and
+Core fenced inspection. This closes the gap between a separate offline
+verification and these guarded operations. The original unguarded host
+and CLI contracts remain available for existing deployments; all writers
+must use the guarded contract if relying on it. No new remote disclosure,
+listener, storage service or authorization is implied.
+
+Any logical state change invalidates the previous checkpoint for later
+operations; the host must independently retain and review a new current
+checkpoint for each subsequent state-changing job. There is no automatic
+refresh, retry or bypass. A mismatch after a supervisor claim leaves the
+job unresolved; use existing independently approved reconciliation or
+retirement. Historical reconciliation intentionally does not require the
+current database to equal the old admission checkpoint.
+
+Select either this exact pre-state guard or the online anchor API above;
+combining the two modes is rejected. The online anchor's restrictions on
+Core execution remain unchanged.
+
+This is an opt-in exact pre-state guard, **not** a continuously updated
+independent monotonic anchor or a distributed transaction protocol.
+Hashing the complete logical ledger on each guarded transaction costs
+time proportional to ledger size and holds the write lock. Do not use
+it as a high-throughput or automatic failover mechanism. It cannot
+detect rollback of the independent checkpoint, distinguish two identical
+database copies, or guard an unguarded writer. Independently durable
+anchor advancement, cross-host exclusive admission, crash recovery of
+anchor transitions and physical multi-host acceptance remain outstanding.

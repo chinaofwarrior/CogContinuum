@@ -991,3 +991,59 @@ def test_guarded_authority_failure_rolls_back_and_never_rewinds_anchor(
         assert anchor.checkpoint == original
         assert reopened.commit("task", **args) == "committed"
         assert anchor.checkpoint == authority_checkpoint(path)
+
+
+def test_reviewed_authority_checkpoint_guards_all_mutations(tmp_path):
+    from cogcontinuum_federation.ownership import authority_checkpoint
+
+    path = tmp_path / "authority.db"
+    authority = CommitmentCoordinator(path)
+    pub = public_hex(new_key())
+    owner = subject_id(pub)
+    successor = subject_id(public_hex(new_key()))
+    authority.initialize("task", owner)
+    authority.authorize_remote("task", owner_key=pub, epoch=1, client_cert="a"*64)
+    before = authority_checkpoint(path)
+    guarded = CommitmentCoordinator.open_existing(path, expected_checkpoint=before)
+    assert guarded.commit("task", owner=owner, epoch=1, action_id="1"*64,
+                          payload_digest="2"*64) == "committed"
+    current = authority_checkpoint(path)
+    assert current != before
+    for operation in (
+        lambda: guarded.initialize("new", owner),
+        lambda: guarded.handoff("task", expected_owner=owner, expected_epoch=1,
+                                successor=successor),
+        lambda: guarded.authorize_remote("task", owner_key=pub, epoch=1, client_cert="b"*64),
+        lambda: guarded.revoke_remote("task", owner_key=pub, epoch=1, client_cert="a"*64),
+        lambda: guarded.commit("task", owner=owner, epoch=1, action_id="1"*64,
+                               payload_digest="2"*64),
+    ):
+        with pytest.raises(ValueError, match="transaction checkpoint mismatch"):
+            operation()
+        assert authority_checkpoint(path) == current
+    fresh = CommitmentCoordinator.open_existing(path, expected_checkpoint=current)
+    assert fresh.handoff("task", expected_owner=owner, expected_epoch=1,
+                         successor=successor) == 2
+    # Even a restored old state with the correct old owner/epoch is rejected
+    # by the independently retained latest checkpoint.
+    old = tmp_path / "old.db"
+    old_authority = CommitmentCoordinator(old)
+    old_authority.initialize("task", owner)
+    old_authority.authorize_remote("task", owner_key=pub, epoch=1, client_cert="a"*64)
+    assert authority_checkpoint(old) == before
+    restored = CommitmentCoordinator.open_existing(old, expected_checkpoint=authority_checkpoint(path))
+    with pytest.raises(ValueError, match="transaction checkpoint mismatch"):
+        restored.commit("task", owner=owner, epoch=1, action_id="3"*64, payload_digest="4"*64)
+    assert authority_checkpoint(old) == before
+
+
+
+def test_authority_guard_modes_cannot_be_combined(tmp_path):
+    from cogcontinuum_federation.ownership import authority_checkpoint
+
+    path = tmp_path / "authority.db"
+    CommitmentCoordinator(path)
+    checkpoint = authority_checkpoint(path)
+    with pytest.raises(ValueError, match="either an online anchor"):
+        CommitmentCoordinator.open_existing(
+            path, anchor=_TestAuthorityAnchor(checkpoint), expected_checkpoint=checkpoint)

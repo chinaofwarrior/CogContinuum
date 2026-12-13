@@ -83,6 +83,8 @@ def parser():
             cmd.add_argument("--local-public-key", required=True)
         if name == "supervise-commit-authority":
             cmd.add_argument("--authority", required=True)
+            cmd.add_argument("--require-checkpoint", action="store_true",
+                             help="Reject jobs without an independently retained authority checkpoint")
         cmd.add_argument("--timeout", type=int, choices=range(1, 121), default=30)
     commit_review = commands.add_parser("commit-run-review", help="Review one exact private commitment job; no network")
     for arg in ("inbox", "manifest", "ca", "cert", "key"):
@@ -92,6 +94,7 @@ def parser():
     for arg in ("inbox", "manifest", "authority", "ca", "cert", "key"):
         authority_review.add_argument("--" + arg, required=True)
     authority_review.add_argument("--timeout", type=int, choices=range(1, 121), default=30)
+    authority_review.add_argument("--require-checkpoint", action="store_true")
     commit_status = commands.add_parser("commit-authority-status", help="Read exact action at the local sole authority")
     for arg in ("authority", "request", "owner-key"):
         commit_status.add_argument("--" + arg, required=True)
@@ -710,7 +713,8 @@ def _authority_worklist(args):
     """Bind a separate receive approval to the existing sole authority."""
     inbox = _supervisor_inbox(args.inbox)
     manifest = decode(_read_private(Path(args.manifest), 8192))
-    if (type(manifest) is not dict or set(manifest) != {"schema", "request", "owner_key", "admit_approval"}
+    fields = {"schema", "request", "owner_key", "admit_approval"}
+    if (type(manifest) is not dict or set(manifest) not in (fields, fields | {"expected_checkpoint"})
             or manifest["schema"] != "cogcontinuum/federation/commit-admission-worklist/1"
             or type(manifest["request"]) is not str
             or not Path(manifest["request"]).is_absolute()):
@@ -718,7 +722,10 @@ def _authority_worklist(args):
     raw = _read_private(Path(manifest["request"]), 4096)
     owner_key = hex_value(manifest["owner_key"])
     payload = _verify_commit_request(raw, owner_key)
-    coordinator = CommitmentCoordinator.open_existing(args.authority)
+    if getattr(args, "require_checkpoint", False) and "expected_checkpoint" not in manifest:
+        raise ValueError("Independently retained authority checkpoint required")
+    checkpoint = hex_value(manifest["expected_checkpoint"]) if "expected_checkpoint" in manifest else None
+    coordinator = CommitmentCoordinator.open_existing(args.authority, expected_checkpoint=checkpoint)
     # Verify an existing domain and schema without initialization, migration,
     # admission or a network connection. This is not the live fencing check.
     observe_remote_commit(coordinator.path, raw, owner_key=owner_key)
