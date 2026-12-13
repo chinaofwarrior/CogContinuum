@@ -1724,7 +1724,7 @@ def test_supervisor_status_is_read_only_and_distinguishes_history(tmp_path, caps
 
     expected = {"status": "local_snapshot", "pending": 0,
                 "unresolved_claims": 0, "completed": 0, "retired": 0,
-                "reconciled_recorded": 0, "ownership": "not_recorded", "entries": 0,
+                "reconciled_recorded": 0, "reconciled_receipt": 0, "ownership": "not_recorded", "entries": 0,
                 "entry_limit": cli._SUPERVISOR_ENTRY_LIMIT,
                 "history_scope": "active_directory"}
     assert observe() == expected
@@ -2200,6 +2200,59 @@ def test_supervised_commit_real_process_retains_uncertain_responsibility(
         assert restarted.returncode == 1
         assert json.loads(restarted.stdout.splitlines()[-1]) == {"status": "blocked", "completed": 0}
         assert claim.exists() and not result.exists()
+
+        # Independent authority attestation over the exact historical request.
+        # The writer has no database access in the reconciliation command.
+        from cogcontinuum_federation.identity import private_bytes
+        signer = new_key()
+        authority_key = public_hex(signer)
+        key_file = tmp_path / "receipt-signer.key"
+        key_file.write_bytes(private_bytes(signer))
+        key_file.chmod(0o600)
+        receipt = tmp_path / "one.commit-receipt.local.json"
+        export = ["--authority", authority.path, "--request", str(request),
+                  "--owner-key", pub, "--authority-key", authority_key,
+                  "--output", str(receipt)]
+        reviewed = json.loads(_cli("commit-receipt-review", *export).stdout)["approval"]
+        assert not receipt.exists()
+        assert _cli("commit-receipt-export", *export, "--signing-key", str(key_file),
+                    "--approved-digest", "0"*64, check=False).returncode == 1
+        assert not receipt.exists()
+        before = (tmp_path / "authority.db").read_bytes()
+        assert json.loads(_cli("commit-receipt-export", *export, "--signing-key", str(key_file),
+                               "--approved-digest", reviewed).stdout) == {"status": "receipt_file_published"}
+        assert (tmp_path / "authority.db").read_bytes() == before
+        wire = receipt.read_bytes()
+        reconcile = [*common, "--job", approval, "--receipt", str(receipt),
+                     "--authority-key", authority_key]
+        wrong = list(reconcile)
+        wrong[wrong.index("--authority-key") + 1] = public_hex(new_key())
+        assert _cli("writer-reconcile-review", *wrong, check=False).returncode == 1
+        tampered = json.loads(wire)
+        tampered["signature"] = "0"*128
+        receipt.write_bytes(canonical(tampered))
+        assert _cli("writer-reconcile-review", *reconcile, check=False).returncode == 1
+        receipt.write_bytes(wire)
+        review = json.loads(_cli("writer-reconcile-review", *reconcile).stdout)["approval"]
+        assert not result.exists()
+        assert _cli("writer-reconcile", *reconcile, "--approved-digest",
+                    "0"*64, check=False).returncode == 1
+        assert json.loads(_cli("writer-reconcile", *reconcile, "--approved-digest",
+                               review).stdout) == {"status": "reconciled_receipt"}
+        marker = json.loads(result.read_bytes())
+        assert marker["status"] == "reconciled_receipt" and marker["authority_key"] == authority_key
+        assert cli._supervisor_jobs(inbox) == (set(), set())
+        summary = json.loads(_cli("supervisor-status", "--inbox", str(inbox)).stdout)
+        assert summary["completed"] == 0 and summary["reconciled_receipt"] == 1
+        assert _cli("writer-reconcile-review", *reconcile, check=False).returncode == 1
+        archive = ["--inbox", str(inbox), "--job", approval]
+        approved = json.loads(_cli("supervisor-archive-review", *archive).stdout)["approval"]
+        assert json.loads(_cli("supervisor-archive", *archive, "--approved-digest",
+                               approved).stdout) == {"status": "archived"}
+        cli._supervisor_publish(inbox, inbox / (approval + cli._JOB), {
+            "schema": "cogcontinuum/federation/supervisor-job/1", "manifest": str(manifest),
+        })
+        assert cli._supervisor_jobs(inbox) == (set(), set())
     else:
         child = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
@@ -2238,6 +2291,10 @@ def test_commit_authority_observation_is_read_only_and_not_execution_permission(
     with pytest.raises(FileNotFoundError):
         own.observe_remote_commit(missing, raw, owner_key=pub)
     assert not missing.exists()
+    signer = new_key()
+    with pytest.raises(ValueError, match="not observed"):
+        own.prepare_commit_receipt(authority.path, raw, owner_key=pub,
+                                   authority_key=public_hex(signer))
     assert own.observe_remote_commit(authority.path, raw, owner_key=pub) == {
         "status": "not_observed", "current_owner": True}
     authority.commit("task", owner=subject_id(pub), epoch=1,
@@ -2252,6 +2309,22 @@ def test_commit_authority_observation_is_read_only_and_not_execution_permission(
     conflict = own.make_commit_request(key, **dict(args, payload_digest="5"*64))
     assert own.observe_remote_commit(authority.path, conflict, owner_key=pub) == {
         "status": "conflict", "current_owner": False}
+    assert db.read_bytes() == before
+    authority_key = public_hex(signer)
+    with pytest.raises(ValueError, match="not observed"):
+        own.prepare_commit_receipt(authority.path, conflict, owner_key=pub,
+                                   authority_key=authority_key)
+    approval = own.prepare_commit_receipt(authority.path, raw, owner_key=pub,
+                                         authority_key=authority_key)
+    with pytest.raises(ValueError, match="signing key mismatch"):
+        own.issue_commit_receipt(authority.path, raw, owner_key=pub,
+                                 authority_key=authority_key, key=new_key(), approved_digest=approval)
+    receipt = own.issue_commit_receipt(authority.path, raw, owner_key=pub,
+                                       authority_key=authority_key, key=signer, approved_digest=approval)
+    assert own.verify_commit_receipt(receipt, raw, owner_key=pub,
+                                     authority_key=authority_key)["status"] == "recorded"
+    with pytest.raises(ValueError, match="exact request"):
+        own.verify_commit_receipt(receipt, conflict, owner_key=pub, authority_key=authority_key)
     assert db.read_bytes() == before
 
 

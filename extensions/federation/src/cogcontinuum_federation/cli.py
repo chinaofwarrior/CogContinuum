@@ -18,7 +18,8 @@ from time import sleep
 from .identity import hex_value, load_private
 from .ledger import FederationLedger
 from .ownership import (CommitmentCoordinator, _verify_commit_request, admit_remote_commit,
-                        observe_remote_commit, prepare_remote_commit, submit_remote_commit)
+                        observe_remote_commit, prepare_remote_commit, submit_remote_commit,
+                        prepare_commit_receipt, issue_commit_receipt, verify_commit_receipt)
 from .protocol import canonical, decode, digest
 from .transport import (
     CLOSURE_SCHEMA, _OwnerBusy, _local_owner, _offer, _output, _read_private, certificate_digest, client_tls, prepare_receive, prepare_send, receive_once,
@@ -99,6 +100,20 @@ def parser():
             cmd.add_argument("--" + arg, required=True)
         cmd.add_argument("--timeout", type=int, choices=range(1, 121), default=30)
         if name == "commit-reconcile":
+            cmd.add_argument("--approved-digest", required=True)
+    for name in ("commit-receipt-review", "commit-receipt-export"):
+        cmd = commands.add_parser(name, help="Local historical record attestation; no network")
+        for arg in ("authority", "request", "owner-key", "authority-key", "output"):
+            cmd.add_argument("--" + arg, required=True)
+        if name == "commit-receipt-export":
+            cmd.add_argument("--signing-key", required=True)
+            cmd.add_argument("--approved-digest", required=True)
+    for name in ("writer-reconcile-review", "writer-reconcile"):
+        cmd = commands.add_parser(name, help="Resolve a claimed writer job from an authenticated record receipt")
+        for arg in ("inbox", "job", "receipt", "authority-key", "ca", "cert", "key"):
+            cmd.add_argument("--" + arg, required=True)
+        cmd.add_argument("--timeout", type=int, choices=range(1, 121), default=30)
+        if name == "writer-reconcile":
             cmd.add_argument("--approved-digest", required=True)
     supervisor_status = commands.add_parser("supervisor-status", help="Private local intake history observation; no network")
     supervisor_status.add_argument("--inbox", required=True)
@@ -470,6 +485,13 @@ def _terminal_status(value, job):
         hex_value(value["request_sha256"])
         hex_value(value["approval"])
         return "reconciled_recorded"
+    if (type(value) is dict
+            and set(value) == {"job", "status", "request_sha256", "receipt_sha256",
+                               "authority_key", "approval"}
+            and value["job"] == job and value["status"] == "reconciled_receipt"):
+        for field in ("request_sha256", "receipt_sha256", "authority_key", "approval"):
+            hex_value(value[field])
+        return "reconciled_receipt"
     raise ValueError("Invalid intake result")
 
 
@@ -581,23 +603,24 @@ def _supervisor_history(inbox):
     for job in claims:
         if decode(_read_private(inbox / (job + _CLAIM), 1024)) != {"job": job}:
             raise ValueError("Invalid intake claim")
-    terminal = {"completed": set(), "retired": set(), "reconciled_recorded": set()}
+    terminal = {"completed": set(), "retired": set(), "reconciled_recorded": set(),
+                "reconciled_receipt": set()}
     for job in results:
         value = decode(_read_private(inbox / (job + _RESULT), 1024))
         terminal[_terminal_status(value, job)].add(job)
     return (jobs - claims, claims - results, terminal["completed"], terminal["retired"],
-            terminal["reconciled_recorded"], entries)
+            terminal["reconciled_recorded"], terminal["reconciled_receipt"], entries)
 
 
 def _supervisor_jobs(inbox):
-    pending, uncertain, _, _, _, _ = _supervisor_history(inbox)
+    pending, uncertain, _, _, _, _, _ = _supervisor_history(inbox)
     return pending, uncertain
 
 
 def _supervisor_status(args):
     """Observe existing local history without creating or changing any marker."""
     inbox = _supervisor_inbox(args.inbox)
-    pending, unresolved, completed, retired, reconciled, entries = _supervisor_history(inbox)
+    pending, unresolved, completed, retired, reconciled, receipts, entries = _supervisor_history(inbox)
     try:
         with _local_owner(inbox / ".supervisor.lock", probe=True):
             ownership = "unheld_at_probe"
@@ -609,7 +632,8 @@ def _supervisor_status(args):
     # transaction or a liveness assertion. An unresolved claim can be active.
     return {"status": "local_snapshot", "pending": len(pending),
             "unresolved_claims": len(unresolved), "completed": len(completed),
-            "retired": len(retired), "reconciled_recorded": len(reconciled), "ownership": ownership,
+            "retired": len(retired), "reconciled_recorded": len(reconciled),
+            "reconciled_receipt": len(receipts), "ownership": ownership,
             "entries": entries, "entry_limit": _SUPERVISOR_ENTRY_LIMIT,
             "history_scope": "active_directory"}
 
@@ -618,7 +642,7 @@ def _supervisor_retire(args):
     inbox = _supervisor_inbox(args.inbox)
     job = hex_value(args.job)
     with _local_owner(inbox / ".supervisor.lock"):
-        _, uncertain, _, _, _, entries = _supervisor_history(inbox)
+        _, uncertain, _, _, _, _, entries = _supervisor_history(inbox)
         if job not in uncertain:
             raise ValueError("Uncertain claimed job required")
         approval = digest(["cogcontinuum/supervisor-retire/1", str(inbox), job])
@@ -708,7 +732,7 @@ def _reconcile_authority_claim(args):
     inbox = _supervisor_inbox(args.inbox)
     job = hex_value(args.job)
     with _local_owner(inbox / ".supervisor.lock"):
-        _, uncertain, _, _, _, entries = _supervisor_history(inbox)
+        _, uncertain, _, _, _, _, entries = _supervisor_history(inbox)
         if job not in uncertain:
             raise ValueError("Uncertain claimed job required")
         envelope = _job_envelope(_read_private(inbox / (job + _JOB), 8192))
@@ -736,6 +760,57 @@ def _reconcile_authority_claim(args):
             "approval": approval, "current_owner": observation["current_owner"],
         })
         return {"status": "reconciled_recorded"}
+
+
+def _commit_receipt(args):
+    raw = _read_private(Path(args.request), 4096)
+    output = _output(args.output)
+    review = prepare_commit_receipt(args.authority, raw, owner_key=args.owner_key,
+                                    authority_key=args.authority_key)
+    approval = digest(["cogcontinuum/commit-receipt-export/1", review, str(output)])
+    if args.command.endswith("review"):
+        return {"status": "review_only", "approval": approval}
+    if not hmac.compare_digest(hex_value(args.approved_digest), approval):
+        raise ValueError("Independent receipt export approval required")
+    key = load_private(_read_private(Path(args.signing_key), 32))
+    receipt = issue_commit_receipt(args.authority, raw, owner_key=args.owner_key,
+                                   authority_key=args.authority_key, key=key,
+                                   approved_digest=review)
+    from memory_server.passport_cli import _write_new
+    _write_new(output, receipt)
+    return {"status": "receipt_file_published"}
+
+
+def _reconcile_writer_claim(args):
+    """Resolve only a local claimed job; no authority mutation or network replay."""
+    inbox = _supervisor_inbox(args.inbox)
+    job = hex_value(args.job)
+    with _local_owner(inbox / ".supervisor.lock"):
+        _, uncertain, _, _, _, _, entries = _supervisor_history(inbox)
+        if job not in uncertain:
+            raise ValueError("Uncertain claimed writer job required")
+        envelope = _job_envelope(_read_private(inbox / (job + _JOB), 8192))
+        work = argparse.Namespace(**vars(args))
+        work.manifest = envelope["manifest"]
+        manifest, raw, _, original = _commit_worklist(work)
+        if not hmac.compare_digest(original, job):
+            raise ValueError("Claim does not match original writer worklist")
+        receipt = _read_private(Path(args.receipt), 4096)
+        verified = verify_commit_receipt(receipt, raw, owner_key=manifest["owner_key"],
+                                         authority_key=args.authority_key)
+        marker = {"job": job, "status": "reconciled_receipt",
+                  "request_sha256": verified["request_sha256"],
+                  "receipt_sha256": hashlib.sha256(receipt).hexdigest(),
+                  "authority_key": verified["authority_key"]}
+        approval = digest(["cogcontinuum/writer-reconcile/1", str(inbox), marker])
+        if args.command.endswith("review"):
+            return {"status": "review_only", "approval": approval}
+        if not hmac.compare_digest(hex_value(args.approved_digest), approval):
+            raise ValueError("Independent writer reconciliation approval required")
+        if entries >= _SUPERVISOR_ENTRY_LIMIT:
+            raise _SupervisorCapacity("No space in history for reconciliation marker")
+        _supervisor_publish(inbox, inbox / (job + _RESULT), dict(marker, approval=approval))
+        return {"status": "reconciled_receipt"}
 
 
 def _run_authority_worklist(args, stop_requested):
@@ -772,7 +847,7 @@ def _supervise(args, stop_requested):
     with _local_owner(inbox / ".supervisor.lock"):
         _emit({"status": "supervising_private_inbox"})
         while not stop_requested():
-            pending, uncertain, _, _, _, entries = _supervisor_history(inbox)
+            pending, uncertain, _, _, _, _, entries = _supervisor_history(inbox)
             if uncertain:
                 return 1, {"status": "blocked", "completed": completed}
             if not pending:
@@ -819,6 +894,12 @@ def main(argv=None):
         if args.command == "commit-authority-status":
             _emit(observe_remote_commit(args.authority, _read_private(Path(args.request), 4096),
                                         owner_key=args.owner_key))
+            return 0
+        if args.command.startswith("commit-receipt"):
+            _emit(_commit_receipt(args))
+            return 0
+        if args.command.startswith("writer-reconcile"):
+            _emit(_reconcile_writer_claim(args))
             return 0
         if args.command.startswith("commit-reconcile"):
             _emit(_reconcile_authority_claim(args))
