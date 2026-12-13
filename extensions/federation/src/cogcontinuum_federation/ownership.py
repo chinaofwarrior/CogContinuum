@@ -33,6 +33,11 @@ class CommitmentCoordinator:
                 domain TEXT NOT NULL REFERENCES ownership(domain),
                 action_id TEXT NOT NULL, owner TEXT NOT NULL, epoch INTEGER NOT NULL,
                 payload_digest TEXT NOT NULL, PRIMARY KEY(domain,action_id))""")
+            c.execute("""CREATE TABLE IF NOT EXISTS remote_commit_grants (
+                domain TEXT NOT NULL REFERENCES ownership(domain),
+                owner TEXT NOT NULL, epoch INTEGER NOT NULL, client_cert TEXT NOT NULL,
+                revoked INTEGER NOT NULL DEFAULT 0 CHECK(revoked IN (0,1)),
+                PRIMARY KEY(domain,owner,epoch,client_cert))""")
 
     @classmethod
     def open_existing(cls, path):
@@ -72,11 +77,42 @@ class CommitmentCoordinator:
                       (successor, epoch, domain))
         return epoch
 
+    def authorize_remote(self, domain, *, owner_key, epoch, client_cert):
+        """Trusted local operator only: grant a pinned writer for this exact epoch."""
+        owner, client_cert = subject_id(owner_key), hex_value(client_cert)
+        with _transaction(self.path) as c:
+            self._current(c, domain, owner, epoch)
+            if c.execute("SELECT 1 FROM remote_commit_grants WHERE domain=? AND owner=? AND epoch=? AND client_cert=?",
+                         (domain, owner, epoch, client_cert)).fetchone():
+                raise ValueError("Remote commitment grant already exists; revoked grants cannot reopen")
+            c.execute("INSERT INTO remote_commit_grants VALUES (?,?,?,?,0)",
+                      (domain, owner, epoch, client_cert))
+
+    def revoke_remote(self, domain, *, owner_key, epoch, client_cert):
+        """Trusted local operator only: permanently close the exact remote grant."""
+        owner, client_cert = subject_id(owner_key), hex_value(client_cert)
+        with _transaction(self.path) as c:
+            self._current(c, domain, owner, epoch)
+            if c.execute("UPDATE remote_commit_grants SET revoked=1 WHERE domain=? AND owner=? AND epoch=? AND client_cert=?",
+                         (domain, owner, epoch, client_cert)).rowcount != 1:
+                raise ValueError("Unknown remote commitment grant")
+
     def commit(self, domain, *, owner, epoch, action_id, payload_digest):
-        """Record one commitment, not proof of an external action or its outcome."""
+        """Trusted local commitment; not proof of an external action or outcome."""
+        return self._commit(domain, owner=owner, epoch=epoch, action_id=action_id,
+                            payload_digest=payload_digest, client_cert=None)
+
+    def _commit(self, domain, *, owner, epoch, action_id, payload_digest, client_cert):
         action_id, payload_digest = hex_value(action_id), hex_value(payload_digest)
         with _transaction(self.path) as c:
             self._current(c, domain, owner, epoch)
+            if client_cert is not None:
+                # Same write transaction as fencing, deduplication and insertion.
+                # Missing legacy grant schema also fails closed (no migration here).
+                grant = c.execute("SELECT revoked FROM remote_commit_grants WHERE domain=? AND owner=? AND epoch=? AND client_cert=?",
+                                  (domain, owner, epoch, hex_value(client_cert))).fetchone()
+                if grant is None or grant["revoked"]:
+                    raise ValueError("Remote commitment grant missing or revoked")
             row = c.execute("SELECT * FROM commitments WHERE domain=? AND action_id=?",
                             (domain, action_id)).fetchone()
             if row is not None:
@@ -203,8 +239,9 @@ def admit_remote_commit(listener, coordinator, raw, *, owner_key, context,
             _remaining(deadline)
             # The same transaction as local commits checks the live owner and
             # epoch, including after a handoff while the connection was open.
-            status = coordinator.commit(p["domain"], owner=p["owner"], epoch=p["epoch"],
-                                        action_id=p["action_id"], payload_digest=p["payload_digest"])
+            status = coordinator._commit(p["domain"], owner=p["owner"], epoch=p["epoch"],
+                                         action_id=p["action_id"], payload_digest=p["payload_digest"],
+                                         client_cert=p["client_cert"])
             _write(tls, _COMMIT_ACK + hashlib.sha256(raw).digest()
                    + (b"C" if status == "committed" else b"D"), deadline)
     return status
