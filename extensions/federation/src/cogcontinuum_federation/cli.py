@@ -177,7 +177,7 @@ def _revocation(args):
     import stat
     if not stat.S_ISREG(Path(args.ledger).lstat().st_mode):
         raise ValueError("Existing regular ledger required")
-    ledger = FederationLedger(args.ledger, args.local_public_key)
+    ledger = FederationLedger(args.ledger, args.local_public_key, create=False)
     if args.command.startswith("revocation-export"):
         output = _output(args.output)
         review = ledger.prepare_revocation_export(args.channel)
@@ -215,7 +215,7 @@ def _recovery(args):
         return {"status": "review_only", "offer": offer, "observation": observed,
                 "max_attempts": args.max_attempts,
                 "approval": prepare_recovery(offer, args.max_attempts)}
-    ledger = FederationLedger(args.ledger, args.local_public_key)
+    ledger = FederationLedger(args.ledger, args.local_public_key, create=False)
     if args.command == "recovery-stop":
         return ledger.stop_recovery(offer)
     return ledger.create_recovery(offer, max_attempts=args.max_attempts,
@@ -297,7 +297,7 @@ def _run_recovery_worklist(args, stop_requested=lambda: False):
     if any(item["offer"]["client_cert"] != pin for item in items):
         raise ValueError("Worklist client certificate differs from reviewed offer")
     context = client_tls(ca_file=paths["ca"], cert_file=paths["cert"], key_file=paths["key"])
-    ledger = FederationLedger(paths["ledger"], args.local_public_key)
+    ledger = FederationLedger(paths["ledger"], args.local_public_key, create=False)
     result = {"status": "completed", "acknowledged": 0, "already_acknowledged": 0}
     for index, item in enumerate(items, 1):
         if stop_requested():
@@ -977,7 +977,7 @@ def main(argv=None):
                 raise ValueError("Transfer source does not match offer schema")
             if not Path(args.ledger).is_file():
                 raise ValueError("Existing source ledger required")
-            ledger = FederationLedger(args.ledger, args.local_public_key)
+            ledger = FederationLedger(args.ledger, args.local_public_key, create=False)
             notice = _read_private(Path(args.notice), 2048) if args.notice is not None else None
             result = send_once(ledger, offer, outbound_approval=args.outbound_approval,
                                notice=notice, context=client_tls(**material),

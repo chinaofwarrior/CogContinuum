@@ -1222,6 +1222,18 @@ reconcile with the operator; do not initialize a fresh authority in response
 to a missing file. This is not protection against replacing or rolling back
 an existing authority database.
 
+Federation membership, Passport event and transport recovery operations
+likewise require the existing node ledger and check its local subject
+inside each transaction. Operational CLI reopen paths use
+`FederationLedger(..., create=False)`: an absent file cannot be
+provisioned, even if it disappears after the private-file check, and a
+different subject is rejected before schema changes. A trusted operator
+may still explicitly provision or migrate a ledger through the existing
+constructor; the existing-only constructor allows migrations of a
+matching ledger. Preserve original volumes and reconcile before restoring.
+This is not detection of rollback or replacement by a copy with the same
+subject, or protection against a hostile local filesystem.
+
 Physical multi-host deployment and ongoing public federation are not asserted.
 Sustained sessions, quotas, monitoring, independent identity verification,
 automated revocation delivery and confirmation, partition/failover evaluation and external-effect fencing

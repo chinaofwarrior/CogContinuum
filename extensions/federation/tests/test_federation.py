@@ -305,6 +305,59 @@ def test_authority_operations_never_recreate_missing_database(
                             payload_digest="2"*64) == "committed"
 
 
+@pytest.mark.parametrize("reopen", [False, True])
+def test_operational_ledger_never_recreates_missing_file(nodes, tmp_path, monkeypatch, reopen):
+    from cogcontinuum_federation import ledger
+
+    ka, _, a, _, _, _, _, _, _, channel = nodes
+    path = Path(a.path)
+    backup = tmp_path / "preserved-ledger.db"
+    original = path.read_bytes()
+    check = ledger._private_database_file
+
+    def disappear(path_arg, *, create=True):
+        check(path_arg, create=create)
+        assert not create
+        path.rename(backup)
+
+    with monkeypatch.context() as m:
+        m.setattr(ledger, "_private_database_file", disappear)
+        with pytest.raises(sqlite3.OperationalError):
+            if reopen:
+                FederationLedger(path, public_hex(ka), create=False)
+            else:
+                a.revoke(channel)
+    assert not path.exists()
+    with pytest.raises(FileNotFoundError):
+        FederationLedger(path, public_hex(ka), create=False)
+    with pytest.raises((FileNotFoundError, sqlite3.OperationalError)):
+        a.revoke(channel)
+    assert not path.exists()
+    assert backup.read_bytes() == original
+    backup.rename(path)
+    reopened = FederationLedger(path, public_hex(ka), create=False)
+    reopened.revoke(channel)
+
+
+def test_operational_ledger_rechecks_local_subject(nodes, tmp_path):
+    ka, kb, a, b, _, _, _, _, _, channel = nodes
+    path = Path(a.path)
+    backup = tmp_path / "preserved-ledger.db"
+    path.rename(backup)
+    foreign = Path(b.path).read_bytes()
+    path.write_bytes(foreign)
+    path.chmod(0o600)
+    with pytest.raises(ValueError, match="identity mismatch"):
+        a.revoke(channel)
+    with pytest.raises(ValueError, match="identity mismatch"):
+        FederationLedger(path, public_hex(ka), create=False)
+    assert path.read_bytes() == foreign
+    assert FederationLedger(path, public_hex(kb), create=False).subject == b.subject
+    path.unlink()
+    backup.rename(path)
+    a.revoke(channel)
+
+
 def test_authorized_export_rechecks_scope_and_approved_revision(nodes, tmp_path):
     ka, kb, a, b, sa, sb, p, q, _, channel = nodes
     foreign = sa.db.create_project("foreign-source")["id"]

@@ -141,11 +141,13 @@ class FederationLedger:
     Methods are for an authorized local host, not untrusted clients or models.
     This database contains disclosed Passport bodies; never publish it.
     """
-    def __init__(self, path, local_public_key):
-        self.path = str(Path(path).resolve())
+    def __init__(self, path, local_public_key, *, create=True):
+        self.path = str(Path(path).resolve(strict=not create))
         self.subject = subject_id(local_public_key)
         self._local_public_key = local_public_key
-        with _transaction(self.path) as c:
+        with _transaction(self.path, create=create) as c:
+            if not create:
+                self._require_local_subject(c)
             c.execute("CREATE TABLE IF NOT EXISTS node (id INTEGER PRIMARY KEY CHECK(id=1), subject TEXT NOT NULL)")
             c.execute("INSERT OR IGNORE INTO node VALUES (1,?)", (self.subject,))
             if c.execute("SELECT subject FROM node WHERE id=1").fetchone()[0] != self.subject:
@@ -199,6 +201,18 @@ class FederationLedger:
             c.execute("""CREATE TABLE IF NOT EXISTS remote_revocations (
                 channel TEXT PRIMARY KEY REFERENCES grants(channel),
                 wire BLOB NOT NULL, approval TEXT NOT NULL)""")
+
+    def _require_local_subject(self, c):
+        row = c.execute("SELECT subject FROM node WHERE id=1").fetchone()
+        if row is None or row[0] != self.subject:
+            raise ValueError("Federation ledger identity mismatch")
+
+    @contextmanager
+    def _existing_transaction(self):
+        """Never provision a replacement ledger or operate on a different subject."""
+        with _transaction(self.path, create=False) as c:
+            self._require_local_subject(c)
+            yield c
 
     @staticmethod
     def local_status(path, local_public_key):
@@ -343,7 +357,7 @@ class FederationLedger:
         direction = _direction(direction)
         if peer == self.subject:
             raise ValueError("Self membership is not supported")
-        with _transaction(self.path) as c:
+        with self._existing_transaction() as c:
             if c.execute("SELECT 1 FROM grants WHERE channel=?", (channel,)).fetchone():
                 raise ValueError("Channel already provisioned; never reuse or reopen")
             core_path = _core_path(store, self.path)
@@ -360,7 +374,7 @@ class FederationLedger:
     def revoke(self, channel):
         """Local revocation is durable; cannot recall already released bytes."""
         channel = hex_value(channel)
-        with _transaction(self.path) as c:
+        with self._existing_transaction() as c:
             if c.execute("UPDATE grants SET revoked=1 WHERE channel=?", (channel,)).rowcount != 1:
                 raise ValueError("Unknown channel")
 
@@ -380,13 +394,13 @@ class FederationLedger:
 
     def prepare_revocation_export(self, channel):
         """Review a minimal terminal notice for an already closed channel."""
-        with _transaction(self.path) as c:
+        with self._existing_transaction() as c:
             p, approval = self._revocation_export(c, channel)
             return {"payload": p, "approval": approval}
 
     def export_revocation(self, key, channel, *, approved_digest):
         """Sign a reviewed notice; never send automatically or reopen a grant."""
-        with _transaction(self.path) as c:
+        with self._existing_transaction() as c:
             p, approval = self._revocation_export(c, channel)
             if hex_value(approved_digest) != approval:
                 raise ValueError("Unapproved revocation export")
@@ -401,7 +415,7 @@ class FederationLedger:
 
     def validate_outbound_revocation(self, raw):
         """Recheck an existing signed closure against the closed local grant."""
-        with _transaction(self.path) as c:
+        with self._existing_transaction() as c:
             return self._check_outbound_revocation(c, raw)
 
     def _record_revocation_transport_ack(self, raw, *, offer_digest):
@@ -409,7 +423,7 @@ class FederationLedger:
         import hashlib
         offer_digest = hex_value(offer_digest)
         wire_digest = hashlib.sha256(raw).hexdigest()
-        with _transaction(self.path) as c:
+        with self._existing_transaction() as c:
             channel = self._check_outbound_revocation(c, raw)
             prior = c.execute(
                 "SELECT wire_digest FROM revocation_transport_acks WHERE channel=? AND offer_digest=?",
@@ -430,7 +444,7 @@ class FederationLedger:
 
     def prepare_remote_revocation(self, raw):
         """Authenticate a peer's terminal notice; review local scope separately."""
-        with _transaction(self.path) as c:
+        with self._existing_transaction() as c:
             g, env, approval = self._remote_revocation(c, raw)
             return {"notice": env, "project": g["project"], "local_database": g["core_path"],
                     "already_revoked": bool(g["revoked"]), "approval": approval}
@@ -441,7 +455,7 @@ class FederationLedger:
         A duplicate may be checked after closure. No Core or event history is
         altered; the existing active-grant gate rejects subsequent operations.
         """
-        with _transaction(self.path) as c:
+        with self._existing_transaction() as c:
             g, env, approval = self._remote_revocation(c, raw)
             if hex_value(approved_digest) != approval:
                 raise ValueError("Unapproved remote revocation")
@@ -489,7 +503,7 @@ class FederationLedger:
 
     def prepare_send(self, store, channel, *, asset_ids, **selection):
         """Review an exact scoped core export, recipient and causal head."""
-        with _transaction(self.path) as c:
+        with self._existing_transaction() as c:
             g, p, identity = self._outbound(c, store, channel,
                                             {"asset_ids": asset_ids, **selection})
             return {"project": g["project"], "local_database": g["core_path"],
@@ -500,7 +514,7 @@ class FederationLedger:
         """Re-export exact selection; sign only the independently approved snapshot."""
         if subject_id(public_hex(key)) != self.subject:
             raise ValueError("Local signing key mismatch")
-        with _transaction(self.path) as c:
+        with self._existing_transaction() as c:
             g, p, identity = self._outbound(c, store, channel,
                                             {"asset_ids": asset_ids, **selection})
             approval = self._approval("send", g, identity)
@@ -514,7 +528,7 @@ class FederationLedger:
     def read_outbound(self, channel, event_id, *, approved_digest):
         """Explicitly recover the exact durable outbox; never resend automatically."""
         event_id = hex_value(event_id)
-        with _transaction(self.path) as c:
+        with self._existing_transaction() as c:
             g = self._grant(c, channel, "send")
             row = c.execute("SELECT * FROM events WHERE channel=? AND event_id=?",
                             (channel, event_id)).fetchone()
@@ -548,7 +562,7 @@ class FederationLedger:
             raise ValueError("Recovery origin mismatch")
         channel, event_id, commitment = offer["channel"], offer["event_id"], prepare_send(offer)
         closure = offer["schema"] == CLOSURE_SCHEMA
-        with _transaction(self.path) as c:
+        with self._existing_transaction() as c:
             g = c.execute("SELECT peer,direction,revoked FROM grants WHERE channel=?", (channel,)).fetchone()
             if (g is None or g["peer"] != offer["recipient"]
                     or (closure and not g["revoked"])
@@ -576,7 +590,7 @@ class FederationLedger:
         offer = _offer(offer)
         if subject_id(offer["origin_key"]) != self.subject:
             raise ValueError("Recovery origin mismatch")
-        with _transaction(self.path) as c:
+        with self._existing_transaction() as c:
             changed = c.execute("UPDATE transport_recovery SET stopped=1 WHERE channel=? AND offer_digest=?",
                                 (offer["channel"], prepare_send(offer))).rowcount
             if changed != 1:
@@ -615,7 +629,7 @@ class FederationLedger:
         """Durably mark an exact offer before network I/O; no retry authority."""
         event_id, offer_digest = hex_value(event_id), hex_value(offer_digest)
         kind = "closure" if closure else "passport"
-        with _transaction(self.path) as c:
+        with self._existing_transaction() as c:
             if closure:
                 if self._check_outbound_revocation(c, raw) != channel:
                     raise ValueError("Closure intent scope mismatch")
@@ -656,7 +670,7 @@ class FederationLedger:
         a remotely verifiable receipt or a public assertion API.
         """
         event_id, offer_digest = hex_value(event_id), hex_value(offer_digest)
-        with _transaction(self.path) as c:
+        with self._existing_transaction() as c:
             row = c.execute(
                 "SELECT e.wire FROM events e JOIN grants g ON e.channel=g.channel "
                 "WHERE e.channel=? AND e.event_id=? AND g.direction='send'",
@@ -680,14 +694,14 @@ class FederationLedger:
 
     def prepare_receive(self, raw):
         """Authenticate the origin; return exact local import scope for review."""
-        with _transaction(self.path) as c:
+        with self._existing_transaction() as c:
             g, env = self._incoming(c, raw)
             return {"project": g["project"], "local_database": g["core_path"], "event": env,
                     "approval": self._approval("receive", g, env["event_id"])}
 
     def receive(self, raw, *, approved_digest):
         """Journal a reviewed event. Reject gaps and forks; never last-write-wins."""
-        with _transaction(self.path) as c:
+        with self._existing_transaction() as c:
             g, env = self._incoming(c, raw)
             p, identity = env["payload"], env["event_id"]
             approval = self._approval("receive", g, identity)
@@ -731,7 +745,7 @@ class FederationLedger:
         return g, row, p
 
     def prepare_apply(self, store, channel, event_id):
-        with _transaction(self.path) as c:
+        with self._existing_transaction() as c:
             g, row, p = self._pending(c, channel, event_id)
             self._require_store(store, g)
             return {"project": g["project"], "local_database": g["core_path"], "bundle": p["bundle"],
@@ -748,7 +762,7 @@ class FederationLedger:
         """
         from memory_server.cognitive_continuity import preview_passport_import
 
-        with _transaction(self.path) as c:
+        with self._existing_transaction() as c:
             g, row, p = self._pending(c, channel, event_id)
             self._require_store(store, g)
             if hex_value(approved_digest) != self._approval("preview_apply", g, event_id):
@@ -782,7 +796,7 @@ class FederationLedger:
 
     def prepare_decline(self, store, channel, event_id, *, approved_preview_digest):
         """Review a verified revision conflict; no state change or new authority."""
-        with _transaction(self.path) as c:
+        with self._existing_transaction() as c:
             g, row, p = self._pending(c, channel, event_id)
             self._require_store(store, g)
             if hex_value(approved_preview_digest) != self._approval("preview_apply", g, event_id):
@@ -791,7 +805,7 @@ class FederationLedger:
 
     def decline(self, store, channel, event_id, *, approved_digest):
         """Persist an independently approved refusal, never admit its cognition."""
-        with _transaction(self.path) as c:
+        with self._existing_transaction() as c:
             g, row, p = self._pending(c, channel, event_id)
             self._require_store(store, g)
             review = self._decline_review(store, g, row, p)
@@ -819,7 +833,7 @@ class FederationLedger:
                 raise ValueError("Event already declined")
             return g, row, p
 
-        with _transaction(self.path) as c:
+        with self._existing_transaction() as c:
             g, row, p = checked(c)
             if row["applied"]:
                 return {"event_id": event_id, "status": "already_applied"}
@@ -827,7 +841,7 @@ class FederationLedger:
             c.execute("UPDATE events SET apply_attempts=? WHERE event_id=?", (attempt, event_id))
 
         conflict = None
-        with _transaction(self.path) as c:
+        with self._existing_transaction() as c:
             g, row, p = checked(c)
             if row["applied"]:
                 return {"event_id": event_id, "status": "already_applied"}
