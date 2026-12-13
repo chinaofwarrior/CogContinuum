@@ -2239,3 +2239,134 @@ def test_commit_authority_observation_is_read_only_and_not_execution_permission(
     assert own.observe_remote_commit(authority.path, conflict, owner_key=pub) == {
         "status": "conflict", "current_owner": False}
     assert db.read_bytes() == before
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Private POSIX durable intake")
+@pytest.mark.parametrize("handoff_during_second", [False, True])
+def test_supervised_authority_admits_multiple_exact_jobs(
+        tls_material, tmp_path, handoff_during_second):
+    import signal
+    from pathlib import Path
+    from cogcontinuum_federation import cli, ownership as own
+    from cogcontinuum_federation.identity import subject_id
+    from cogcontinuum_federation.protocol import canonical
+
+    client, _, client_cert, server_cert = tls_material
+    key = new_key()
+    pub = public_hex(key)
+    authority = own.CommitmentCoordinator(tmp_path / "authority.db")
+    authority.initialize("task", subject_id(pub))
+    db = Path(authority.path)
+    inbox = tmp_path / "authority-inbox"
+    inbox.mkdir(mode=0o700)
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        host, port = reservation.getsockname()
+    common = ["--inbox", str(inbox), "--authority", authority.path,
+              "--ca", str(tmp_path / "ca.pem"),
+              "--cert", str(tmp_path / "synthetic-server.pem"),
+              "--key", str(tmp_path / "synthetic-server.key"), "--timeout", "10"]
+    cmd = [sys.executable, "-m", "cogcontinuum_federation.cli",
+           "supervise-commit-authority", *common]
+
+    def private_file(path, data):
+        path.write_bytes(data)
+        path.chmod(0o600)
+
+    def prepare_job(index):
+        raw = own.make_commit_request(key, domain="task", epoch=1,
+                                      action_id=str(index)*64, payload_digest="a"*64,
+                                      host=host, port=port, server_cert=server_cert,
+                                      client_cert=client_cert)
+        request = tmp_path / (str(index) + ".commit-request.local.json")
+        manifest = tmp_path / (str(index) + ".commit-work.local.json")
+        private_file(request, raw)
+        private_file(manifest, canonical({
+            "schema": "cogcontinuum/federation/commit-admission-worklist/1",
+            "request": str(request), "owner_key": pub,
+            "admit_approval": own.prepare_remote_commit(
+                raw, owner_key=pub, coordinator=authority),
+        }))
+        review_args = ["commit-admit-review", *common, "--manifest", str(manifest)]
+        before = db.read_bytes()
+        missing = tmp_path / "missing.db"
+        bad = list(review_args)
+        bad[bad.index("--authority") + 1] = str(missing)
+        assert _cli(*bad, check=False).returncode == 1
+        assert not missing.exists()
+        wrong_pin = list(review_args)
+        wrong_pin[wrong_pin.index("--cert") + 1] = str(tmp_path / "synthetic-client.pem")
+        assert _cli(*wrong_pin, check=False).returncode == 1
+        approval = json.loads(_cli(*review_args).stdout)["approval"]
+        assert db.read_bytes() == before
+        return raw, manifest, approval
+
+    first = prepare_job(1)
+    second = prepare_job(2)
+    assert not list(inbox.iterdir())
+
+    def publish(job):
+        raw, manifest, approval = job
+        cli._supervisor_publish(inbox, inbox / (approval + cli._JOB), {
+            "schema": "cogcontinuum/federation/supervisor-job/1",
+            "manifest": str(manifest),
+        })
+        return raw, inbox / (approval + cli._CLAIM), inbox / (approval + cli._RESULT)
+
+    child = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        def next_event():
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                try:
+                    return json.loads(executor.submit(child.stdout.readline).result(timeout=12))
+                except BaseException:
+                    child.kill()
+                    raise
+
+        assert next_event()["status"] == "supervising_private_inbox"
+        raw, claim, result = publish(first)
+        assert next_event()["status"] == "listening_for_approved_commitment"
+        assert claim.is_file() and not result.exists()
+        assert own.submit_remote_commit(
+            raw, owner_key=pub, context=client,
+            approved_digest=own.prepare_remote_commit(raw, owner_key=pub),
+            timeout=5) == "committed"
+        assert next_event() == {"status": "job_completed", "completed": 1}
+        assert json.loads(result.read_bytes())["status"] == "completed"
+
+        raw, claim, result = publish(second)
+        assert next_event()["status"] == "listening_for_approved_commitment"
+        assert claim.is_file() and not result.exists()
+        if handoff_during_second:
+            authority.handoff("task", expected_owner=subject_id(pub), expected_epoch=1,
+                              successor=subject_id(public_hex(new_key())))
+            with pytest.raises((ValueError, OSError)):
+                own.submit_remote_commit(
+                    raw, owner_key=pub, context=client,
+                    approved_digest=own.prepare_remote_commit(raw, owner_key=pub), timeout=5)
+            out, err = child.communicate(timeout=12)
+            assert child.returncode == 1 and not err
+            assert json.loads(out.splitlines()[-1]) == {"status": "blocked", "completed": 1}
+            assert not result.exists()
+            assert own.observe_remote_commit(authority.path, raw, owner_key=pub) == {
+                "status": "not_observed", "current_owner": False}
+            restarted = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+            assert restarted.returncode == 1
+            assert json.loads(restarted.stdout.splitlines()[-1]) == {"status": "blocked", "completed": 0}
+        else:
+            assert own.submit_remote_commit(
+                raw, owner_key=pub, context=client,
+                approved_digest=own.prepare_remote_commit(raw, owner_key=pub),
+                timeout=5) == "committed"
+            assert next_event() == {"status": "job_completed", "completed": 2}
+            assert json.loads(result.read_bytes())["status"] == "completed"
+            child.send_signal(signal.SIGTERM)
+            out, err = child.communicate(timeout=12)
+            assert child.returncode == 2 and not err
+            assert json.loads(out.splitlines()[-1]) == {"status": "stopped", "completed": 2}
+            assert own.observe_remote_commit(authority.path, raw, owner_key=pub) == {
+                "status": "recorded", "current_owner": True}
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.communicate(timeout=10)
