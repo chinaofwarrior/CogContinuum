@@ -1024,6 +1024,45 @@ do not enforce the new remote grant gate. Do not copy the authority or
 restore an old snapshot to bypass revocation. No hostile rollback
 protection or cross-host consensus is provided.
 
+### Reconcile an uncertain authority intake without network replay
+
+If an authority supervisor stops after claiming a job, an operator may
+reconcile that exact local claim when the sole authority database already
+contains the same domain, action ID and payload digest. Stop the supervisor;
+use its original inbox, authority, TLS file paths and timeout. The original
+worklist and signed request must remain available and unchanged.
+
+```sh
+python -m cogcontinuum_federation.cli commit-reconcile-review \
+  --inbox /private/authority-inbox --job JOB_APPROVAL_DIGEST \
+  --authority /private/authority.db --ca /private/ca.pem \
+  --cert /private/authority.pem --key /private/authority.key --timeout 30
+```
+
+After independently reviewing the exact observation, repeat with
+`commit-reconcile` and `--approved-digest REVIEW_DIGEST`. The operation
+takes the existing local owner lock, verifies the original approved
+worklist and re-observes the same canonical authority before atomically
+publishing a terminal marker. Missing or conflicting records, changed
+review data, or insufficient capacity leave the claim unresolved. It
+does not connect to the network, submit a commitment, change membership,
+or mutate the authority database. A current-owner change between review
+and execution requires a fresh review if observed; the observation is a
+snapshot, not a lock on subsequent ownership changes.
+
+The new `reconciled_recorded` marker retains the exact request hash,
+review digest and observed current-owner flag. This is counted separately
+from `completed` (normal ACK path) and `retired` in supervisor status and
+uses the existing immutable terminal archive and replay guard. It means
+only that a matching action is recorded, possibly by a different owner.
+It is not an ACK, proof that this particular request caused the record,
+an external-effect receipt, new authorization or independent evidence
+of a successful outcome. Do not copy the authority database to another
+node to perform this operation. Sender-side independently authenticated
+reconciliation remains separate work. Upgrade all processes interpreting
+the same private intake history together; earlier code does not recognize
+this terminal marker.
+
 ## Acceptance and remaining production work
 
 | Stage | Required evidence |
