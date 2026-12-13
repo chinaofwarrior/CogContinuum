@@ -2125,6 +2125,14 @@ def test_supervised_commit_real_process_retains_uncertain_responsibility(
         manifest.chmod(0o600)
         approval = json.loads(_cli("commit-run-review", *common, "--manifest", str(manifest)).stdout)["approval"]
         assert not list(inbox.iterdir())
+        # Even a different correctly signed request cannot reuse the old
+        # exact approval. Review failure must not claim or create a job.
+        request.write_bytes(own.make_commit_request(
+            key, domain="task", epoch=1, action_id="1"*64, payload_digest="5"*64,
+            host=host, port=port, server_cert=server_cert, client_cert=client_cert))
+        refused = _cli("commit-run-review", *common, "--manifest", str(manifest), check=False)
+        assert refused.returncode == 1 and not list(inbox.iterdir())
+        request.write_bytes(raw)
         cli._supervisor_publish(inbox, inbox / (approval + cli._JOB), {
             "schema": "cogcontinuum/federation/supervisor-job/1", "manifest": str(manifest),
         })
