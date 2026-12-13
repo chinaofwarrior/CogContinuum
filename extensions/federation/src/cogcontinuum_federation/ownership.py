@@ -282,3 +282,53 @@ def observe_remote_commit(path, raw, *, owner_key):
         return {"status": status, "current_owner": current == (p["owner"], p["epoch"])}
     finally:
         c.close()
+
+
+# A historical record attestation, deliberately distinct from a transport ACK.
+_RECEIPT_SCHEMA = "cogcontinuum/federation/commit-record-receipt/1"
+_RECEIPT_DOMAIN = b"cogcontinuum/federation/commit-record-receipt/1\0"
+
+
+def _receipt_payload(raw, authority_key):
+    return {"schema": _RECEIPT_SCHEMA, "authority_key": hex_value(authority_key),
+            "request_sha256": hashlib.sha256(raw).hexdigest(), "status": "recorded"}
+
+
+def prepare_commit_receipt(path, raw, *, owner_key, authority_key):
+    """Review a disclosure from the sole authority; not permission to export."""
+    path = _existing_authority_path(path)
+    if observe_remote_commit(path, raw, owner_key=owner_key)["status"] != "recorded":
+        raise ValueError("Exact commitment not observed")
+    return digest([_RECEIPT_SCHEMA, str(path), owner_key,
+                   _receipt_payload(raw, authority_key)])
+
+
+def issue_commit_receipt(path, raw, *, owner_key, authority_key, key, approved_digest):
+    """Trusted authority operator only. Sign a reviewed historical observation."""
+    if public_hex(key) != authority_key:
+        raise ValueError("Receipt signing key mismatch")
+    expected = prepare_commit_receipt(path, raw, owner_key=owner_key,
+                                      authority_key=authority_key)
+    if not hmac.compare_digest(hex_value(approved_digest), expected):
+        raise ValueError("Unapproved commitment receipt")
+    payload = _receipt_payload(raw, authority_key)
+    return canonical({"payload": payload,
+                      "signature": key.sign(_RECEIPT_DOMAIN + canonical(payload)).hex()})
+
+
+def verify_commit_receipt(receipt, raw, *, owner_key, authority_key):
+    """Verify against an independently provisioned authority key, never the envelope alone."""
+    _verify_commit_request(raw, owner_key)
+    if type(receipt) is not bytes or not 0 < len(receipt) <= _COMMIT_LIMIT:
+        raise ValueError("Invalid commitment receipt length")
+    envelope = decode(receipt)
+    payload = _receipt_payload(raw, authority_key)
+    if (type(envelope) is not dict or set(envelope) != {"payload", "signature"}
+            or envelope["payload"] != payload):
+        raise ValueError("Receipt differs from exact request or pinned authority")
+    try:
+        public_key(authority_key).verify(bytes.fromhex(hex_value(envelope["signature"], 128)),
+                                         _RECEIPT_DOMAIN + canonical(payload))
+    except InvalidSignature as exc:
+        raise ValueError("Invalid commitment receipt signature") from exc
+    return payload
