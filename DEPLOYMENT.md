@@ -1371,3 +1371,68 @@ detect rollback of the independent checkpoint, distinguish two identical
 database copies, or guard an unguarded writer. Independently durable
 anchor advancement, cross-host exclusive admission, crash recovery of
 anchor transitions and physical multi-host acceptance remain outstanding.
+
+
+### Optional independently administered etcd anchor (trusted-host integration)
+
+The federation extension provides `EtcdAuthorityAnchor` for an existing
+etcd v3 JSON gateway using `/v3/kv/range` (linearizable) and `/v3/kv/txn`
+(value CAS). See the [etcd gateway contract](https://etcd.io/docs/v3.6/dev-guide/api_grpc_gateway/).
+No additional Python package, cluster, paid resource, credential or listener
+is provisioned by CogContinuum.
+
+With all authority writers stopped, an independent anchor administrator
+must establish the latest trusted authority checkpoint and provision one
+**existing, nonleased** key `/cogcontinuum/authority/1/<anchor-id>`, where
+the ID is a distinct 64-character lowercase hexadecimal identifier, and the
+value is the ASCII 64-character checkpoint digest (not pre-base64-encoded).
+Never initialize or overwrite that key from a recovery candidate. The
+administrator must retain independent state and control cluster backups,
+prevent rollback or replacement, and use a separate recovery failure domain.
+Provision a dedicated authenticated etcd principal scoped to read/write only
+that exact key, not cluster administration. The gateway does not support
+TLS common-name user authentication; require explicit etcd auth in addition
+to mTLS. The trusted host receives a short-lived token via its private secret
+mechanism; the adapter neither obtains nor refreshes credentials.
+
+Only after independent approval of the exact destination, key and digest
+disclosure, use the existing guarded coordinator API:
+
+```python
+from cogcontinuum_federation.anchor import EtcdAuthorityAnchor
+from cogcontinuum_federation.ownership import CommitmentCoordinator
+from cogcontinuum_federation.transport import client_tls
+
+anchor = EtcdAuthorityAnchor(
+    host=APPROVED_PRIVATE_IPV4, port=APPROVED_PORT,
+    server_cert=INDEPENDENT_SERVER_LEAF_SHA256,
+    context=client_tls(ca_file=PRIVATE_CA, cert_file=PRIVATE_CLIENT_CERT,
+                       key_file=PRIVATE_CLIENT_KEY),
+    cluster_id=INDEPENDENT_DECIMAL_CLUSTER_ID,
+    anchor_id=APPROVED_ANCHOR_HEX, token=PRIVATE_ETCD_AUTH_TOKEN,
+)
+authority = CommitmentCoordinator.open_existing(PRIVATE_AUTHORITY_PATH,
+                                                anchor=anchor)
+```
+
+All uppercase names are trusted-host inputs, not values to publish or
+automatically derive. Only the key and checkpoint digest travel over this
+channel; they are still private metadata. Numeric loopback/RFC1918 IPv4,
+CA/IP-SAN verification, server leaf pin, explicit token and cluster identity
+checks are required. Pin and provision the actual intended cluster endpoint:
+cluster identity is checked on responses and is not itself a server-side
+precondition for a write. No proxy, redirect, automatic retry, key creation,
+unconditional put, delete or fallback is used. The socket inactivity timeout
+is bounded; this is not a hard wall-clock deadline. Keep the TLS context,
+keys and credentials under exclusive trusted host control. Fail closed on
+expired tokens, missing keys, wrong identity, failed CAS or uncertain replies;
+never use an unguarded coordinator to resume. If the remote CAS succeeds but
+the response or local SQLite COMMIT fails, the original fail-closed recovery
+contract above applies. Do not roll back the anchor to regain availability.
+
+This is a host API adapter, not default CLI wiring or an automatic recovery
+protocol. The loopback TLS regression uses a synthetic HTTP responder rather
+than an actual etcd service; independently provisioned etcd interoperability,
+cluster durability and physical multi-host failure injection must be verified
+before relying on it in production. External effects remain excluded from
+the anchored coordinator. The operator must prevent all unguarded writes.
