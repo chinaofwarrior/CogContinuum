@@ -19,7 +19,8 @@ from .identity import hex_value, load_private
 from .ledger import FederationLedger
 from .ownership import (CommitmentCoordinator, _verify_commit_request, admit_remote_commit,
                         observe_remote_commit, prepare_remote_commit, submit_remote_commit,
-                        prepare_commit_receipt, issue_commit_receipt, verify_commit_receipt)
+                        prepare_commit_receipt, issue_commit_receipt, verify_commit_receipt,
+                        authority_checkpoint, verify_authority_checkpoint)
 from .protocol import canonical, decode, digest
 from .transport import (
     CLOSURE_SCHEMA, _OwnerBusy, _local_owner, _offer, _output, _read_private, certificate_digest, client_tls, prepare_receive, prepare_send, receive_once,
@@ -94,6 +95,11 @@ def parser():
     commit_status = commands.add_parser("commit-authority-status", help="Read exact action at the local sole authority")
     for arg in ("authority", "request", "owner-key"):
         commit_status.add_argument("--" + arg, required=True)
+    checkpoint = commands.add_parser("commit-checkpoint", help="Observe stopped authority digest; private metadata")
+    checkpoint.add_argument("--authority", required=True)
+    verify_checkpoint = commands.add_parser("commit-checkpoint-verify", help="Compare recovery candidate with independent digest")
+    verify_checkpoint.add_argument("--authority", required=True)
+    verify_checkpoint.add_argument("--expected-digest", required=True)
     for name in ("commit-reconcile-review", "commit-reconcile"):
         cmd = commands.add_parser(name, help="Reconcile one claimed authority job against its sole local ledger")
         for arg in ("inbox", "job", "authority", "ca", "cert", "key"):
@@ -894,6 +900,13 @@ def main(argv=None):
         if args.command == "commit-authority-status":
             _emit(observe_remote_commit(args.authority, _read_private(Path(args.request), 4096),
                                         owner_key=args.owner_key))
+            return 0
+        if args.command == "commit-checkpoint":
+            _emit({"status": "observed_only", "checkpoint": authority_checkpoint(args.authority)})
+            return 0
+        if args.command == "commit-checkpoint-verify":
+            verify_authority_checkpoint(args.authority, expected_digest=args.expected_digest)
+            _emit({"status": "checkpoint_matches"})
             return 0
         if args.command.startswith("commit-receipt"):
             _emit(_commit_receipt(args))
