@@ -4,6 +4,7 @@ No automatic failover, leases, or arbitrary external-effect execution.
 Every authoritative commitment must be admitted by this same durable
 coordinator. A disconnected writer has no independent commit authority.
 """
+from contextlib import contextmanager
 import hashlib
 import hmac
 import os
@@ -26,6 +27,7 @@ MAX_EPOCH = 2**63 - 2
 class CommitmentCoordinator:
     def __init__(self, path):
         self.path = str(Path(path).resolve())
+        self._expected_checkpoint = None
         with _transaction(self.path) as c:
             c.execute("""CREATE TABLE IF NOT EXISTS ownership (
                 domain TEXT PRIMARY KEY, owner TEXT NOT NULL, epoch INTEGER NOT NULL)""")
@@ -40,15 +42,25 @@ class CommitmentCoordinator:
                 PRIMARY KEY(domain,owner,epoch,client_cert))""")
 
     @classmethod
-    def open_existing(cls, path):
-        """Select an existing canonical authority without creating or migrating it."""
+    def open_existing(cls, path, *, expected_checkpoint=None):
+        """Open without migration; optionally pin an independently retained pre-state."""
         coordinator = cls.__new__(cls)
         coordinator.path = str(_existing_authority_path(path))
+        coordinator._expected_checkpoint = (None if expected_checkpoint is None
+                                            else hex_value(expected_checkpoint))
         return coordinator
+
+    @contextmanager
+    def _write_transaction(self):
+        with _transaction(_existing_authority_path(self.path), create=False) as c:
+            if (self._expected_checkpoint is not None and not hmac.compare_digest(
+                    _checkpoint_digest(c), self._expected_checkpoint)):
+                raise ValueError("Authority transaction checkpoint mismatch")
+            yield c
 
     def initialize(self, domain, owner):
         domain, owner = _project(domain), hex_value(owner)
-        with _transaction(_existing_authority_path(self.path), create=False) as c:
+        with self._write_transaction() as c:
             if c.execute("SELECT 1 FROM ownership WHERE domain=?", (domain,)).fetchone():
                 raise ValueError("Ownership already initialized")
             c.execute("INSERT INTO ownership VALUES (?,?,1)", (domain, owner))
@@ -68,7 +80,7 @@ class CommitmentCoordinator:
         successor = hex_value(successor)
         if successor == expected_owner:
             raise ValueError("Handoff requires a different owner")
-        with _transaction(_existing_authority_path(self.path), create=False) as c:
+        with self._write_transaction() as c:
             self._current(c, domain, expected_owner, expected_epoch)
             if expected_epoch == MAX_EPOCH:
                 raise ValueError("Fencing epoch exhausted")
@@ -80,7 +92,7 @@ class CommitmentCoordinator:
     def authorize_remote(self, domain, *, owner_key, epoch, client_cert):
         """Trusted local operator only: grant a pinned writer for this exact epoch."""
         owner, client_cert = subject_id(owner_key), hex_value(client_cert)
-        with _transaction(_existing_authority_path(self.path), create=False) as c:
+        with self._write_transaction() as c:
             self._current(c, domain, owner, epoch)
             if c.execute("SELECT 1 FROM remote_commit_grants WHERE domain=? AND owner=? AND epoch=? AND client_cert=?",
                          (domain, owner, epoch, client_cert)).fetchone():
@@ -91,7 +103,7 @@ class CommitmentCoordinator:
     def revoke_remote(self, domain, *, owner_key, epoch, client_cert):
         """Trusted local operator only: permanently close the exact remote grant."""
         owner, client_cert = subject_id(owner_key), hex_value(client_cert)
-        with _transaction(_existing_authority_path(self.path), create=False) as c:
+        with self._write_transaction() as c:
             self._current(c, domain, owner, epoch)
             if c.execute("UPDATE remote_commit_grants SET revoked=1 WHERE domain=? AND owner=? AND epoch=? AND client_cert=?",
                          (domain, owner, epoch, client_cert)).rowcount != 1:
@@ -111,7 +123,7 @@ class CommitmentCoordinator:
 
     def _commit(self, domain, *, owner, epoch, action_id, payload_digest, client_cert):
         action_id, payload_digest = hex_value(action_id), hex_value(payload_digest)
-        with _transaction(_existing_authority_path(self.path), create=False) as c:
+        with self._write_transaction() as c:
             self._current(c, domain, owner, epoch)
             if client_cert is not None:
                 # Same write transaction as fencing, deduplication and insertion.
@@ -185,11 +197,14 @@ def prepare_remote_commit(raw, *, owner_key, coordinator=None):
     _verify_commit_request(raw, owner_key)
     if coordinator is not None and not isinstance(coordinator, CommitmentCoordinator):
         raise ValueError("Authoritative commitment coordinator required")
-    return digest({"schema": _COMMIT_SCHEMA,
-                   "role": "authority" if coordinator is not None else "writer",
-                   "request_sha256": hashlib.sha256(raw).hexdigest(),
-                   "owner_key": owner_key,
-                   "authority_file": coordinator.path if coordinator is not None else None})
+    review = {"schema": _COMMIT_SCHEMA,
+              "role": "authority" if coordinator is not None else "writer",
+              "request_sha256": hashlib.sha256(raw).hexdigest(),
+              "owner_key": owner_key,
+              "authority_file": coordinator.path if coordinator is not None else None}
+    if coordinator is not None and coordinator._expected_checkpoint is not None:
+        review["expected_checkpoint"] = coordinator._expected_checkpoint
+    return digest(review)
 
 
 def submit_remote_commit(raw, *, owner_key, context, approved_digest, timeout=30):
@@ -279,24 +294,29 @@ def authority_checkpoint(path):
     try:
         c.execute("PRAGMA query_only=ON")
         c.execute("BEGIN")
-        state = hashlib.sha256()
-        state.update(canonical([_AUTHORITY_CHECKPOINT_SCHEMA]) + b"\n")
-        # Fixed table/column order, with explicit section boundaries.
-        # Stream rows so checkpoint memory does not grow with the ledger.
-        for name, query in (
-            ("schema", "SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name"),
-            ("ownership", "SELECT domain,owner,epoch FROM ownership ORDER BY domain"),
-            ("commitments", "SELECT domain,action_id,owner,epoch,payload_digest "
-             "FROM commitments ORDER BY domain,action_id"),
-            ("remote_commit_grants", "SELECT domain,owner,epoch,client_cert,revoked "
-             "FROM remote_commit_grants ORDER BY domain,owner,epoch,client_cert"),
-        ):
-            state.update(canonical(["section", name]) + b"\n")
-            for row in c.execute(query):
-                state.update(canonical(["row", *row]) + b"\n")
-        return state.hexdigest()
+        return _checkpoint_digest(c)
     finally:
         c.close()
+
+
+def _checkpoint_digest(c):
+    """Same logical digest inside the caller's existing SQLite snapshot/lock."""
+    state = hashlib.sha256()
+    state.update(canonical([_AUTHORITY_CHECKPOINT_SCHEMA]) + b"\n")
+    # Fixed table/column order, with explicit section boundaries.
+    # Stream rows so checkpoint memory does not grow with the ledger.
+    for name, query in (
+        ("schema", "SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name"),
+        ("ownership", "SELECT domain,owner,epoch FROM ownership ORDER BY domain"),
+        ("commitments", "SELECT domain,action_id,owner,epoch,payload_digest "
+         "FROM commitments ORDER BY domain,action_id"),
+        ("remote_commit_grants", "SELECT domain,owner,epoch,client_cert,revoked "
+         "FROM remote_commit_grants ORDER BY domain,owner,epoch,client_cert"),
+    ):
+        state.update(canonical(["section", name]) + b"\n")
+        for row in c.execute(query):
+            state.update(canonical(["row", *row]) + b"\n")
+    return state.hexdigest()
 
 
 def verify_authority_checkpoint(path, *, expected_digest):
@@ -411,7 +431,7 @@ def execute_fenced_inspection(coordinator, store, proposal, raw, *, owner_key,
         raise ValueError("Commitment differs from reviewed inspection")
     path = _existing_authority_path(coordinator.path)
     _core_path(store, path)
-    with _transaction(path, create=False) as c:
+    with coordinator._write_transaction() as c:
         coordinator._current(c, p["domain"], p["owner"], p["epoch"])
         coordinator._require_remote_grant(c, p["domain"], p["owner"],
                                           p["epoch"], p["client_cert"])
