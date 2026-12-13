@@ -848,8 +848,8 @@ The writer can use the existing persistent supervisor instead of calling
 owner-only inbox (0700) for commitment jobs; do not mix Passport receive
 or recovery work in this directory. Keep the request, manifest and all
 markers in private storage outside the checkout. Use the existing private
-atomic publication and backup procedures above. The authority still admits
-one exact independently approved request using the trusted host API.
+atomic publication and backup procedures above. The authority admits one exact independently approved request using the trusted
+host API or the private authority supervisor described below.
 
 For one already signed and independently reviewed request, create an
 owner-only `*.commit-work.local.json` manifest (illustrative placeholders,
@@ -920,6 +920,70 @@ The existing authority remains single and operator-controlled.
 Neither the supervisor nor the read-only status command provides remote
 membership revocation, automatic failover, external-effect fencing or
 physical multi-host proof.
+
+### Durable private authority intake (POSIX)
+
+Use a separate canonical owner-only inbox on the sole authority host.
+Do not mix writer or Passport jobs into this directory. Provision the
+existing authority database and initialize its domains through the trusted
+host API before starting the supervisor; do not create a replacement
+authority when the database is unavailable. The review and runtime
+preflight inspect the existing domain and exact action without initializing
+or migrating storage.
+
+For each independently reviewed signed request, use a private manifest
+with the same filename suffix and these distinct fields (placeholders only):
+
+```json
+{
+  "schema": "cogcontinuum/federation/commit-admission-worklist/1",
+  "request": "/private/one.commit-request.local.json",
+  "owner_key": "WRITER_PUBLIC_KEY_HEX",
+  "admit_approval": "INDEPENDENT_EXACT_AUTHORITY_APPROVAL"
+}
+```
+
+The individual approval is the authority-side digest from
+`prepare_remote_commit` described above, not the writer approval.
+Review the complete authority job before publication:
+
+```sh
+python -m cogcontinuum_federation.cli commit-admit-review \
+  --inbox /private/authority-inbox --manifest /private/one.commit-work.local.json \
+  --authority /private/authority.db \
+  --ca /private/ca.pem --cert /private/authority.pem --key /private/authority.key --timeout 30
+```
+
+After separate approval of that digest, use the existing private atomic
+supervisor-job envelope and the approved digest filename. Run the authority:
+
+```sh
+python -m cogcontinuum_federation.cli supervise-commit-authority \
+  --inbox /private/authority-inbox --authority /private/authority.db \
+  --ca /private/ca.pem --cert /private/authority.pem --key /private/authority.key --timeout 30
+```
+
+The existing supervisor claims each exact job durably before opening its
+reviewed listener. It emits `listening_for_approved_commitment` without
+disclosing the action, owner or endpoint; coordinate the matching writer
+job via the separately authorized private operator channel. After an ACK
+write completes, it records the local job as completed, closes the socket,
+and waits for the next approved job. There is no listener while idle, no
+unreviewed remote task intake, and no remote handoff. A completed authority
+marker is not proof the writer received the ACK. A stale owner or epoch
+is rejected by the live authority transaction even after the listener has
+opened. Any refusal, timeout, ACK write error or interrupted claim blocks
+further jobs until separate reconciliation. Retain all records and do not
+resubmit with a new action ID. SIGTERM is handled at job boundaries; a
+waiting listener can remain open until its bounded timeout.
+
+Both supervisors still use local locks and separate private job histories.
+The single authority transaction, not those locks, fences commitment
+admission. This is digest-only reference admission, not a public API,
+live membership revocation beyond the current owner/epoch check, a
+consensus service, external-effect fencing or evidence of remote production
+operation. The tests exercise a separate authority CLI process and local
+mTLS with multiple approved jobs and handoff after listener opening.
 
 ## Acceptance and remaining production work
 
