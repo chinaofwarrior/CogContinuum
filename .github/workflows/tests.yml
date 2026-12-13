@@ -70,6 +70,23 @@ jobs:
       - run: python -m pip install --no-deps -e .
       - run: python -m pip install -e './extensions/federation[dev]'
       - run: python -m pytest extensions/federation/tests
+      - name: Real etcd gateway interoperability (Ubuntu packages, synthetic data)
+        if: matrix.python == '3.12'
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+          apt-get download etcd-server etcd-client
+          for package in ./*.deb; do
+            dpkg-deb -x "$package" "$work/binaries"
+          done
+          export PATH="$work/binaries/usr/bin:$work/binaries/usr/sbin:$PATH"
+          etcd --version
+          etcdctl version
+          cd "$GITHUB_WORKSPACE"
+          COGCONTINUUM_TEST_REAL_ETCD=1 python -m pytest -v extensions/federation/tests/test_transport.py::test_real_etcd_anchor_gateway_persistence
   economy-reference:
     runs-on: ubuntu-latest
     timeout-minutes: 10
