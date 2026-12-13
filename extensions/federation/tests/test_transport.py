@@ -2002,6 +2002,10 @@ def test_remote_commit_fencing_and_ack_recovery(tls_material, tmp_path, monkeypa
                 return result
 
         first = request(a, 1)
+        exchange(first, a, error="grant missing or revoked")
+        authority.authorize_remote("task", owner_key=public_hex(a), epoch=1, client_cert="0"*64)
+        exchange(first, a, error="grant missing or revoked")
+        authority.authorize_remote("task", owner_key=public_hex(a), epoch=1, client_cert=client_cert)
         assert exchange(first, a) == "committed"
         assert exchange(first, a) == "already_committed"
         # An approved request from the old owner must fail even after it has
@@ -2011,6 +2015,8 @@ def test_remote_commit_fencing_and_ack_recovery(tls_material, tmp_path, monkeypa
                                  successor=bid) == 2
         exchange(stale, a, error="Stale")
         exchange(first, a, error="Stale")
+        exchange(request(b, 2), b, error="grant missing or revoked")
+        authority.authorize_remote("task", owner_key=public_hex(b), epoch=2, client_cert=client_cert)
         assert exchange(request(b, 2), b) == "already_committed"
         exchange(request(b, 2, payload="4"), b, error="Conflicting")
         second = request(b, 2, action="3")
@@ -2025,6 +2031,13 @@ def test_remote_commit_fencing_and_ack_recovery(tls_material, tmp_path, monkeypa
             patch.setattr(own, "_write", drop_ack)
             exchange(second, b, lose_ack=True)
         assert exchange(second, b) == "already_committed"
+        authority.revoke_remote("task", owner_key=public_hex(b), epoch=2, client_cert=client_cert)
+        exchange(second, b, error="grant missing or revoked")
+        exchange(request(b, 2, action="5"), b, error="grant missing or revoked")
+        with pytest.raises(ValueError, match="cannot reopen"):
+            authority.authorize_remote("task", owner_key=public_hex(b), epoch=2, client_cert=client_cert)
+        assert authority.commit("task", owner=bid, epoch=2, action_id="5"*64,
+                                payload_digest="2"*64) == "committed"
 
     # A disconnected client cannot manufacture an acknowledgement or use a
     # client-side coordinator; the signed endpoint is now closed.
@@ -2100,6 +2113,7 @@ def test_supervised_commit_real_process_retains_uncertain_responsibility(
     pub = public_hex(key)
     authority = own.CommitmentCoordinator(tmp_path / "authority.db")
     authority.initialize("task", subject_id(pub))
+    authority.authorize_remote("task", owner_key=pub, epoch=1, client_cert=client_cert)
     inbox = tmp_path / "inbox"
     inbox.mkdir(mode=0o700)
     request = tmp_path / "synthetic.commit-request.local.json"
@@ -2242,9 +2256,9 @@ def test_commit_authority_observation_is_read_only_and_not_execution_permission(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Private POSIX durable intake")
-@pytest.mark.parametrize("handoff_during_second", [False, True])
+@pytest.mark.parametrize("second_change", ["none", "handoff", "revoke"])
 def test_supervised_authority_admits_multiple_exact_jobs(
-        tls_material, tmp_path, handoff_during_second):
+        tls_material, tmp_path, second_change):
     import signal
     from pathlib import Path
     from cogcontinuum_federation import cli, ownership as own
@@ -2256,6 +2270,7 @@ def test_supervised_authority_admits_multiple_exact_jobs(
     pub = public_hex(key)
     authority = own.CommitmentCoordinator(tmp_path / "authority.db")
     authority.initialize("task", subject_id(pub))
+    authority.authorize_remote("task", owner_key=pub, epoch=1, client_cert=client_cert)
     db = Path(authority.path)
     inbox = tmp_path / "authority-inbox"
     inbox.mkdir(mode=0o700)
@@ -2337,9 +2352,12 @@ def test_supervised_authority_admits_multiple_exact_jobs(
         raw, claim, result = publish(second)
         assert next_event()["status"] == "listening_for_approved_commitment"
         assert claim.is_file() and not result.exists()
-        if handoff_during_second:
-            authority.handoff("task", expected_owner=subject_id(pub), expected_epoch=1,
-                              successor=subject_id(public_hex(new_key())))
+        if second_change != "none":
+            if second_change == "handoff":
+                authority.handoff("task", expected_owner=subject_id(pub), expected_epoch=1,
+                                  successor=subject_id(public_hex(new_key())))
+            else:
+                authority.revoke_remote("task", owner_key=pub, epoch=1, client_cert=client_cert)
             with pytest.raises((ValueError, OSError)):
                 own.submit_remote_commit(
                     raw, owner_key=pub, context=client,
@@ -2349,7 +2367,7 @@ def test_supervised_authority_admits_multiple_exact_jobs(
             assert json.loads(out.splitlines()[-1]) == {"status": "blocked", "completed": 1}
             assert not result.exists()
             assert own.observe_remote_commit(authority.path, raw, owner_key=pub) == {
-                "status": "not_observed", "current_owner": False}
+                "status": "not_observed", "current_owner": second_change == "revoke"}
             restarted = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
             assert restarted.returncode == 1
             assert json.loads(restarted.stdout.splitlines()[-1]) == {"status": "blocked", "completed": 0}

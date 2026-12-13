@@ -803,6 +803,11 @@ its owner. Existing arbitrary local owner IDs must not be silently remapped.
    coordinator=authority)` with its actual local coordinator object.
    The two approval digests are distinct; the latter binds the local
    resolved authority file. Computing a digest is not approval.
+   Separately, the trusted authority operator must explicitly enroll the
+   reviewed writer and TLS leaf pin for the current domain and epoch:
+   `authority.authorize_remote(domain, owner_key=writer_public_hex,
+   epoch=epoch, client_cert=client_leaf_sha256)`. Neither ownership nor
+   an exact request approval implicitly enrolls a remote member.
 4. On the authority host explicitly bind/listen on the reviewed endpoint
    and call `ownership.admit_remote_commit(listener, authority, raw,
    owner_key=..., context=server_tls(...), approved_digest=...)`.
@@ -813,8 +818,10 @@ its owner. Existing arbitrary local owner IDs must not be silently remapped.
 
 The authority verifies the pinned peer, exact signed bytes and approval
 before entering the existing transactional owner/epoch and action-ID
-checks. It returns an ACK for that exact request only after the transaction
-commits. `committed` and `already_committed` refer only to the authority's
+checks and the active remote grant for the exact owner, epoch and pinned
+client certificate. All checks and the commitment insertion use the same
+SQLite write transaction. It returns an ACK for that exact request only
+after the transaction commits. `committed` and `already_committed` refer only to the authority's
 commitment ledger; neither proves that an external effect occurred.
 A host-reviewed local `handoff` on that same authority advances the epoch;
 a previously signed request from the old owner cannot commit after it.
@@ -829,10 +836,9 @@ request with the current owner may return `already_committed`. Never
 retry with a fresh action ID to bypass uncertainty, fall back to a local
 authority copy, or infer execution permission from a response. Do not
 reuse an earlier approval after changing authority storage or request
-bytes. File binding is not rollback protection. External effect fencing,
-durable client outbox/reconciliation, revocable remote membership,
-a sustained service and cross-host operational verification remain
-separate work. The one-shot trusted host API does not expose arbitrary
+bytes. File binding is not rollback protection. External effect fencing, durable client reconciliation,
+authority failover and cross-host operational verification remain separate
+work. The one-shot trusted host API does not expose arbitrary
 model-directed commitments or any memory body.
 
 The transport tests exercise real local TLS sockets, authority reopening,
@@ -917,9 +923,9 @@ it and submit a fresh action ID. Reconcile the same action with the sole
 authority and use the existing separately approved retirement only as
 a local responsibility disposition; it never asserts success.
 The existing authority remains single and operator-controlled.
-Neither the supervisor nor the read-only status command provides remote
-membership revocation, automatic failover, external-effect fencing or
-physical multi-host proof.
+The read-only status command reports ownership, not remote enrollment
+or execution permission. Neither command provides automatic failover,
+external-effect fencing or physical multi-host proof.
 
 ### Durable private authority intake (POSIX)
 
@@ -980,10 +986,43 @@ waiting listener can remain open until its bounded timeout.
 Both supervisors still use local locks and separate private job histories.
 The single authority transaction, not those locks, fences commitment
 admission. This is digest-only reference admission, not a public API,
-live membership revocation beyond the current owner/epoch check, a
-consensus service, external-effect fencing or evidence of remote production
-operation. The tests exercise a separate authority CLI process and local
+a consensus service, external-effect fencing or evidence of remote
+production operation. The tests exercise a separate authority CLI process and local
 mTLS with multiple approved jobs and handoff after listener opening.
+
+### Remote commitment membership and revocation (trusted authority only)
+
+Only a trusted local operator may call `authorize_remote` or
+`revoke_remote(domain, owner_key=writer_public_hex, epoch=epoch,
+client_cert=client_leaf_sha256)` on the sole authority after independent
+review. This is not a remote or model-facing management endpoint. The
+grant binds the current domain, Ed25519 subject, epoch and TLS leaf pin.
+Revocation is permanent for that exact tuple; repeated revocation is
+safe, and enrollment cannot reopen it. Certificate rotation requires a
+separate explicitly reviewed grant and closure of the old pin; handoff
+does not automatically enroll the successor. Other independently enrolled
+pins are not revoked by closing one pin. To suspend a subject across
+every pin, stop its listeners and revoke all of its current grants or
+transfer ownership using the existing host-reviewed handoff.
+
+The authority checks the live grant inside the same transaction as owner,
+epoch and action identity, even after a listener opens and even before
+returning a duplicate acknowledgement. A revoke that commits first
+prevents subsequent admission. Revocation does not undo earlier commits,
+cancel arbitrary external effects or revoke Passport grants. Local trusted
+`commit` retains its existing semantics; it is not a remote fallback.
+A missing grant or unknown result still requires separate reconciliation.
+
+**Upgrade boundary:** stop all processes using the authority, preserve the
+private database and verify the source version. The trusted operator opens
+the existing file with the new `CommitmentCoordinator(path)` constructor
+to create the empty grant table transactionally; verify the file exists
+first. The supervisor's `open_existing` does not migrate it. Legacy remote
+approvals do not create grants, and remote admission without the new table
+fails closed. Never run earlier binaries on the upgraded authority: they
+do not enforce the new remote grant gate. Do not copy the authority or
+restore an old snapshot to bypass revocation. No hostile rollback
+protection or cross-host consensus is provided.
 
 ## Acceptance and remaining production work
 
