@@ -4,10 +4,18 @@ No automatic failover, leases, or arbitrary external-effect execution.
 Every authoritative commitment must be admitted by this same durable
 coordinator. A disconnected writer has no independent commit authority.
 """
+import hashlib
+import hmac
 from pathlib import Path
+import socket
+import struct
 
-from .identity import hex_value
+from cryptography.exceptions import InvalidSignature
+
+from .identity import hex_value, public_hex, public_key, subject_id
 from .ledger import _project, _transaction
+from .protocol import canonical, decode, digest
+from .transport import _context, _deadline, _host, _pin, _read, _remaining, _write
 
 MAX_EPOCH = 2**63 - 2
 
@@ -68,3 +76,125 @@ class CommitmentCoordinator:
             c.execute("INSERT INTO commitments VALUES (?,?,?,?,?)",
                       (domain, action_id, owner, epoch, payload_digest))
             return "committed"
+
+
+# A separate operation on the same authoritative coordinator, not a Passport
+# event or a second ownership ledger. Only exact, host-reviewed commitments.
+_COMMIT_SCHEMA = "cogcontinuum/federation/fenced-commit/1"
+_COMMIT_DOMAIN = b"cogcontinuum/federation/fenced-commit/1\0"
+_COMMIT_LIMIT = 4096
+_COMMIT_FIELDS = {"schema", "domain", "owner", "epoch", "action_id",
+                  "payload_digest", "host", "port", "server_cert", "client_cert"}
+_COMMIT_ACK = b"CC-COMMIT/1\0"
+
+
+def _commit_payload(p):
+    if type(p) is not dict or set(p) != _COMMIT_FIELDS or p["schema"] != _COMMIT_SCHEMA:
+        raise ValueError("Invalid commitment request")
+    _project(p["domain"])
+    _host(p["host"])
+    if type(p["port"]) is not int or not 1 <= p["port"] <= 65535:
+        raise ValueError("Invalid commitment endpoint")
+    if type(p["epoch"]) is not int or not 1 <= p["epoch"] <= MAX_EPOCH:
+        raise ValueError("Invalid fencing epoch")
+    for field in ("owner", "action_id", "payload_digest", "server_cert", "client_cert"):
+        hex_value(p[field])
+    return p
+
+
+def make_commit_request(key, *, domain, epoch, action_id, payload_digest,
+                        host, port, server_cert, client_cert):
+    """Prepare signed digest-only bytes for independent review at both hosts."""
+    p = _commit_payload(dict(schema=_COMMIT_SCHEMA, domain=domain,
+                            owner=subject_id(public_hex(key)), epoch=epoch,
+                            action_id=action_id, payload_digest=payload_digest,
+                            host=host, port=port, server_cert=server_cert,
+                            client_cert=client_cert))
+    return canonical({"payload": p, "signature": key.sign(_COMMIT_DOMAIN + canonical(p)).hex()})
+
+
+def _verify_commit_request(raw, owner_key):
+    if type(raw) is not bytes or not 0 < len(raw) <= _COMMIT_LIMIT:
+        raise ValueError("Invalid commitment request length")
+    envelope = decode(raw)
+    if type(envelope) is not dict or set(envelope) != {"payload", "signature"}:
+        raise ValueError("Invalid signed commitment request")
+    p = _commit_payload(envelope["payload"])
+    if subject_id(owner_key) != p["owner"]:
+        raise ValueError("Pinned commitment owner mismatch")
+    try:
+        public_key(owner_key).verify(bytes.fromhex(hex_value(envelope["signature"], 128)),
+                                    _COMMIT_DOMAIN + canonical(p))
+    except InvalidSignature as exc:
+        raise ValueError("Invalid commitment signature") from exc
+    return p
+
+
+def prepare_remote_commit(raw, *, owner_key, coordinator=None):
+    """Private review digest, not consent. Server review binds the local authority file."""
+    _verify_commit_request(raw, owner_key)
+    if coordinator is not None and not isinstance(coordinator, CommitmentCoordinator):
+        raise ValueError("Authoritative commitment coordinator required")
+    return digest({"schema": _COMMIT_SCHEMA,
+                   "role": "authority" if coordinator is not None else "writer",
+                   "request_sha256": hashlib.sha256(raw).hexdigest(),
+                   "owner_key": owner_key,
+                   "authority_file": coordinator.path if coordinator is not None else None})
+
+
+def submit_remote_commit(raw, *, owner_key, context, approved_digest, timeout=30):
+    """Submit once; a missing ACK is unknown, never permission to commit locally."""
+    p = _verify_commit_request(raw, owner_key)
+    if hex_value(approved_digest) != prepare_remote_commit(raw, owner_key=owner_key):
+        raise ValueError("Unapproved remote commitment")
+    _context(context, client=True)
+    deadline = _deadline(timeout)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as connection:
+        connection.settimeout(_remaining(deadline))
+        connection.connect((p["host"], p["port"]))
+        connection.settimeout(_remaining(deadline))
+        with context.wrap_socket(connection, server_hostname=p["host"]) as tls:
+            _pin(tls, p["server_cert"])
+            _write(tls, struct.pack("!I", len(raw)) + raw, deadline)
+            expected = _COMMIT_ACK + hashlib.sha256(raw).digest()
+            reply = _read(tls, len(expected) + 1, deadline)
+            if not hmac.compare_digest(reply[:-1], expected) or reply[-1:] not in (b"C", b"D"):
+                raise ValueError("Invalid commitment acknowledgement")
+    return "committed" if reply[-1:] == b"C" else "already_committed"
+
+
+def admit_remote_commit(listener, coordinator, raw, *, owner_key, context,
+                        approved_digest, timeout=30):
+    """Serve one exact approved request on the sole authority; no remote handoff."""
+    if not isinstance(coordinator, CommitmentCoordinator):
+        raise ValueError("Authoritative commitment coordinator required")
+    p = _verify_commit_request(raw, owner_key)
+    if hex_value(approved_digest) != prepare_remote_commit(
+            raw, owner_key=owner_key, coordinator=coordinator):
+        raise ValueError("Unapproved authoritative commitment")
+    _context(context, client=False)
+    if (not isinstance(listener, socket.socket) or listener.family != socket.AF_INET
+            or listener.getsockname() != (p["host"], p["port"])):
+        raise ValueError("Listener differs from approved commitment endpoint")
+    deadline = _deadline(timeout)
+    previous_timeout = listener.gettimeout()
+    try:
+        listener.settimeout(_remaining(deadline))
+        connection, _ = listener.accept()
+    finally:
+        listener.settimeout(previous_timeout)
+    with connection:
+        connection.settimeout(_remaining(deadline))
+        with context.wrap_socket(connection, server_side=True) as tls:
+            _pin(tls, p["client_cert"])
+            size = struct.unpack("!I", _read(tls, 4, deadline))[0]
+            if size != len(raw) or not hmac.compare_digest(_read(tls, size, deadline), raw):
+                raise ValueError("Commitment differs from exact approved request")
+            _remaining(deadline)
+            # The same transaction as local commits checks the live owner and
+            # epoch, including after a handoff while the connection was open.
+            status = coordinator.commit(p["domain"], owner=p["owner"], epoch=p["epoch"],
+                                        action_id=p["action_id"], payload_digest=p["payload_digest"])
+            _write(tls, _COMMIT_ACK + hashlib.sha256(raw).digest()
+                   + (b"C" if status == "committed" else b"D"), deadline)
+    return status

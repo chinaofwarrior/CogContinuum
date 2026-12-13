@@ -775,6 +775,72 @@ the containers are intentionally one-shot runners. This bridge is single-host
 only. On two physical machines, use their verified private addresses and the
 host-installed CLI.
 
+## Private remote commitment admission (trusted host API)
+
+This separate digest-only operation uses the existing `CommitmentCoordinator`
+transaction. It is not a Passport transfer, an external action executor, an
+automatic handoff protocol or a public API. There must be exactly one
+operator-controlled authority database for each commitment domain. Never
+copy that database to a writer or promote a disconnected replica. Initialize
+a domain on the authority host with `subject_id(public_hex(writer_key))` as
+its owner. Existing arbitrary local owner IDs must not be silently remapped.
+
+1. Provision and independently authenticate both TLS leaf pins and the
+   writer's Ed25519 public key, using the existing private numeric IPv4 mTLS
+   configuration. The authority's certificate must contain its IP SAN.
+2. On the writer host, use
+   `ownership.make_commit_request(writer_key, domain=..., epoch=...,
+   action_id=..., payload_digest=..., host=..., port=...,
+   server_cert=..., client_cert=...)`. The result is a bounded canonical
+   signed request, not permission to send or execute. Keep the domain and
+   digests private; even digests may reveal activity or permit guesses.
+   Transfer these exact reviewed bytes to the authority operator only via
+   an independently approved private channel. No key transfer is needed.
+3. Independently review the exact request, its writer key, destination,
+   domain, action and intended effect. The writer uses
+   `ownership.prepare_remote_commit(raw, owner_key=...)`; the authority
+   operator uses `ownership.prepare_remote_commit(raw, owner_key=...,
+   coordinator=authority)` with its actual local coordinator object.
+   The two approval digests are distinct; the latter binds the local
+   resolved authority file. Computing a digest is not approval.
+4. On the authority host explicitly bind/listen on the reviewed endpoint
+   and call `ownership.admit_remote_commit(listener, authority, raw,
+   owner_key=..., context=server_tls(...), approved_digest=...)`.
+   On the writer call `ownership.submit_remote_commit(raw, owner_key=...,
+   context=client_tls(...), approved_digest=...)`. Each uses its own
+   separately obtained approval. Close the listener after one attempt.
+   No background listener, automatic retry or CLI command is added.
+
+The authority verifies the pinned peer, exact signed bytes and approval
+before entering the existing transactional owner/epoch and action-ID
+checks. It returns an ACK for that exact request only after the transaction
+commits. `committed` and `already_committed` refer only to the authority's
+commitment ledger; neither proves that an external effect occurred.
+A host-reviewed local `handoff` on that same authority advances the epoch;
+a previously signed request from the old owner cannot commit after it.
+A duplicate under the current epoch is idempotent, including a same-action
+retry by the successor; a different payload digest for the same action
+is rejected.
+
+A timeout, dropped ACK or process failure is an unknown result. A local
+SQLite transaction can outlive the network deadline. Reconcile against
+the sole authority; an independently reviewed retry of the same exact
+request with the current owner may return `already_committed`. Never
+retry with a fresh action ID to bypass uncertainty, fall back to a local
+authority copy, or infer execution permission from a response. Do not
+reuse an earlier approval after changing authority storage or request
+bytes. File binding is not rollback protection. External effect fencing,
+durable client outbox/reconciliation, revocable remote membership,
+a sustained service and cross-host operational verification remain
+separate work. The one-shot trusted host API does not expose arbitrary
+model-directed commitments or any memory body.
+
+The transport tests exercise real local TLS sockets, authority reopening,
+handoff, stale signed requests, duplicate actions, conflicting payloads,
+wrong identity/approval/pin, and a simulated lost ACK after commit.
+They use synthetic keys and one local authority, not two independently
+deployed production hosts.
+
 ## Acceptance and remaining production work
 
 | Stage | Required evidence |

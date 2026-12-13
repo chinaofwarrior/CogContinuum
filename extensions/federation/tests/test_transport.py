@@ -1950,3 +1950,136 @@ def test_supervisor_archive_refuses_uncertain_job_and_unsafe_archive(tmp_path):
     with pytest.raises(ValueError):
         cli._supervisor_jobs(inbox)
     assert not list(outside.iterdir())
+
+def test_remote_commit_fencing_and_ack_recovery(tls_material, tmp_path, monkeypatch):
+    from cogcontinuum_federation import ownership as own
+    from cogcontinuum_federation.identity import subject_id
+
+    client, server, client_cert, server_cert = tls_material
+    a, b = new_key(), new_key()
+    aid, bid = subject_id(public_hex(a)), subject_id(public_hex(b))
+    db = tmp_path / "authority.db"
+    authority = own.CommitmentCoordinator(db)
+    assert authority.initialize("task", aid) == 1
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        host, port = listener.getsockname()
+
+        def request(key, epoch, action="1", payload="2", **overrides):
+            fields = dict(domain="task", epoch=epoch, action_id=action*64,
+                          payload_digest=payload*64, host=host, port=port,
+                          client_cert=client_cert, server_cert=server_cert)
+            fields.update(overrides)
+            return own.make_commit_request(key, **fields)
+
+        def exchange(raw, key, *, error=None, lose_ack=False):
+            # Reopen the one authority file on every request (restart semantics).
+            c = own.CommitmentCoordinator(db)
+            pub = public_hex(key)
+            send_approval = own.prepare_remote_commit(raw, owner_key=pub)
+            admit_approval = own.prepare_remote_commit(raw, owner_key=pub, coordinator=c)
+            assert send_approval != admit_approval
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                future = executor.submit(
+                    own.admit_remote_commit, listener, c, raw, owner_key=pub,
+                    context=server, approved_digest=admit_approval, timeout=5)
+                if error is not None or lose_ack:
+                    with pytest.raises((OSError, ValueError)):
+                        own.submit_remote_commit(raw, owner_key=pub, context=client,
+                                                 approved_digest=send_approval, timeout=5)
+                    if lose_ack:
+                        with pytest.raises(OSError, match="Synthetic ACK loss"):
+                            future.result(timeout=7)
+                    else:
+                        with pytest.raises(ValueError, match=error):
+                            future.result(timeout=7)
+                    return
+                result = own.submit_remote_commit(raw, owner_key=pub, context=client,
+                                                  approved_digest=send_approval, timeout=5)
+                assert future.result(timeout=7) == result
+                return result
+
+        first = request(a, 1)
+        assert exchange(first, a) == "committed"
+        assert exchange(first, a) == "already_committed"
+        # An approved request from the old owner must fail even after it has
+        # been signed, even for a previously admitted action.
+        stale = request(a, 1, action="3")
+        assert authority.handoff("task", expected_owner=aid, expected_epoch=1,
+                                 successor=bid) == 2
+        exchange(stale, a, error="Stale")
+        exchange(first, a, error="Stale")
+        assert exchange(request(b, 2), b) == "already_committed"
+        exchange(request(b, 2, payload="4"), b, error="Conflicting")
+        second = request(b, 2, action="3")
+        write = own._write
+
+        def drop_ack(tls, raw, deadline):
+            if raw.startswith(own._COMMIT_ACK):
+                raise OSError("Synthetic ACK loss")
+            return write(tls, raw, deadline)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(own, "_write", drop_ack)
+            exchange(second, b, lose_ack=True)
+        assert exchange(second, b) == "already_committed"
+
+    # A disconnected client cannot manufacture an acknowledgement or use a
+    # client-side coordinator; the signed endpoint is now closed.
+    with pytest.raises(OSError):
+        own.submit_remote_commit(second, owner_key=public_hex(b), context=client,
+                                 approved_digest=own.prepare_remote_commit(
+                                     second, owner_key=public_hex(b)), timeout=1)
+
+
+def test_remote_commit_requires_exact_review_identity_and_pins(tls_material, tmp_path):
+    from cogcontinuum_federation import ownership as own
+    from cogcontinuum_federation.identity import subject_id
+    from cogcontinuum_federation.protocol import canonical, decode
+
+    client, server, client_cert, server_cert = tls_material
+    key = new_key()
+    pub = public_hex(key)
+    c = own.CommitmentCoordinator(tmp_path / "authority.db")
+    other = own.CommitmentCoordinator(tmp_path / "other.db")
+    c.initialize("task", subject_id(pub))
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        host, port = listener.getsockname()
+        args = dict(domain="task", epoch=1, action_id="1"*64, payload_digest="2"*64,
+                    host=host, port=port, client_cert=client_cert, server_cert=server_cert)
+        raw = own.make_commit_request(key, **args)
+        approval = own.prepare_remote_commit(raw, owner_key=pub, coordinator=c)
+        with pytest.raises(ValueError, match="Unapproved"):
+            own.admit_remote_commit(listener, other, raw, owner_key=pub, context=server,
+                                    approved_digest=approval)
+        with pytest.raises(ValueError, match="Unapproved"):
+            own.submit_remote_commit(raw, owner_key=pub, context=client,
+                                     approved_digest=approval)
+        with pytest.raises(ValueError, match="owner mismatch"):
+            own.prepare_remote_commit(raw, owner_key=public_hex(new_key()))
+        altered = decode(raw)
+        altered["payload"]["epoch"] = 2
+        with pytest.raises(ValueError, match="signature"):
+            own.prepare_remote_commit(canonical(altered), owner_key=pub)
+        # Even a signed and independently reviewed request with the wrong
+        # certificate pin must be rejected before the authority transaction.
+        bad = own.make_commit_request(key, **dict(args, client_cert="0"*64))
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(
+                own.admit_remote_commit, listener, c, bad, owner_key=pub, context=server,
+                approved_digest=own.prepare_remote_commit(bad, owner_key=pub, coordinator=c),
+                timeout=5)
+            with pytest.raises((OSError, ValueError)):
+                own.submit_remote_commit(bad, owner_key=pub, context=client,
+                                         approved_digest=own.prepare_remote_commit(
+                                             bad, owner_key=pub), timeout=5)
+            with pytest.raises(ValueError, match="pin mismatch"):
+                future.result(timeout=7)
+        # No rejected request was admitted.
+        assert c.commit("task", owner=subject_id(pub), epoch=1, action_id="1"*64,
+                        payload_digest="2"*64) == "committed"
+
