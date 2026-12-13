@@ -48,7 +48,7 @@ class CommitmentCoordinator:
 
     def initialize(self, domain, owner):
         domain, owner = _project(domain), hex_value(owner)
-        with _transaction(self.path) as c:
+        with _transaction(_existing_authority_path(self.path), create=False) as c:
             if c.execute("SELECT 1 FROM ownership WHERE domain=?", (domain,)).fetchone():
                 raise ValueError("Ownership already initialized")
             c.execute("INSERT INTO ownership VALUES (?,?,1)", (domain, owner))
@@ -68,7 +68,7 @@ class CommitmentCoordinator:
         successor = hex_value(successor)
         if successor == expected_owner:
             raise ValueError("Handoff requires a different owner")
-        with _transaction(self.path) as c:
+        with _transaction(_existing_authority_path(self.path), create=False) as c:
             self._current(c, domain, expected_owner, expected_epoch)
             if expected_epoch == MAX_EPOCH:
                 raise ValueError("Fencing epoch exhausted")
@@ -80,7 +80,7 @@ class CommitmentCoordinator:
     def authorize_remote(self, domain, *, owner_key, epoch, client_cert):
         """Trusted local operator only: grant a pinned writer for this exact epoch."""
         owner, client_cert = subject_id(owner_key), hex_value(client_cert)
-        with _transaction(self.path) as c:
+        with _transaction(_existing_authority_path(self.path), create=False) as c:
             self._current(c, domain, owner, epoch)
             if c.execute("SELECT 1 FROM remote_commit_grants WHERE domain=? AND owner=? AND epoch=? AND client_cert=?",
                          (domain, owner, epoch, client_cert)).fetchone():
@@ -91,7 +91,7 @@ class CommitmentCoordinator:
     def revoke_remote(self, domain, *, owner_key, epoch, client_cert):
         """Trusted local operator only: permanently close the exact remote grant."""
         owner, client_cert = subject_id(owner_key), hex_value(client_cert)
-        with _transaction(self.path) as c:
+        with _transaction(_existing_authority_path(self.path), create=False) as c:
             self._current(c, domain, owner, epoch)
             if c.execute("UPDATE remote_commit_grants SET revoked=1 WHERE domain=? AND owner=? AND epoch=? AND client_cert=?",
                          (domain, owner, epoch, client_cert)).rowcount != 1:
@@ -111,7 +111,7 @@ class CommitmentCoordinator:
 
     def _commit(self, domain, *, owner, epoch, action_id, payload_digest, client_cert):
         action_id, payload_digest = hex_value(action_id), hex_value(payload_digest)
-        with _transaction(self.path) as c:
+        with _transaction(_existing_authority_path(self.path), create=False) as c:
             self._current(c, domain, owner, epoch)
             if client_cert is not None:
                 # Same write transaction as fencing, deduplication and insertion.
@@ -364,7 +364,7 @@ def execute_fenced_inspection(coordinator, store, proposal, raw, *, owner_key,
         raise ValueError("Commitment differs from reviewed inspection")
     path = _existing_authority_path(coordinator.path)
     _core_path(store, path)
-    with _transaction(path) as c:
+    with _transaction(path, create=False) as c:
         coordinator._current(c, p["domain"], p["owner"], p["epoch"])
         coordinator._require_remote_grant(c, p["domain"], p["owner"],
                                           p["epoch"], p["client_cert"])
