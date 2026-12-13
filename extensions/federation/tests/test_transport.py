@@ -1724,7 +1724,7 @@ def test_supervisor_status_is_read_only_and_distinguishes_history(tmp_path, caps
 
     expected = {"status": "local_snapshot", "pending": 0,
                 "unresolved_claims": 0, "completed": 0, "retired": 0,
-                "ownership": "not_recorded", "entries": 0,
+                "reconciled_recorded": 0, "ownership": "not_recorded", "entries": 0,
                 "entry_limit": cli._SUPERVISOR_ENTRY_LIMIT,
                 "history_scope": "active_directory"}
     assert observe() == expected
@@ -2384,6 +2384,58 @@ def test_supervised_authority_admits_multiple_exact_jobs(
             assert json.loads(out.splitlines()[-1]) == {"status": "stopped", "completed": 2}
             assert own.observe_remote_commit(authority.path, raw, owner_key=pub) == {
                 "status": "recorded", "current_owner": True}
+
+            # Simulate the durable claim left by an interrupted supervisor.
+            # The existing authority may have recorded the action even though
+            # no transport ACK or local result was retained.
+            third = prepare_job(3)
+            raw, claim, result = publish(third)
+            job = third[2]
+            cli._supervisor_publish(inbox, claim, {"job": job})
+            reconcile = [*common, "--job", job]
+            review_cmd = ["commit-reconcile-review", *reconcile]
+            assert _cli(*review_cmd, check=False).returncode == 1
+            assert not result.exists()
+            assert authority.commit("task", owner=subject_id(pub), epoch=1,
+                                    action_id="3"*64, payload_digest="a"*64) == "committed"
+            before = db.read_bytes()
+            review = json.loads(_cli(*review_cmd).stdout)
+            assert review["observation"] == {"status": "recorded", "current_owner": True}
+            assert not result.exists()
+            assert _cli("commit-reconcile", *reconcile, "--approved-digest",
+                        "0"*64, check=False).returncode == 1
+            # Any changed approved worklist configuration must fail closed.
+            wrong = list(reconcile)
+            wrong[wrong.index("--timeout") + 1] = "11"
+            assert _cli("commit-reconcile", *wrong, "--approved-digest",
+                        review["approval"], check=False).returncode == 1
+            assert not result.exists()
+            # A handoff after review changes the observation and requires
+            # independent review again, even for a recorded action.
+            authority.handoff("task", expected_owner=subject_id(pub), expected_epoch=1,
+                              successor=subject_id(public_hex(new_key())))
+            before = db.read_bytes()
+            assert _cli("commit-reconcile", *reconcile, "--approved-digest",
+                        review["approval"], check=False).returncode == 1
+            review = json.loads(_cli(*review_cmd).stdout)
+            assert review["observation"] == {"status": "recorded", "current_owner": False}
+            assert json.loads(_cli("commit-reconcile", *reconcile, "--approved-digest",
+                                   review["approval"]).stdout) == {"status": "reconciled_recorded"}
+            marker = json.loads(result.read_bytes())
+            assert marker["status"] == "reconciled_recorded"
+            assert marker["approval"] == review["approval"]
+            assert marker["current_owner"] is False
+            assert db.read_bytes() == before
+            assert cli._supervisor_jobs(inbox) == (set(), set())
+            summary = json.loads(_cli("supervisor-status", "--inbox", str(inbox)).stdout)
+            assert summary["completed"] == 2 and summary["reconciled_recorded"] == 1
+            assert _cli(*review_cmd, check=False).returncode == 1
+            archive = ["--inbox", str(inbox), "--job", job]
+            approved = json.loads(_cli("supervisor-archive-review", *archive).stdout)["approval"]
+            assert json.loads(_cli("supervisor-archive", *archive, "--approved-digest",
+                                   approved).stdout) == {"status": "archived"}
+            publish(third)
+            assert cli._supervisor_jobs(inbox) == (set(), set())
     finally:
         if child.poll() is None:
             child.kill()
