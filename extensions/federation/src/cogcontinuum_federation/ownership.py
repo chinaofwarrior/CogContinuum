@@ -233,6 +233,11 @@ def prepare_remote_commit(raw, *, owner_key, coordinator=None):
               "authority_file": coordinator.path if coordinator is not None else None}
     if coordinator is not None and coordinator._expected_checkpoint is not None:
         review["expected_checkpoint"] = coordinator._expected_checkpoint
+    if coordinator is not None and coordinator._anchor is not None:
+        identity = getattr(coordinator._anchor, "review_identity", None)
+        if not callable(identity):
+            raise ValueError("Reviewable authority anchor identity required")
+        review["anchor"] = identity()
     return digest(review)
 
 
@@ -358,11 +363,13 @@ def verify_authority_checkpoint(path, *, expected_digest):
         raise ValueError("Authority recovery checkpoint mismatch")
 
 
-def observe_remote_commit(path, raw, *, owner_key):
+def observe_remote_commit(path, raw, *, owner_key, anchor=None):
     """Read the sole authority's exact action record; never initialize or retry.
 
     The result is a local snapshot, not a signed receipt, authorization,
     proof of an external effect, or guarantee about a later transaction.
+    With an independently approved anchor, check the same read snapshot
+    against the online digest without advancing the anchor.
     """
     p = _verify_commit_request(raw, owner_key)
     path = _existing_authority_path(path)
@@ -371,6 +378,9 @@ def observe_remote_commit(path, raw, *, owner_key):
     try:
         c.execute("PRAGMA query_only=ON")
         c.execute("BEGIN")
+        if anchor is not None and not hmac.compare_digest(
+                _authority_state_digest(c), hex_value(anchor.read())):
+            raise ValueError("Authority anchor mismatch; stop for recovery")
         current = c.execute("SELECT owner,epoch FROM ownership WHERE domain=?",
                             (p["domain"],)).fetchone()
         if current is None:

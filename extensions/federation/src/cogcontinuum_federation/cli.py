@@ -15,6 +15,7 @@ import sqlite3
 import stat
 from time import sleep
 
+from .anchor import EtcdAuthorityAnchor
 from .identity import hex_value, load_private
 from .ledger import FederationLedger
 from .ownership import (CommitmentCoordinator, _verify_commit_request, admit_remote_commit,
@@ -83,8 +84,10 @@ def parser():
             cmd.add_argument("--local-public-key", required=True)
         if name == "supervise-commit-authority":
             cmd.add_argument("--authority", required=True)
-            cmd.add_argument("--require-checkpoint", action="store_true",
-                             help="Reject jobs without an independently retained authority checkpoint")
+            guard = cmd.add_mutually_exclusive_group()
+            guard.add_argument("--require-checkpoint", action="store_true",
+                               help="Reject jobs without an independently retained authority checkpoint")
+            guard.add_argument("--anchor-config", help="Require online anchor from private trusted configuration")
         cmd.add_argument("--timeout", type=int, choices=range(1, 121), default=30)
     commit_review = commands.add_parser("commit-run-review", help="Review one exact private commitment job; no network")
     for arg in ("inbox", "manifest", "ca", "cert", "key"):
@@ -94,7 +97,9 @@ def parser():
     for arg in ("inbox", "manifest", "authority", "ca", "cert", "key"):
         authority_review.add_argument("--" + arg, required=True)
     authority_review.add_argument("--timeout", type=int, choices=range(1, 121), default=30)
-    authority_review.add_argument("--require-checkpoint", action="store_true")
+    guard = authority_review.add_mutually_exclusive_group()
+    guard.add_argument("--require-checkpoint", action="store_true")
+    guard.add_argument("--anchor-config", help="Review private online anchor configuration without connecting")
     commit_status = commands.add_parser("commit-authority-status", help="Read exact action at the local sole authority")
     for arg in ("authority", "request", "owner-key"):
         commit_status.add_argument("--" + arg, required=True)
@@ -108,6 +113,7 @@ def parser():
         for arg in ("inbox", "job", "authority", "ca", "cert", "key"):
             cmd.add_argument("--" + arg, required=True)
         cmd.add_argument("--timeout", type=int, choices=range(1, 121), default=30)
+        cmd.add_argument("--anchor-config", help="Require original online anchor for reconciliation")
         if name == "commit-reconcile":
             cmd.add_argument("--approved-digest", required=True)
     for name in ("commit-receipt-review", "commit-receipt-export"):
@@ -709,6 +715,29 @@ def _run_commit_worklist(args, stop_requested):
     return 0, {"status": status}
 
 
+def _configured_authority_anchor(args):
+    """Load only trusted host configuration; never contact the gateway in review."""
+    config_path = getattr(args, "anchor_config", None)
+    if config_path is None:
+        return None
+    if not Path(config_path).is_absolute():
+        raise ValueError("Absolute private anchor configuration required")
+    config = decode(_read_private(Path(config_path), 8192))
+    fields = {"host", "port", "server_cert", "cluster_id", "anchor_id", "timeout",
+              "ca", "cert", "key", "token_file"}
+    if type(config) is not dict or set(config) != fields:
+        raise ValueError("Invalid private anchor configuration")
+    for name in ("ca", "cert", "key", "token_file"):
+        if type(config[name]) is not str or not Path(config[name]).is_absolute():
+            raise ValueError("Absolute anchor credential paths required")
+    token = _read_private(Path(config["token_file"]), 8192).decode("ascii")
+    context = client_tls(ca_file=config["ca"], cert_file=config["cert"], key_file=config["key"])
+    return EtcdAuthorityAnchor(
+        host=config["host"], port=config["port"], server_cert=config["server_cert"],
+        context=context, cluster_id=config["cluster_id"], anchor_id=config["anchor_id"],
+        token=token, timeout=config["timeout"])
+
+
 def _authority_worklist(args):
     """Bind a separate receive approval to the existing sole authority."""
     inbox = _supervisor_inbox(args.inbox)
@@ -725,7 +754,9 @@ def _authority_worklist(args):
     if getattr(args, "require_checkpoint", False) and "expected_checkpoint" not in manifest:
         raise ValueError("Independently retained authority checkpoint required")
     checkpoint = hex_value(manifest["expected_checkpoint"]) if "expected_checkpoint" in manifest else None
-    coordinator = CommitmentCoordinator.open_existing(args.authority, expected_checkpoint=checkpoint)
+    anchor = _configured_authority_anchor(args)
+    coordinator = CommitmentCoordinator.open_existing(
+        args.authority, expected_checkpoint=checkpoint, anchor=anchor)
     # Verify an existing domain and schema without initialization, migration,
     # admission or a network connection. This is not the live fencing check.
     observe_remote_commit(coordinator.path, raw, owner_key=owner_key)
@@ -766,6 +797,13 @@ def _reconcile_authority_claim(args):
             raise ValueError("Independent reconciliation approval required")
         if entries >= _SUPERVISOR_ENTRY_LIMIT:
             raise _SupervisorCapacity("No space in history for reconciliation marker")
+        # Review is offline. Only the independently approved original job and
+        # reconciliation authorize the online digest check; do not advance CAS.
+        if coordinator._anchor is not None:
+            verified = observe_remote_commit(
+                coordinator.path, raw, owner_key=manifest["owner_key"], anchor=coordinator._anchor)
+            if verified != observation:
+                raise ValueError("Authority observation changed; review again")
         # A record with the same domain/action/payload may have been committed
         # by another owner. Preserve the distinction from an actual network ACK.
         _supervisor_publish(inbox, inbox / (job + _RESULT), {

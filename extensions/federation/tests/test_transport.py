@@ -2728,6 +2728,99 @@ def test_etcd_anchor_gateway_mtls_and_authority_fail_closed(tls_material, tmp_pa
                 assert guarded.commit("task", **args) == "committed"
                 current = authority_checkpoint(path)
                 assert anchor.read() == current and current != original
+                # Exercise the production CLI's reviewed anchor binding and
+                # read-only reconciliation against the same synthetic gateway.
+                from cogcontinuum_federation import cli, ownership as own
+                from cogcontinuum_federation.identity import subject_id
+                from cogcontinuum_federation.protocol import canonical
+
+                signing = new_key()
+                pub = public_hex(signing)
+                owner = subject_id(pub)
+                guarded.initialize("remote", owner)
+                client_pin = tls_material[2]
+                guarded.authorize_remote("remote", owner_key=pub, epoch=1, client_cert=client_pin)
+                inbox = tmp_path / "anchor-inbox"
+                inbox.mkdir(mode=0o700)
+
+                def private_file(name, data):
+                    file = tmp_path / name
+                    file.write_bytes(data)
+                    file.chmod(0o600)
+                    return file
+
+                token_file = private_file("anchor-token", b"synthetic-token")
+                config = dict(host="127.0.0.1", port=gateway.server_port,
+                              server_cert=pin, cluster_id="123", anchor_id="b"*64,
+                              timeout=3, ca=str(tmp_path / "ca.pem"),
+                              cert=str(tmp_path / "synthetic-client.pem"),
+                              key=str(tmp_path / "synthetic-client.key"), token_file=str(token_file))
+                config_file = private_file("anchor-config.json", canonical(config))
+                other_file = private_file("other-anchor.json", canonical(dict(config, anchor_id="c"*64)))
+                common = ["--inbox", str(inbox), "--authority", str(path),
+                          "--ca", str(tmp_path / "ca.pem"),
+                          "--cert", str(tmp_path / "synthetic-server.pem"),
+                          "--key", str(tmp_path / "synthetic-server.key")]
+                configured = common + ["--anchor-config", str(config_file)]
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+                    listener.bind(("127.0.0.1", 0))
+                    listener.listen(1)
+                    host, port = listener.getsockname()
+                    raw = own.make_commit_request(signing, domain="remote", epoch=1,
+                                                  action_id="3"*64, payload_digest="4"*64,
+                                                  host=host, port=port, server_cert=pin,
+                                                  client_cert=client_pin)
+                    request = private_file("anchor-request.json", raw)
+                    individual = own.prepare_remote_commit(raw, owner_key=pub, coordinator=guarded)
+                    manifest = private_file("anchor-manifest.json", canonical({
+                        "schema": "cogcontinuum/federation/commit-admission-worklist/1",
+                        "request": str(request), "owner_key": pub, "admit_approval": individual,
+                    }))
+                    calls = list(state["calls"])
+                    review_args = ["commit-admit-review", "--manifest", str(manifest)]
+                    assert _cli(*review_args, *common, check=False).returncode == 1
+                    assert _cli(*review_args, *common, "--anchor-config",
+                                str(other_file), check=False).returncode == 1
+                    assert _cli(*review_args, *configured, "--require-checkpoint",
+                                check=False).returncode != 0
+                    job = json.loads(_cli(*review_args, *configured).stdout)["approval"]
+                    assert state["calls"] == calls
+                    work = cli.parser().parse_args([*review_args, *configured])
+                    _, _, _, selected, _, approval = cli._authority_worklist(work)
+                    assert approval == job and state["calls"] == calls
+                    with ThreadPoolExecutor(max_workers=1) as peer:
+                        accepted = peer.submit(own.admit_remote_commit, listener, selected, raw,
+                                               owner_key=pub, context=server, approved_digest=individual)
+                        assert own.submit_remote_commit(
+                            raw, owner_key=pub, context=client,
+                            approved_digest=own.prepare_remote_commit(raw, owner_key=pub)) == "committed"
+                        assert accepted.result(timeout=10) == "committed"
+                assert anchor.read() == authority_checkpoint(path)
+                cli._supervisor_publish(inbox, inbox / (job + cli._JOB), {
+                    "schema": "cogcontinuum/federation/supervisor-job/1",
+                    "manifest": str(manifest),
+                })
+                cli._supervisor_publish(inbox, inbox / (job + cli._CLAIM), {"job": job})
+                calls = list(state["calls"])
+                reconcile = [*configured, "--job", job]
+                review = json.loads(_cli("commit-reconcile-review", *reconcile).stdout)
+                assert review["observation"] == {"status": "recorded", "current_owner": True}
+                assert state["calls"] == calls
+                result = inbox / (job + cli._RESULT)
+                assert _cli("commit-reconcile", *reconcile, "--approved-digest",
+                            "0"*64, check=False).returncode == 1
+                assert state["calls"] == calls and not result.exists()
+                current = authority_checkpoint(path)
+                state["value"] = encode(original)
+                assert _cli("commit-reconcile", *reconcile, "--approved-digest",
+                            review["approval"], check=False).returncode == 1
+                assert not result.exists() and authority_checkpoint(path) == current
+                state["value"] = encode(current)
+                calls = list(state["calls"])
+                assert json.loads(_cli("commit-reconcile", *reconcile, "--approved-digest",
+                                       review["approval"]).stdout) == {"status": "reconciled_recorded"}
+                assert state["calls"] == calls + ["/v3/kv/range"]
+                assert result.exists() and authority_checkpoint(path) == current
                 state["fault"] = "lost"
                 with pytest.raises(RuntimeError):
                     guarded.handoff("task", expected_owner="a"*64, expected_epoch=1,

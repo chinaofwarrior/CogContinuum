@@ -48,6 +48,13 @@ class EtcdAuthorityAnchor:
         self._token = token
         self._timeout = timeout
 
+    def review_identity(self):
+        """Stable destination binding; never include credentials."""
+        return {"schema": "cogcontinuum/federation/etcd-anchor/1",
+                "host": self._host, "port": self._port,
+                "server_cert": self._server_cert, "cluster_id": self._cluster_id,
+                "key": self._key, "timeout": self._timeout}
+
     def _post(self, path, body):
         # Direct connection only: no proxy, redirect, retry or implicit CA.
         connection = http.client.HTTPSConnection(
