@@ -2645,3 +2645,98 @@ def test_fenced_core_inspection_uses_live_authority_and_original_governor(
                 store, authorized_project_id=project, reviewed_digest=pin) is None
     finally:
         db.close()
+
+
+def test_etcd_anchor_gateway_mtls_and_authority_fail_closed(tls_material, tmp_path):
+    """Synthetic HTTPS gateway; not an etcd cluster or cross-host evidence."""
+    import base64
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from cogcontinuum_federation.anchor import EtcdAuthorityAnchor
+    from cogcontinuum_federation.ownership import CommitmentCoordinator, authority_checkpoint
+
+    client, server, _, pin = tls_material
+    path = tmp_path / "anchor-authority.db"
+    authority = CommitmentCoordinator(path)
+    authority.initialize("task", "a"*64)
+    original = authority_checkpoint(path)
+    encode = lambda value: base64.b64encode(value.encode("ascii")).decode("ascii")
+    key = encode("/cogcontinuum/authority/1/" + "b"*64)
+    state = {"value": encode(original), "fault": None, "calls": []}
+
+    class Gateway(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            state["calls"].append(self.path)
+            assert self.headers["Authorization"] == "synthetic-token"
+            result = {"header": {"cluster_id": "123"}}
+            if self.path == "/v3/kv/range":
+                assert body == {"key": key, "serializable": False}
+                if state["fault"] != "missing":
+                    result["kvs"] = [{"key": key, "value": state["value"]}]
+            else:
+                assert self.path == "/v3/kv/txn"
+                compare, = body["compare"]
+                put, = body["success"]
+                assert compare == {"key": key, "target": "VALUE",
+                                   "result": "EQUAL", "value": compare["value"]}
+                assert put["request_put"]["key"] == key and body["failure"] == []
+                if state["value"] == compare["value"] and state["fault"] != "reject":
+                    state["value"] = put["request_put"]["value"]
+                    if state["fault"] == "lost":
+                        return  # CAS took effect but no HTTP reply
+                    result.update(succeeded=True, responses=[{"response_put": {}}])
+                else:
+                    result["succeeded"] = False
+            raw = json.dumps(result).encode("ascii")
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    with HTTPServer(("127.0.0.1", 0), Gateway) as gateway:
+        gateway.socket = server.wrap_socket(gateway.socket, server_side=True)
+        kwargs = dict(host="127.0.0.1", port=gateway.server_port, context=client,
+                      server_cert=pin, cluster_id="123", anchor_id="b"*64,
+                      token="synthetic-token", timeout=3)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(gateway.serve_forever)
+            try:
+                anchor = EtcdAuthorityAnchor(**kwargs)
+                with pytest.raises(ValueError, match="Public"):
+                    EtcdAuthorityAnchor(**dict(kwargs, host="8.8.8.8"))
+                with pytest.raises(RuntimeError):
+                    EtcdAuthorityAnchor(**dict(kwargs, server_cert="0"*64)).read()
+                assert state["calls"] == []  # pin checked before HTTP
+                with pytest.raises(RuntimeError):
+                    EtcdAuthorityAnchor(**dict(kwargs, cluster_id="456")).read()
+                assert anchor.read() == original
+                state["fault"] = "missing"
+                with pytest.raises(ValueError, match="Existing nonleased"):
+                    anchor.read()
+                state["fault"] = None
+                assert not anchor.compare_and_set("0"*64, "1"*64)
+                guarded = CommitmentCoordinator.open_existing(path, anchor=anchor)
+                args = dict(owner="a"*64, epoch=1, action_id="1"*64, payload_digest="2"*64)
+                state["fault"] = "reject"
+                with pytest.raises(ValueError, match="compare-and-set failed"):
+                    guarded.commit("task", **args)
+                assert authority_checkpoint(path) == original
+                state["fault"] = None
+                assert guarded.commit("task", **args) == "committed"
+                current = authority_checkpoint(path)
+                assert anchor.read() == current and current != original
+                state["fault"] = "lost"
+                with pytest.raises(RuntimeError):
+                    guarded.handoff("task", expected_owner="a"*64, expected_epoch=1,
+                                    successor="c"*64)
+                assert authority_checkpoint(path) == current
+                state["fault"] = None
+                assert anchor.read() != current
+                with pytest.raises(ValueError, match="anchor mismatch"):
+                    CommitmentCoordinator.open_existing(path, anchor=anchor).commit("task", **args)
+            finally:
+                gateway.shutdown()
+                future.result(timeout=5)
