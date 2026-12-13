@@ -262,6 +262,53 @@ def _existing_authority_path(path):
     return path
 
 
+_AUTHORITY_CHECKPOINT_SCHEMA = "cogcontinuum/federation/authority-checkpoint/1"
+
+
+def authority_checkpoint(path):
+    """Digest the logical authority state in one existing, read-only snapshot.
+
+    The returned digest is sensitive operator metadata, not a signature or
+    a freshness proof. Retain it independently of the database while the
+    sole authority is stopped. Never derive the expected digest from a
+    candidate recovery file.
+    """
+    path = _existing_authority_path(path)
+    c = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True,
+                        timeout=5, isolation_level=None)
+    try:
+        c.execute("PRAGMA query_only=ON")
+        c.execute("BEGIN")
+        state = hashlib.sha256()
+        state.update(canonical([_AUTHORITY_CHECKPOINT_SCHEMA]) + b"\n")
+        # Fixed table/column order, with explicit section boundaries.
+        # Stream rows so checkpoint memory does not grow with the ledger.
+        for name, query in (
+            ("schema", "SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name"),
+            ("ownership", "SELECT domain,owner,epoch FROM ownership ORDER BY domain"),
+            ("commitments", "SELECT domain,action_id,owner,epoch,payload_digest "
+             "FROM commitments ORDER BY domain,action_id"),
+            ("remote_commit_grants", "SELECT domain,owner,epoch,client_cert,revoked "
+             "FROM remote_commit_grants ORDER BY domain,owner,epoch,client_cert"),
+        ):
+            state.update(canonical(["section", name]) + b"\n")
+            for row in c.execute(query):
+                state.update(canonical(["row", *row]) + b"\n")
+        return state.hexdigest()
+    finally:
+        c.close()
+
+
+def verify_authority_checkpoint(path, *, expected_digest):
+    """Fail closed on any difference from an independently retained checkpoint.
+
+    This is an offline recovery gate, not an ongoing authority lease.
+    """
+    expected_digest = hex_value(expected_digest)
+    if not hmac.compare_digest(authority_checkpoint(path), expected_digest):
+        raise ValueError("Authority recovery checkpoint mismatch")
+
+
 def observe_remote_commit(path, raw, *, owner_key):
     """Read the sole authority's exact action record; never initialize or retry.
 

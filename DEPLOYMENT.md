@@ -1241,3 +1241,47 @@ remain before an untrusted public service. Keep one authoritative writer per
 commitment domain; use a proven consensus-backed coordinator if automatic
 failover becomes a requirement. The reference coordinator is not consensus.
 
+
+
+### Offline authority recovery checkpoint (trusted operator)
+
+Before taking a recovery checkpoint, stop **all** writers and authority
+supervisors, disable their restart policies and retain the sole authority
+under exclusive operator control. Create a consistent SQLite backup using
+the backup procedure above. On the stopped original and its backup, run:
+
+```sh
+python -m cogcontinuum_federation.cli commit-checkpoint --authority /private/authority.db
+```
+
+The command returns a private digest of one read-only logical snapshot:
+schema, ownership including epochs, every commitment, and all remote
+grants including revoked grants. It does not emit record bodies or keys.
+Independently retain the latest digest and its backup identity in an
+operator-controlled, access-restricted location outside the database and
+its recovery failure domain. Never publish the digest or derive the
+expected value from the candidate being recovered.
+
+With every authority process still stopped, verify the candidate against
+the independently retained digest (same checkpoint schema/version):
+
+```sh
+python -m cogcontinuum_federation.cli commit-checkpoint-verify \
+  --authority /private/recovery-candidate.db --expected-digest EXPECTED_HEX
+```
+
+A mismatch or unavailable checkpoint is a stop condition, not permission
+to reinitialize or reauthorize. The comparison rejects both older and newer
+logical state; a match proves only equality to the selected checkpoint.
+Independently reconcile all later known commitments, revocations, handoffs,
+and external effects before any restart. If the latest checkpoint is not
+known to include all changes, do not treat a match as permission to resume.
+Protect the verified candidate from replacement until recovery is complete.
+
+This offline check is not automatically enforced on each live authority
+transaction, does not provision an independent anchor, and cannot detect
+rollback of both the database and the trusted digest, changes after the
+last checkpoint, or a hostile operator. It is not a failover or recovery
+authorization protocol and does not cover Core or federation-node stores.
+The CLI is an operator recovery aid; independent anchor durability and
+physical multi-host recovery evidence remain outstanding.
