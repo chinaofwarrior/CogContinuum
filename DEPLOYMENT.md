@@ -1430,9 +1430,55 @@ never use an unguarded coordinator to resume. If the remote CAS succeeds but
 the response or local SQLite COMMIT fails, the original fail-closed recovery
 contract above applies. Do not roll back the anchor to regain availability.
 
-This is a host API adapter, not default CLI wiring or an automatic recovery
+This is an optional host API and CLI adapter, not an automatic recovery
 protocol. The loopback TLS regression uses a synthetic HTTP responder rather
 than an actual etcd service; independently provisioned etcd interoperability,
 cluster durability and physical multi-host failure injection must be verified
 before relying on it in production. External effects remain excluded from
 the anchored coordinator. The operator must prevent all unguarded writes.
+
+
+### Optional online-anchored authority CLI
+
+For a trusted operator using an independently provisioned anchor, pass
+`--anchor-config /private/anchor-config.json` to `commit-admit-review`,
+`supervise-commit-authority`, `commit-reconcile-review` and
+`commit-reconcile`. Do not combine this mode with `--require-checkpoint`
+or a manifest containing `expected_checkpoint`. Legacy unanchored commands
+remain available for isolated local deployments; the trusted host must
+prevent all unguarded mutations and historical receipt exports where live
+freshness is required.
+
+The configuration is a private regular JSON file, with exactly these keys:
+`host` (numeric private IPv4), `port` (integer), `server_cert` (hex leaf
+certificate digest), `cluster_id` (decimal string), `anchor_id` (hex ID),
+`timeout` (integer seconds, 1–30), and absolute local paths `ca`, `cert`,
+`key`, `token_file`. Store only the exact ASCII token bytes (no trailing
+newline) in a separate private regular file. Keep all credential material
+and the enclosing directories under trusted operator control. Do not put
+credentials or real configuration into a worklist, logs or the repository.
+
+Calculate the exact individual authority approval using
+`prepare_remote_commit(raw, owner_key=..., coordinator=authority)` with
+the anchored coordinator from the preceding example. The review now
+binds the adapter destination, server leaf pin, cluster, key and timeout,
+without including the token. An anchored approval cannot be reused for
+another anchor or the unanchored coordinator. Obtain independent
+authorization for the reviewed destination and digest disclosure. Use
+the ordinary admission manifest, review it with the same anchor config,
+obtain the separate worklist approval, and run the authority supervisor
+with that config. Review is local and performs no gateway requests.
+
+An uncertain claimed job retains its original anchor-bound approval.
+Reconciliation review is an offline observation only. After independent
+reconciliation approval, the command validates the same local read
+snapshot against the online anchor before recording reconciliation.
+Unavailable or mismatched anchors or changed observations leave the claim
+unresolved; no CAS, replay or execution occurs. This is a point-in-time
+observation, not a new authority lease, automatic repair or evidence of an
+external effect. Do not remove anchor configuration to resume service.
+
+The synthetic gateway regression exercises CLI configuration, approval
+binding, signed admission and read-only reconciliation. Real etcd
+interoperability, independent failure domains, trusted recovery from an
+anchor-ahead state and physical cross-host acceptance remain outstanding.
