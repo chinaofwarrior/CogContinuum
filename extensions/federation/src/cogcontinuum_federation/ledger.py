@@ -67,7 +67,7 @@ def _check_private_file(path, *, optional=False):
         raise ValueError("Private regular ledger file required; review ownership and restrict permissions")
 
 
-def _private_database_file(path):
+def _private_database_file(path, *, create=True):
     """Create POSIX ledger files privately, never widen or silently fix existing modes.
 
     Trusted private parent directories remain a prerequisite: this is not
@@ -80,19 +80,23 @@ def _private_database_file(path):
     # them. Never unlink, chmod or follow an unsafe sidecar.
     for suffix in ("-journal", "-wal", "-shm"):
         _check_private_file(str(path) + suffix, optional=True)
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        pass
-    else:
-        os.close(fd)
+    if create:
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            os.close(fd)
     _check_private_file(path)
 
 
 @contextmanager
-def _transaction(path):
-    _private_database_file(path)
-    conn = sqlite3.connect(path, timeout=30, isolation_level=None)
+def _transaction(path, *, create=True):
+    _private_database_file(path, create=create)
+    # Operational authority transactions must not create a replacement file
+    # even if the selected database disappears after the private-file check.
+    target = path if create else Path(path).absolute().as_uri() + "?mode=rw"
+    conn = sqlite3.connect(target, uri=not create, timeout=30, isolation_level=None)
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA foreign_keys=ON")
