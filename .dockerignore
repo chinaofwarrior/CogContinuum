@@ -66,3 +66,7 @@ extensions/federation/**
 # Private terminal job archives.
 **/.terminal-history/
 **/.terminal-history/**
+
+# Private signed commitment requests and reviewed intake manifests.
+**/*.commit-request.local.json
+**/*.commit-work.local.json

@@ -2083,3 +2083,159 @@ def test_remote_commit_requires_exact_review_identity_and_pins(tls_material, tmp
         assert c.commit("task", owner=subject_id(pub), epoch=1, action_id="1"*64,
                         payload_digest="2"*64) == "committed"
 
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Private POSIX durable intake")
+@pytest.mark.parametrize("lose_ack", [False, True])
+def test_supervised_commit_real_process_retains_uncertain_responsibility(
+        tls_material, tmp_path, monkeypatch, lose_ack):
+    import signal
+    from time import monotonic, sleep
+    from cogcontinuum_federation import cli, ownership as own
+    from cogcontinuum_federation.identity import subject_id
+    from cogcontinuum_federation.protocol import canonical
+
+    _, server, client_cert, server_cert = tls_material
+    key = new_key()
+    pub = public_hex(key)
+    authority = own.CommitmentCoordinator(tmp_path / "authority.db")
+    authority.initialize("task", subject_id(pub))
+    inbox = tmp_path / "inbox"
+    inbox.mkdir(mode=0o700)
+    request = tmp_path / "synthetic.commit-request.local.json"
+    manifest = tmp_path / "synthetic.commit-work.local.json"
+    common = ["--inbox", str(inbox), "--ca", str(tmp_path / "ca.pem"),
+              "--cert", str(tmp_path / "synthetic-client.pem"),
+              "--key", str(tmp_path / "synthetic-client.key"), "--timeout", "5"]
+    cmd = [sys.executable, "-m", "cogcontinuum_federation.cli", "supervise-commit", *common]
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        host, port = listener.getsockname()
+        raw = own.make_commit_request(key, domain="task", epoch=1, action_id="1"*64,
+                                      payload_digest="2"*64, host=host, port=port,
+                                      server_cert=server_cert, client_cert=client_cert)
+        request.write_bytes(raw)
+        request.chmod(0o600)
+        manifest.write_bytes(canonical({
+            "schema": "cogcontinuum/federation/commit-worklist/1",
+            "request": str(request), "owner_key": pub,
+            "send_approval": own.prepare_remote_commit(raw, owner_key=pub),
+        }))
+        manifest.chmod(0o600)
+        approval = json.loads(_cli("commit-run-review", *common, "--manifest", str(manifest)).stdout)["approval"]
+        assert not list(inbox.iterdir())
+        # Even a different correctly signed request cannot reuse the old
+        # exact approval. Review failure must not claim or create a job.
+        request.write_bytes(own.make_commit_request(
+            key, domain="task", epoch=1, action_id="1"*64, payload_digest="5"*64,
+            host=host, port=port, server_cert=server_cert, client_cert=client_cert))
+        refused = _cli("commit-run-review", *common, "--manifest", str(manifest), check=False)
+        assert refused.returncode == 1 and not list(inbox.iterdir())
+        request.write_bytes(raw)
+        cli._supervisor_publish(inbox, inbox / (approval + cli._JOB), {
+            "schema": "cogcontinuum/federation/supervisor-job/1", "manifest": str(manifest),
+        })
+        claim, result = inbox / (approval + cli._CLAIM), inbox / (approval + cli._RESULT)
+        write = own._write
+
+        def check_claim(tls, data, deadline):
+            if data.startswith(own._COMMIT_ACK):
+                assert json.loads(claim.read_bytes()) == {"job": approval}
+                if lose_ack:
+                    raise OSError("Synthetic ACK loss")
+            return write(tls, data, deadline)
+
+        monkeypatch.setattr(own, "_write", check_claim)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(
+                own.admit_remote_commit, listener, authority, raw, owner_key=pub, context=server,
+                approved_digest=own.prepare_remote_commit(raw, owner_key=pub, coordinator=authority),
+                timeout=10)
+            child = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                if lose_ack:
+                    with pytest.raises(OSError, match="Synthetic ACK loss"):
+                        future.result(timeout=12)
+                    out, err = child.communicate(timeout=12)
+                    assert child.returncode == 1 and not err
+                    assert json.loads(out.splitlines()[-1]) == {"status": "blocked", "completed": 0}
+                    assert claim.exists() and not result.exists()
+                else:
+                    assert future.result(timeout=12) == "committed"
+                    deadline = monotonic() + 10
+                    while not result.exists() and monotonic() < deadline:
+                        sleep(0.05)
+                    assert json.loads(result.read_bytes()) == {"job": approval, "status": "completed"}
+                    child.send_signal(signal.SIGTERM)
+                    out, err = child.communicate(timeout=12)
+                    assert child.returncode == 2 and not err
+                    assert json.loads(out.splitlines()[-1]) == {"status": "stopped", "completed": 1}
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                child.communicate(timeout=10)
+    # Authority may have committed even if the local writer saw no ACK.
+    observed = _cli("commit-authority-status", "--authority", authority.path,
+                    "--request", str(request), "--owner-key", pub)
+    assert json.loads(observed.stdout) == {"status": "recorded", "current_owner": True}
+    assert not observed.stderr
+    # Closed authority endpoint: restarting must not attempt the same job.
+    if lose_ack:
+        restarted = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        assert restarted.returncode == 1
+        assert json.loads(restarted.stdout.splitlines()[-1]) == {"status": "blocked", "completed": 0}
+        assert claim.exists() and not result.exists()
+    else:
+        child = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                try:
+                    line = executor.submit(child.stdout.readline).result(timeout=10)
+                    assert json.loads(line)["status"] == "supervising_private_inbox"
+                except BaseException:
+                    child.kill()
+                    raise
+            # Keep the restarted process alive long enough to scan the inbox.
+            sleep(0.5)
+            assert child.poll() is None
+            child.send_signal(signal.SIGTERM)
+            out, err = child.communicate(timeout=10)
+            assert child.returncode == 2 and not err
+            assert json.loads(out.splitlines()[-1]) == {"status": "stopped", "completed": 0}
+        finally:
+            if child.poll() is None:
+                child.kill()
+            child.communicate(timeout=10)
+
+
+def test_commit_authority_observation_is_read_only_and_not_execution_permission(tmp_path):
+    from cogcontinuum_federation import ownership as own
+    from cogcontinuum_federation.identity import subject_id
+
+    key = new_key()
+    pub = public_hex(key)
+    authority = own.CommitmentCoordinator(tmp_path / "authority.db")
+    authority.initialize("task", subject_id(pub))
+    args = dict(domain="task", epoch=1, action_id="1"*64, payload_digest="2"*64,
+                host="127.0.0.1", port=9000, server_cert="3"*64, client_cert="4"*64)
+    raw = own.make_commit_request(key, **args)
+    missing = tmp_path / "missing.db"
+    with pytest.raises(FileNotFoundError):
+        own.observe_remote_commit(missing, raw, owner_key=pub)
+    assert not missing.exists()
+    assert own.observe_remote_commit(authority.path, raw, owner_key=pub) == {
+        "status": "not_observed", "current_owner": True}
+    authority.commit("task", owner=subject_id(pub), epoch=1,
+                     action_id=args["action_id"], payload_digest=args["payload_digest"])
+    authority.handoff("task", expected_owner=subject_id(pub), expected_epoch=1,
+                      successor=subject_id(public_hex(new_key())))
+    from pathlib import Path
+    db = Path(authority.path)
+    before = db.read_bytes()
+    assert own.observe_remote_commit(authority.path, raw, owner_key=pub) == {
+        "status": "recorded", "current_owner": False}
+    conflict = own.make_commit_request(key, **dict(args, payload_digest="5"*64))
+    assert own.observe_remote_commit(authority.path, conflict, owner_key=pub) == {
+        "status": "conflict", "current_owner": False}
+    assert db.read_bytes() == before

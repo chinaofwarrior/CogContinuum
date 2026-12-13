@@ -6,14 +6,17 @@ coordinator. A disconnected writer has no independent commit authority.
 """
 import hashlib
 import hmac
+import os
 from pathlib import Path
 import socket
+import sqlite3
+import stat
 import struct
 
 from cryptography.exceptions import InvalidSignature
 
 from .identity import hex_value, public_hex, public_key, subject_id
-from .ledger import _project, _transaction
+from .ledger import _check_private_file, _project, _transaction
 from .protocol import canonical, decode, digest
 from .transport import _context, _deadline, _host, _pin, _read, _remaining, _write
 
@@ -198,3 +201,35 @@ def admit_remote_commit(listener, coordinator, raw, *, owner_key, context,
             _write(tls, _COMMIT_ACK + hashlib.sha256(raw).digest()
                    + (b"C" if status == "committed" else b"D"), deadline)
     return status
+
+
+def observe_remote_commit(path, raw, *, owner_key):
+    """Read the sole authority's exact action record; never initialize or retry.
+
+    The result is a local snapshot, not a signed receipt, authorization,
+    proof of an external effect, or guarantee about a later transaction.
+    """
+    p = _verify_commit_request(raw, owner_key)
+    path = Path(path).absolute()
+    if path.resolve(strict=True) != path or not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError("Existing canonical authority database required")
+    if os.name == "posix":
+        _check_private_file(path)
+        for suffix in ("-journal", "-wal", "-shm"):
+            _check_private_file(str(path) + suffix, optional=True)
+    c = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True,
+                        timeout=5, isolation_level=None)
+    try:
+        c.execute("PRAGMA query_only=ON")
+        c.execute("BEGIN")
+        current = c.execute("SELECT owner,epoch FROM ownership WHERE domain=?",
+                            (p["domain"],)).fetchone()
+        if current is None:
+            raise ValueError("Unknown commitment domain")
+        record = c.execute("SELECT payload_digest FROM commitments WHERE domain=? AND action_id=?",
+                           (p["domain"], p["action_id"])).fetchone()
+        status = ("not_observed" if record is None else
+                  "recorded" if record[0] == p["payload_digest"] else "conflict")
+        return {"status": status, "current_owner": current == (p["owner"], p["epoch"])}
+    finally:
+        c.close()
