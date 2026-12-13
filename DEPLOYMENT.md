@@ -1063,6 +1063,66 @@ reconciliation remains separate work. Upgrade all processes interpreting
 the same private intake history together; earlier code does not recognize
 this terminal marker.
 
+### Reconcile an uncertain writer with a signed historical receipt
+
+Do not replay an uncertain writer request or give the writer a copy of the
+authority database. A trusted authority operator may instead attest that
+the exact action ID and payload digest are already recorded. Provision a
+dedicated Ed25519 receipt-signing key privately and independently pin its
+public key at the writer for this sole authority. The TLS certificate is
+not this signing key. A key included in a received receipt is not a trust
+anchor; do not discover or replace the pinned authority key from a receipt.
+
+On the authority host, retain the original signed request, select its
+existing sole database and review an exact local receipt export:
+
+```sh
+python -m cogcontinuum_federation.cli commit-receipt-review \
+  --authority /private/authority.db --request /private/one.commit-request.local.json \
+  --owner-key WRITER_PUBLIC_KEY_HEX --authority-key PINNED_AUTHORITY_PUBLIC_KEY_HEX \
+  --output /private/one.commit-receipt.local.json
+```
+
+After separate review and approval, repeat using `commit-receipt-export`
+with `--signing-key /private/receipt-signer.key` (existing private raw
+Ed25519 key) and `--approved-digest REVIEW_DIGEST`. Missing or conflicting
+records cannot be attested. Export rechecks the exact observation and
+publishes a new private file, without writing the authority database.
+No automatic transfer occurs. Independent disclosure consent for the
+particular receipt and recipient is still required before moving the file
+via an approved private channel.
+
+On the writer host, stop its supervisor and retain the original inbox,
+manifest, signed request, TLS deployment paths and timeout. Review:
+
+```sh
+python -m cogcontinuum_federation.cli writer-reconcile-review \
+  --inbox /private/commit-inbox --job JOB_APPROVAL_DIGEST \
+  --receipt /private/one.commit-receipt.local.json \
+  --authority-key PINNED_AUTHORITY_PUBLIC_KEY_HEX \
+  --ca /private/ca.pem --cert /private/writer.pem --key /private/writer.key --timeout 30
+```
+
+After independent approval, repeat with `writer-reconcile` and
+`--approved-digest REVIEW_DIGEST`. The writer takes the existing owner lock,
+checks the original approved worklist, verifies the pinned signature and
+exact original request hash, and publishes a distinct `reconciled_receipt`
+terminal marker. No network connection or authority access is needed.
+Invalid signatures, wrong pins, changed requests or approvals, and
+insufficient capacity leave the claim unresolved. The existing history,
+archive and duplicate guard recognize the new terminal status; upgrade
+all processes sharing the history together. Preserve the original receipt
+bytes privately alongside the archived hash, original worklist and
+request; the archive does not embed the receipt file.
+
+The signed statement is historical: it attests to a matching ledger record,
+not which request caused it, who currently owns the domain, whether a
+grant remains active, external execution, or successful outcomes. It is
+not an ACK, live authorization or rollback protection. Key provisioning,
+rotation and revocation must be independently managed by the trusted
+operators. There is no automatic signer trust distribution or remote
+receipt service. Keep all real files outside the checkout.
+
 ## Acceptance and remaining production work
 
 | Stage | Required evidence |
