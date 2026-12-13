@@ -1285,3 +1285,43 @@ last checkpoint, or a hostile operator. It is not a failover or recovery
 authorization protocol and does not cover Core or federation-node stores.
 The CLI is an operator recovery aid; independent anchor durability and
 physical multi-host recovery evidence remain outstanding.
+
+
+### Optional guarded authority transactions (trusted-host API; no deployed anchor)
+
+For the sole authority, an independently provisioned durable anchor may be
+injected into `CommitmentCoordinator.open_existing(path, anchor=anchor)`.
+This is a host integration contract, not an anchor service or a new CLI
+deployment profile. The anchor must provide a linearizable `read()` returning
+the current checkpoint digest and a linearizable, durable
+`compare_and_set(old_digest, new_digest)` returning exactly True on success.
+The host must independently establish its initial checkpoint, protect its
+credentials and failure domain, prevent unguarded authority access, and
+ensure there is only one authority database/writer deployment. Never
+bootstrap or reset the anchor from a suspect restored database.
+
+All coordinator mutations (initializing a domain, handoff, remote grant,
+revocation and commitment admission) use the same SQLite write transaction.
+They compare the prior logical state with the anchor before operating,
+then advance the anchor by CAS before local COMMIT. ACK/return occurs only
+after both succeed. Anchor read errors, mismatches, rejected CAS or lost
+replies fail closed. If the anchor advanced but the SQLite transaction did
+not commit, the next guarded operation rejects the mismatch. Do not rewind
+the anchor or blindly retry; preserve both states, stop the authority and
+independently reconcile the exact intended transition and durable evidence.
+
+The existing unguarded CLI and constructor remain available for legacy
+local reference deployments; they must not be used against an authority
+whose operator selected guarded mode. The guarded host API does not yet
+admit the bounded Core inspection: downstream execution needs a separate
+fencing/receipt contract, not a CAS performed after a possible effect.
+Historical read-only observation/receipt APIs are not online freshness
+checks. The current implementation hashes the complete logical state
+twice per guarded transaction; benchmark ledger growth and anchor latency
+before production. No automatic recovery, consensus, distributed lock,
+hostile-operator defense or external-effect atomicity is claimed.
+
+The in-memory test adapter only exercises the protocol and failure paths.
+An independently administered anchor implementation, authenticated
+transport, credential provisioning, deployment wiring, forced-crash and
+physical cross-host acceptance remain outstanding.

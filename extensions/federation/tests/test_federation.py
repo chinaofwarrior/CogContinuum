@@ -904,3 +904,90 @@ def test_offline_authority_checkpoint_rejects_rollback(tmp_path, capsys):
     missing = tmp_path / "missing.db"
     assert main(["commit-checkpoint", "--authority", str(missing)]) == 1
     assert not missing.exists()
+
+
+class _TestAuthorityAnchor:
+    """In-memory fault injector only; not a durable or independent service."""
+    def __init__(self, checkpoint):
+        self.checkpoint = checkpoint
+        self.failure = None
+
+    def read(self):
+        if self.failure == "read":
+            raise OSError("Anchor unavailable")
+        return self.checkpoint
+
+    def compare_and_set(self, old_digest, new_digest):
+        if self.failure == "reject" or self.checkpoint != old_digest:
+            return False
+        self.checkpoint = new_digest
+        if self.failure == "lost_reply":
+            raise OSError("Anchor reply lost")
+        return True
+
+
+def test_guarded_authority_transactions_reject_restored_history(tmp_path):
+    from cogcontinuum_federation.ownership import authority_checkpoint
+
+    path = tmp_path / "authority.db"
+    backup = tmp_path / "old.db"
+    pub = public_hex(new_key())
+    owner = subject_id(pub)
+    CommitmentCoordinator(path)
+    anchor = _TestAuthorityAnchor(authority_checkpoint(path))
+    authority = CommitmentCoordinator.open_existing(path, anchor=anchor)
+    assert authority.initialize("task", owner) == 1
+    assert anchor.checkpoint == authority_checkpoint(path)
+    authority.authorize_remote("task", owner_key=pub, epoch=1, client_cert="a"*64)
+    with sqlite3.connect(path) as source, sqlite3.connect(backup) as target:
+        source.backup(target)
+    os.chmod(backup, 0o600)
+    args = dict(owner=owner, epoch=1, action_id="1"*64, payload_digest="2"*64)
+    assert authority.commit("task", **args) == "committed"
+    assert anchor.checkpoint == authority_checkpoint(path)
+    assert authority.commit("task", **args) == "already_committed"
+    authority.revoke_remote("task", owner_key=pub, epoch=1, client_cert="a"*64)
+    assert anchor.checkpoint == authority_checkpoint(path)
+    assert authority.handoff("task", expected_owner=owner, expected_epoch=1,
+                             successor="b"*64) == 2
+    assert anchor.checkpoint == authority_checkpoint(path)
+    stale = CommitmentCoordinator.open_existing(backup, anchor=anchor)
+    with pytest.raises(ValueError, match="anchor mismatch"):
+        stale.commit("task", **args)
+    with pytest.raises(ValueError, match="anchor mismatch"):
+        stale.revoke_remote("task", owner_key=pub, epoch=1, client_cert="a"*64)
+    assert authority_checkpoint(backup) != anchor.checkpoint
+
+
+@pytest.mark.parametrize("failure,error,match", [
+    ("read", OSError, "Anchor unavailable"),
+    ("reject", ValueError, "compare-and-set failed"),
+    ("lost_reply", OSError, "Anchor reply lost"),
+])
+def test_guarded_authority_failure_rolls_back_and_never_rewinds_anchor(
+        tmp_path, failure, error, match):
+    from cogcontinuum_federation.ownership import authority_checkpoint
+
+    path = tmp_path / "authority.db"
+    CommitmentCoordinator(path).initialize("task", "a"*64)
+    original = authority_checkpoint(path)
+    anchor = _TestAuthorityAnchor(original)
+    authority = CommitmentCoordinator.open_existing(path, anchor=anchor)
+    anchor.failure = failure
+    args = dict(owner="a"*64, epoch=1, action_id="1"*64, payload_digest="2"*64)
+    with pytest.raises(error, match=match):
+        authority.commit("task", **args)
+    assert authority_checkpoint(path) == original
+    anchor.failure = None
+    reopened = CommitmentCoordinator.open_existing(path, anchor=anchor)
+    if failure == "lost_reply":
+        advanced = anchor.checkpoint
+        assert advanced != original
+        with pytest.raises(ValueError, match="anchor mismatch"):
+            reopened.commit("task", **args)
+        assert anchor.checkpoint == advanced
+        assert authority_checkpoint(path) == original
+    else:
+        assert anchor.checkpoint == original
+        assert reopened.commit("task", **args) == "committed"
+        assert anchor.checkpoint == authority_checkpoint(path)
