@@ -256,6 +256,55 @@ def test_single_authority_fences_commitment_handoff(tmp_path):
                     payload_digest="4"*64) == "committed"
 
 
+@pytest.mark.parametrize("disappear_after_check", [False, True])
+def test_authority_operations_never_recreate_missing_database(
+        tmp_path, monkeypatch, disappear_after_check):
+    from cogcontinuum_federation import ledger
+
+    path = tmp_path / "authority.db"
+    backup = tmp_path / "authority-preserved.db"
+    pub = public_hex(new_key())
+    owner = subject_id(pub)
+    authority = CommitmentCoordinator(path)
+    authority.initialize("task", owner)
+    authority.authorize_remote("task", owner_key=pub, epoch=1, client_cert="a"*64)
+    authority = CommitmentCoordinator.open_existing(path)
+    original = path.read_bytes()
+    if disappear_after_check:
+        check = ledger._private_database_file
+
+        def disappear(path_arg, *, create=True):
+            check(path_arg, create=create)
+            assert not create
+            path.rename(backup)
+
+        with monkeypatch.context() as m:
+            m.setattr(ledger, "_private_database_file", disappear)
+            with pytest.raises(sqlite3.OperationalError):
+                authority.commit("task", owner=owner, epoch=1, action_id="1"*64,
+                                 payload_digest="2"*64)
+    else:
+        path.rename(backup)
+    for operation in (
+        lambda: authority.initialize("new", owner),
+        lambda: authority.commit("task", owner=owner, epoch=1, action_id="1"*64,
+                                 payload_digest="2"*64),
+        lambda: authority.handoff("task", expected_owner=owner, expected_epoch=1,
+                                  successor=subject_id(public_hex(new_key()))),
+        lambda: authority.authorize_remote("task", owner_key=pub, epoch=1,
+                                           client_cert="b"*64),
+        lambda: authority.revoke_remote("task", owner_key=pub, epoch=1,
+                                        client_cert="a"*64),
+    ):
+        with pytest.raises(FileNotFoundError):
+            operation()
+        assert not path.exists()
+    assert backup.read_bytes() == original
+    backup.rename(path)
+    assert authority.commit("task", owner=owner, epoch=1, action_id="1"*64,
+                            payload_digest="2"*64) == "committed"
+
+
 def test_authorized_export_rechecks_scope_and_approved_revision(nodes, tmp_path):
     ka, kb, a, b, sa, sb, p, q, _, channel = nodes
     foreign = sa.db.create_project("foreign-source")["id"]
