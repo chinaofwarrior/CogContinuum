@@ -2513,3 +2513,122 @@ def test_supervised_authority_admits_multiple_exact_jobs(
         if child.poll() is None:
             child.kill()
         child.communicate(timeout=10)
+
+
+@pytest.mark.parametrize("change", ["none", "handoff", "revoked", "source", "successor"])
+def test_fenced_core_inspection_uses_live_authority_and_original_governor(
+        tls_material, tmp_path, monkeypatch, change):
+    import hashlib
+    import sqlite3
+    from cogcontinuum_federation import ownership as own
+    from cogcontinuum_federation.identity import subject_id
+    from memory_server import action_governor as governor
+    from memory_server.responsibility import ResponsibilityLedger
+
+    client, server, client_cert, server_cert = tls_material
+    writer, successor = new_key(), new_key()
+    pub = public_hex(writer)
+    owner = subject_id(pub)
+    authority = own.CommitmentCoordinator(tmp_path / "authority.db")
+    authority.initialize("task", owner)
+    authority.authorize_remote("task", owner_key=pub, epoch=1, client_cert=client_cert)
+    db = MemoryDB(str(tmp_path / "core.db"))
+    try:
+        project = db.create_project("synthetic-inspection")["id"]
+        store = CognitiveStore(db)
+        asset = store.put(project, "method", "method", "Inspect fixture",
+                          "Synthetic rationale", ["synthetic-evidence"])
+        ResponsibilityLedger(store).commit(
+            project, expected_digest=None, task_id="task-a", goal="Synthetic goal",
+            next_action="Inspect fixture", blockers=[], source_revision="a"*40,
+            cognitive_refs=["cognitive:{asset_id}@{revision}:{digest}".format(**asset)])
+        review = governor.prepare_action(
+            project, governor.compile_action_context(store, project),
+            operation="inspect", resource="responsibility", arguments={})
+        proposal, pin = review["proposal"], review["digest"]
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            host, port = listener.getsockname()
+            def request(key, epoch):
+                return own.make_commit_request(
+                    key, domain="task", epoch=epoch, action_id=pin,
+                    payload_digest=pin, host=host, port=port,
+                    client_cert=client_cert, server_cert=server_cert)
+            raw = request(writer, 1)
+            def execute(raw=raw, signer=pub, **overrides):
+                args = dict(owner_key=signer, authorized_domain="task",
+                            approved_request_sha256=hashlib.sha256(raw).hexdigest(),
+                            reviewed_digest=pin, authorized_project_id=project,
+                            current_source_revision="a"*40)
+                return own.execute_fenced_inspection(
+                    authority, store, proposal, raw, **(args | overrides))
+            with pytest.raises(ValueError, match="current-owner commitment"):
+                execute()
+            with pytest.raises(ValueError, match="reviewed inspection"):
+                execute(approved_request_sha256="0"*64)
+            with pytest.raises(ValueError, match="reviewed inspection"):
+                execute(authorized_domain="other")
+            assert governor.read_action_claim(store, authorized_project_id=project) is None
+
+            def exchange(raw, pub):
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    future = executor.submit(
+                        own.admit_remote_commit, listener, authority, raw,
+                        owner_key=pub, context=server, timeout=5,
+                        approved_digest=own.prepare_remote_commit(
+                            raw, owner_key=pub, coordinator=authority))
+                    status = own.submit_remote_commit(
+                        raw, owner_key=pub, context=client, timeout=5,
+                        approved_digest=own.prepare_remote_commit(raw, owner_key=pub))
+                    assert future.result(timeout=7) == status
+                    return status
+            assert exchange(raw, pub) == "committed"
+            if change in ("handoff", "successor"):
+                next_pub = public_hex(successor)
+                authority.handoff("task", expected_owner=owner, expected_epoch=1,
+                                  successor=subject_id(next_pub))
+                if change == "successor":
+                    authority.authorize_remote("task", owner_key=next_pub, epoch=2,
+                                               client_cert=client_cert)
+                    next_raw = request(successor, 2)
+                    assert exchange(next_raw, next_pub) == "already_committed"
+                    with pytest.raises(ValueError, match="current-owner commitment"):
+                        execute(raw=next_raw, signer=next_pub)
+                else:
+                    with pytest.raises(ValueError, match="Stale"):
+                        execute()
+            elif change == "revoked":
+                authority.revoke_remote("task", owner_key=pub, epoch=1,
+                                        client_cert=client_cert)
+                with pytest.raises(ValueError, match="grant missing or revoked"):
+                    execute()
+            elif change == "source":
+                with pytest.raises(ValueError, match="source revision changed"):
+                    execute(current_source_revision="b"*40)
+            else:
+                actual = governor.execute_local_inspection
+                def inspect_under_lock(*args, **kwargs):
+                    # Another authority writer cannot begin while Core executes.
+                    other = sqlite3.connect(authority.path, timeout=0, isolation_level=None)
+                    try:
+                        with pytest.raises(sqlite3.OperationalError, match="locked"):
+                            other.execute("BEGIN IMMEDIATE")
+                    finally:
+                        other.close()
+                    return actual(*args, **kwargs)
+                monkeypatch.setattr(governor, "execute_local_inspection", inspect_under_lock)
+                observed = execute()
+                assert observed["execution"] == "local_inspection_observed"
+                assert observed["receipt"]["owner_id"] == owner
+                assert governor.read_local_inspection(
+                    store, authorized_project_id=project, reviewed_digest=pin) == observed
+                with pytest.raises(ValueError, match="already consumed"):
+                    execute()
+                return
+            assert governor.read_action_claim(store, authorized_project_id=project,
+                                              reviewed_digest=pin) is None
+            assert governor.read_local_inspection(
+                store, authorized_project_id=project, reviewed_digest=pin) is None
+    finally:
+        db.close()
