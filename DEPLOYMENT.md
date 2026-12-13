@@ -1123,6 +1123,81 @@ rotation and revocation must be independently managed by the trusted
 operators. There is no automatic signer trust distribution or remote
 receipt service. Keep all real files outside the checkout.
 
+### Fence the bounded Core responsibility inspection at the authority
+
+A commitment or signed historical receipt is **not** live execution permission.
+The optional trusted authority-host API `execute_fenced_inspection` joins
+the existing Core Action Governor's actual bounded inspection to the sole
+federation authority. It does not add an external tool executor or an MCP
+tool. Keep one operator-controlled authority database and one canonical
+Core store for the selected project; do not run this on independent
+replicas of the protected store.
+
+1. On the authority host, compile the existing Core action context and
+   prepare and independently review an `inspect / responsibility` proposal
+   with empty arguments. The trusted host pins the actual Core store,
+   project, responsibility domain, source revision and reviewed digest.
+2. Prepare the ordinary signed remote commitment with both
+   `action_id` and `payload_digest` equal to that exact proposal digest.
+   Transfer only approved digest-only request bytes, with explicit
+   independent disclosure consent. Use the existing writer and authority
+   intake and membership approval workflow to record it. Do not transfer
+   the private proposal or its context automatically.
+3. Separately approve the actual execution, pin the exact signed request's
+   SHA-256 and the independently provisioned writer public key. On the
+   trusted authority host call:
+
+```python
+from cogcontinuum_federation.ownership import execute_fenced_inspection
+
+result = execute_fenced_inspection(
+    authority, core_store, reviewed_proposal, signed_request_bytes,
+    owner_key=pinned_writer_public_key,
+    authorized_domain=reviewed_domain,
+    approved_request_sha256=reviewed_request_sha256,
+    reviewed_digest=reviewed_proposal_digest,
+    authorized_project_id=reviewed_project_id,
+    current_source_revision=host_attested_source_revision,
+)
+```
+
+All variables above are private host-selected inputs, not model authority.
+The request is signature-checked and matched to the exact proposal digest.
+Inside the sole authority's SQLite write transaction, the API checks
+current owner and epoch, live certificate-specific grant, and an existing
+matching commitment recorded by that same owner and epoch. A successor's
+duplicate acknowledgement for a previous owner's record is not permission
+to execute it. The authority write lock remains held while the unchanged
+Core governor revalidates current context, claims the proposal and writes
+the actual bounded local observation and terminal claim atomically in the
+separate Core file. Handoff and revocation must serialize behind this
+operation. Do not hold a Core write transaction while acquiring the
+authority lock; the lock order is authority then Core. Keep the
+operation short. The Core and authority files must be distinct.
+
+A stale proposal, absent or conflicting commitment, wrong pin, revoked
+grant or old owner fails closed. A crash after Core's commit may leave the
+caller uncertain; use the existing `read_local_inspection` on that same
+private Core store to recover its original observation. Never repeat
+execution to obtain a receipt or treat an absent receipt during possible
+in-flight execution as proof of no effect. The consumed Core proposal
+cannot execute twice in that store. The federation transaction does not
+mutate the authority record during execution; this is not a cross-database
+atomic commit protocol.
+
+This slice only executes the existing local responsibility inspection.
+Its receipt is a local database observation, not independent outcome
+evidence, a Git observation, or a signed external result. The trusted
+operator must route protected actions exclusively through the fenced
+entry point; direct Core and generic commitment APIs remain local
+reference contracts, not access-control barriers to a hostile host.
+No generic callback, shell, HTTP request, provider call or other external
+effect is enabled. Arbitrary downstream resources must themselves
+enforce fencing and durable action identities before they can be admitted;
+the same proposal digest does not deduplicate different logical proposals
+or separate stores. Database rollback, automatic failover, cross-host
+execution and real-model behavior remain unverified.
+
 ## Acceptance and remaining production work
 
 | Stage | Required evidence |
