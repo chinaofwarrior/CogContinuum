@@ -5,6 +5,7 @@ approved digests and never import, authorize peers, or create signing keys.
 """
 import argparse
 from contextlib import contextmanager
+import hashlib
 import hmac
 import os
 from pathlib import Path
@@ -92,6 +93,13 @@ def parser():
     commit_status = commands.add_parser("commit-authority-status", help="Read exact action at the local sole authority")
     for arg in ("authority", "request", "owner-key"):
         commit_status.add_argument("--" + arg, required=True)
+    for name in ("commit-reconcile-review", "commit-reconcile"):
+        cmd = commands.add_parser(name, help="Reconcile one claimed authority job against its sole local ledger")
+        for arg in ("inbox", "job", "authority", "ca", "cert", "key"):
+            cmd.add_argument("--" + arg, required=True)
+        cmd.add_argument("--timeout", type=int, choices=range(1, 121), default=30)
+        if name == "commit-reconcile":
+            cmd.add_argument("--approved-digest", required=True)
     supervisor_status = commands.add_parser("supervisor-status", help="Private local intake history observation; no network")
     supervisor_status.add_argument("--inbox", required=True)
     for name in ("supervisor-archive-review", "supervisor-archive"):
@@ -450,6 +458,21 @@ def _marker_bytes(inbox, job):
     return markers
 
 
+def _terminal_status(value, job):
+    if value == {"job": job, "status": "completed"}:
+        return "completed"
+    if value == {"job": job, "status": "retired"}:
+        return "retired"
+    if (type(value) is dict
+            and set(value) == {"job", "status", "request_sha256", "approval", "current_owner"}
+            and value["job"] == job and value["status"] == "reconciled_recorded"
+            and type(value["current_owner"]) is bool):
+        hex_value(value["request_sha256"])
+        hex_value(value["approval"])
+        return "reconciled_recorded"
+    raise ValueError("Invalid intake result")
+
+
 def _validate_archive(record, job):
     if (type(record) is not dict or set(record) != {"schema", "job", "markers"}
             or record["schema"] != "cogcontinuum/federation/supervisor-archive/1"
@@ -467,10 +490,9 @@ def _validate_archive(record, job):
             raise ValueError("Invalid archived marker")
         decoded[suffix] = raw
     _job_envelope(decoded[_JOB])
-    if (decode(decoded[_CLAIM]) != {"job": job}
-            or decode(decoded[_RESULT]) not in (
-                {"job": job, "status": "completed"}, {"job": job, "status": "retired"})):
+    if decode(decoded[_CLAIM]) != {"job": job}:
         raise ValueError("Terminal job history required")
+    _terminal_status(decode(decoded[_RESULT]), job)
     return record
 
 
@@ -559,27 +581,23 @@ def _supervisor_history(inbox):
     for job in claims:
         if decode(_read_private(inbox / (job + _CLAIM), 1024)) != {"job": job}:
             raise ValueError("Invalid intake claim")
-    completed, retired = set(), set()
+    terminal = {"completed": set(), "retired": set(), "reconciled_recorded": set()}
     for job in results:
         value = decode(_read_private(inbox / (job + _RESULT), 1024))
-        if value == {"job": job, "status": "completed"}:
-            completed.add(job)
-        elif value == {"job": job, "status": "retired"}:
-            retired.add(job)
-        else:
-            raise ValueError("Invalid intake result")
-    return jobs - claims, claims - results, completed, retired, entries
+        terminal[_terminal_status(value, job)].add(job)
+    return (jobs - claims, claims - results, terminal["completed"], terminal["retired"],
+            terminal["reconciled_recorded"], entries)
 
 
 def _supervisor_jobs(inbox):
-    pending, uncertain, _, _, _ = _supervisor_history(inbox)
+    pending, uncertain, _, _, _, _ = _supervisor_history(inbox)
     return pending, uncertain
 
 
 def _supervisor_status(args):
     """Observe existing local history without creating or changing any marker."""
     inbox = _supervisor_inbox(args.inbox)
-    pending, unresolved, completed, retired, entries = _supervisor_history(inbox)
+    pending, unresolved, completed, retired, reconciled, entries = _supervisor_history(inbox)
     try:
         with _local_owner(inbox / ".supervisor.lock", probe=True):
             ownership = "unheld_at_probe"
@@ -591,7 +609,7 @@ def _supervisor_status(args):
     # transaction or a liveness assertion. An unresolved claim can be active.
     return {"status": "local_snapshot", "pending": len(pending),
             "unresolved_claims": len(unresolved), "completed": len(completed),
-            "retired": len(retired), "ownership": ownership,
+            "retired": len(retired), "reconciled_recorded": len(reconciled), "ownership": ownership,
             "entries": entries, "entry_limit": _SUPERVISOR_ENTRY_LIMIT,
             "history_scope": "active_directory"}
 
@@ -600,7 +618,7 @@ def _supervisor_retire(args):
     inbox = _supervisor_inbox(args.inbox)
     job = hex_value(args.job)
     with _local_owner(inbox / ".supervisor.lock"):
-        _, uncertain, _, _, entries = _supervisor_history(inbox)
+        _, uncertain, _, _, _, entries = _supervisor_history(inbox)
         if job not in uncertain:
             raise ValueError("Uncertain claimed job required")
         approval = digest(["cogcontinuum/supervisor-retire/1", str(inbox), job])
@@ -685,6 +703,41 @@ def _authority_worklist(args):
     return manifest, raw, payload, coordinator, paths, approval
 
 
+def _reconcile_authority_claim(args):
+    """Resolve local intake responsibility only, never an external effect or ACK."""
+    inbox = _supervisor_inbox(args.inbox)
+    job = hex_value(args.job)
+    with _local_owner(inbox / ".supervisor.lock"):
+        _, uncertain, _, _, _, entries = _supervisor_history(inbox)
+        if job not in uncertain:
+            raise ValueError("Uncertain claimed job required")
+        envelope = _job_envelope(_read_private(inbox / (job + _JOB), 8192))
+        work = argparse.Namespace(**vars(args))
+        work.manifest = envelope["manifest"]
+        manifest, raw, _, coordinator, _, original = _authority_worklist(work)
+        if not hmac.compare_digest(original, job):
+            raise ValueError("Claim does not match the original authority worklist")
+        observation = observe_remote_commit(coordinator.path, raw, owner_key=manifest["owner_key"])
+        if observation["status"] != "recorded":
+            raise ValueError("Exact commitment not observed; leave claim unresolved")
+        request_sha256 = hashlib.sha256(raw).hexdigest()
+        approval = digest(["cogcontinuum/authority-reconcile/1", str(inbox), job,
+                           coordinator.path, request_sha256, observation])
+        if args.command.endswith("review"):
+            return {"status": "review_only", "approval": approval, "observation": observation}
+        if not hmac.compare_digest(hex_value(args.approved_digest), approval):
+            raise ValueError("Independent reconciliation approval required")
+        if entries >= _SUPERVISOR_ENTRY_LIMIT:
+            raise _SupervisorCapacity("No space in history for reconciliation marker")
+        # A record with the same domain/action/payload may have been committed
+        # by another owner. Preserve the distinction from an actual network ACK.
+        _supervisor_publish(inbox, inbox / (job + _RESULT), {
+            "job": job, "status": "reconciled_recorded", "request_sha256": request_sha256,
+            "approval": approval, "current_owner": observation["current_owner"],
+        })
+        return {"status": "reconciled_recorded"}
+
+
 def _run_authority_worklist(args, stop_requested):
     manifest, raw, payload, coordinator, paths, approval = _authority_worklist(args)
     if not hmac.compare_digest(hex_value(args.approved_digest), approval):
@@ -719,7 +772,7 @@ def _supervise(args, stop_requested):
     with _local_owner(inbox / ".supervisor.lock"):
         _emit({"status": "supervising_private_inbox"})
         while not stop_requested():
-            pending, uncertain, _, _, entries = _supervisor_history(inbox)
+            pending, uncertain, _, _, _, entries = _supervisor_history(inbox)
             if uncertain:
                 return 1, {"status": "blocked", "completed": completed}
             if not pending:
@@ -766,6 +819,9 @@ def main(argv=None):
         if args.command == "commit-authority-status":
             _emit(observe_remote_commit(args.authority, _read_private(Path(args.request), 4096),
                                         owner_key=args.owner_key))
+            return 0
+        if args.command.startswith("commit-reconcile"):
+            _emit(_reconcile_authority_claim(args))
             return 0
         if args.command == "supervisor-status":
             _emit(_supervisor_status(args))
