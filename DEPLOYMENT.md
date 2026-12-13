@@ -1214,6 +1214,14 @@ proves local process/socket behavior only. The wider federation suite covers
 conflicts, revocation, causal order and fenced commitment ownership. Synthetic
 test approvals do not authorize disclosure of real memories.
 
+After initial explicit coordinator provisioning, operational authority
+transactions open the existing canonical database without SQLite create
+permission. A missing authority file fails closed, including disappearance
+between the file check and SQLite open. Preserve the original volume and
+reconcile with the operator; do not initialize a fresh authority in response
+to a missing file. This is not protection against replacing or rolling back
+an existing authority database.
+
 Physical multi-host deployment and ongoing public federation are not asserted.
 Sustained sessions, quotas, monitoring, independent identity verification,
 automated revocation delivery and confirmation, partition/failover evaluation and external-effect fencing
