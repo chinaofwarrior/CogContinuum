@@ -2329,7 +2329,7 @@ def test_commit_authority_observation_is_read_only_and_not_execution_permission(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Private POSIX durable intake")
-@pytest.mark.parametrize("second_change", ["none", "handoff", "revoke"])
+@pytest.mark.parametrize("second_change", ["none", "handoff", "revoke", "checkpoint", "checkpoint_fresh"])
 def test_supervised_authority_admits_multiple_exact_jobs(
         tls_material, tmp_path, second_change):
     import signal
@@ -2354,6 +2354,9 @@ def test_supervised_authority_admits_multiple_exact_jobs(
               "--ca", str(tmp_path / "ca.pem"),
               "--cert", str(tmp_path / "synthetic-server.pem"),
               "--key", str(tmp_path / "synthetic-server.key"), "--timeout", "10"]
+    guarded = second_change.startswith("checkpoint")
+    if guarded:
+        common.append("--require-checkpoint")
     cmd = [sys.executable, "-m", "cogcontinuum_federation.cli",
            "supervise-commit-authority", *common]
 
@@ -2369,12 +2372,20 @@ def test_supervised_authority_admits_multiple_exact_jobs(
         request = tmp_path / (str(index) + ".commit-request.local.json")
         manifest = tmp_path / (str(index) + ".commit-work.local.json")
         private_file(request, raw)
-        private_file(manifest, canonical({
+        admission = {
             "schema": "cogcontinuum/federation/commit-admission-worklist/1",
             "request": str(request), "owner_key": pub,
-            "admit_approval": own.prepare_remote_commit(
-                raw, owner_key=pub, coordinator=authority),
-        }))
+            "admit_approval": own.prepare_remote_commit(raw, owner_key=pub, coordinator=authority),
+        }
+        if guarded:
+            private_file(manifest, canonical(admission))
+            assert _cli("commit-admit-review", *common, "--manifest", str(manifest),
+                        check=False).returncode == 1
+            checkpoint = own.authority_checkpoint(db)
+            reviewed = own.CommitmentCoordinator.open_existing(db, expected_checkpoint=checkpoint)
+            admission["expected_checkpoint"] = checkpoint
+            admission["admit_approval"] = own.prepare_remote_commit(raw, owner_key=pub, coordinator=reviewed)
+        private_file(manifest, canonical(admission))
         review_args = ["commit-admit-review", *common, "--manifest", str(manifest)]
         before = db.read_bytes()
         missing = tmp_path / "missing.db"
@@ -2422,14 +2433,16 @@ def test_supervised_authority_admits_multiple_exact_jobs(
         assert next_event() == {"status": "job_completed", "completed": 1}
         assert json.loads(result.read_bytes())["status"] == "completed"
 
+        if second_change == "checkpoint_fresh":
+            second = prepare_job(2)
         raw, claim, result = publish(second)
         assert next_event()["status"] == "listening_for_approved_commitment"
         assert claim.is_file() and not result.exists()
-        if second_change != "none":
+        if second_change not in ("none", "checkpoint_fresh"):
             if second_change == "handoff":
                 authority.handoff("task", expected_owner=subject_id(pub), expected_epoch=1,
                                   successor=subject_id(public_hex(new_key())))
-            else:
+            elif second_change == "revoke":
                 authority.revoke_remote("task", owner_key=pub, epoch=1, client_cert=client_cert)
             with pytest.raises((ValueError, OSError)):
                 own.submit_remote_commit(
@@ -2440,7 +2453,7 @@ def test_supervised_authority_admits_multiple_exact_jobs(
             assert json.loads(out.splitlines()[-1]) == {"status": "blocked", "completed": 1}
             assert not result.exists()
             assert own.observe_remote_commit(authority.path, raw, owner_key=pub) == {
-                "status": "not_observed", "current_owner": second_change == "revoke"}
+                "status": "not_observed", "current_owner": second_change != "handoff"}
             restarted = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
             assert restarted.returncode == 1
             assert json.loads(restarted.stdout.splitlines()[-1]) == {"status": "blocked", "completed": 0}
@@ -2465,7 +2478,7 @@ def test_supervised_authority_admits_multiple_exact_jobs(
             raw, claim, result = publish(third)
             job = third[2]
             cli._supervisor_publish(inbox, claim, {"job": job})
-            reconcile = [*common, "--job", job]
+            reconcile = [arg for arg in common if arg != "--require-checkpoint"] + ["--job", job]
             review_cmd = ["commit-reconcile-review", *reconcile]
             assert _cli(*review_cmd, check=False).returncode == 1
             assert not result.exists()
