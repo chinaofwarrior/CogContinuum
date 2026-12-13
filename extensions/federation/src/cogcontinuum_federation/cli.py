@@ -16,6 +16,7 @@ from time import sleep
 
 from .identity import hex_value, load_private
 from .ledger import FederationLedger
+from .ownership import _verify_commit_request, observe_remote_commit, prepare_remote_commit, submit_remote_commit
 from .protocol import canonical, decode, digest
 from .transport import (
     CLOSURE_SCHEMA, _OwnerBusy, _local_owner, _offer, _output, _read_private, certificate_digest, client_tls, prepare_receive, prepare_send, receive_once,
@@ -69,7 +70,7 @@ def parser():
         cmd.add_argument("--timeout", type=int, choices=range(1, 121), default=30)
         if name == "receive-run":
             cmd.add_argument("--approved-digest", required=True)
-    for name in ("supervise-recovery", "supervise-receive"):
+    for name in ("supervise-recovery", "supervise-receive", "supervise-commit"):
         cmd = commands.add_parser(name, help="Private local approved-worklist intake")
         for arg in ("inbox", "ca", "cert", "key"):
             cmd.add_argument("--" + arg, required=True)
@@ -77,6 +78,13 @@ def parser():
             cmd.add_argument("--ledger", required=True)
             cmd.add_argument("--local-public-key", required=True)
         cmd.add_argument("--timeout", type=int, choices=range(1, 121), default=30)
+    commit_review = commands.add_parser("commit-run-review", help="Review one exact private commitment job; no network")
+    for arg in ("inbox", "manifest", "ca", "cert", "key"):
+        commit_review.add_argument("--" + arg, required=True)
+    commit_review.add_argument("--timeout", type=int, choices=range(1, 121), default=30)
+    commit_status = commands.add_parser("commit-authority-status", help="Read exact action at the local sole authority")
+    for arg in ("authority", "request", "owner-key"):
+        commit_status.add_argument("--" + arg, required=True)
     supervisor_status = commands.add_parser("supervisor-status", help="Private local intake history observation; no network")
     supervisor_status.add_argument("--inbox", required=True)
     for name in ("supervisor-archive-review", "supervisor-archive"):
@@ -601,11 +609,56 @@ def _supervisor_retire(args):
         return {"status": "retired"}
 
 
+def _commit_worklist(args):
+    """Exactly one independently reviewed signed action in a private inbox."""
+    inbox = _supervisor_inbox(args.inbox)
+    manifest = decode(_read_private(Path(args.manifest), 8192))
+    if (type(manifest) is not dict or set(manifest) != {"schema", "request", "owner_key", "send_approval"}
+            or manifest["schema"] != "cogcontinuum/federation/commit-worklist/1"
+            or type(manifest["request"]) is not str
+            or not Path(manifest["request"]).is_absolute()):
+        raise ValueError("Invalid private commitment worklist")
+    raw = _read_private(Path(manifest["request"]), 4096)
+    owner_key = hex_value(manifest["owner_key"])
+    payload = _verify_commit_request(raw, owner_key)
+    if manifest["send_approval"] != prepare_remote_commit(raw, owner_key=owner_key):
+        raise ValueError("Exact individual commitment approval required")
+    paths = {k: os.path.abspath(getattr(args, k)) for k in ("ca", "cert", "key")}
+    if certificate_digest(paths["cert"]) != payload["client_cert"]:
+        raise ValueError("Commitment client certificate differs from reviewed request")
+    approval = digest(["cogcontinuum/commit-worklist-approval/1", str(inbox),
+                       manifest, paths, args.timeout])
+    return manifest, raw, paths, approval
+
+
+def _run_commit_worklist(args, stop_requested):
+    manifest, raw, paths, approval = _commit_worklist(args)
+    if not hmac.compare_digest(hex_value(args.approved_digest), approval):
+        raise ValueError("Unapproved commitment worklist")
+    context = client_tls(ca_file=paths["ca"], cert_file=paths["cert"], key_file=paths["key"])
+    if stop_requested():
+        return 2, {"status": "stopped"}
+    try:
+        # The shared supervisor has durably claimed this exact job before
+        # entering the transport. ACK loss or crash leaves an unresolved claim.
+        status = submit_remote_commit(raw, owner_key=manifest["owner_key"],
+                                      context=context, approved_digest=manifest["send_approval"],
+                                      timeout=args.timeout)
+        if status not in ("committed", "already_committed"):
+            raise ValueError("Unrecognized commitment acknowledgement")
+    except (ValueError, OSError, RuntimeError, sqlite3.Error, KeyboardInterrupt):
+        return 1, {"status": "blocked"}
+    return 0, {"status": status}
+
+
 def _supervise(args, stop_requested):
     inbox = _supervisor_inbox(args.inbox)
-    recovery = args.command == "supervise-recovery"
-    review = _recovery_worklist if recovery else _receive_worklist
-    run = _run_recovery_worklist if recovery else _run_receive_worklist
+    mode = args.command.removeprefix("supervise-")
+    review, run = {
+        "recovery": (_recovery_worklist, _run_recovery_worklist),
+        "receive": (_receive_worklist, _run_receive_worklist),
+        "commit": (_commit_worklist, _run_commit_worklist),
+    }[mode]
     completed = 0
     with _local_owner(inbox / ".supervisor.lock"):
         _emit({"status": "supervising_private_inbox"})
@@ -624,7 +677,7 @@ def _supervise(args, stop_requested):
             job = min(pending)
             envelope = _job_envelope(_read_private(inbox / (job + _JOB), 8192))
             work = argparse.Namespace(**vars(args))
-            work.command = "recovery-run" if recovery else "receive-run"
+            work.command = mode + "-run"
             work.manifest = envelope["manifest"]
             work.approved_digest = job
             if not hmac.compare_digest(review(work)[-1], job):
@@ -648,6 +701,13 @@ def _supervise(args, stop_requested):
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
+        if args.command == "commit-run-review":
+            _emit({"status": "review_only", "approval": _commit_worklist(args)[-1]})
+            return 0
+        if args.command == "commit-authority-status":
+            _emit(observe_remote_commit(args.authority, _read_private(Path(args.request), 4096),
+                                        owner_key=args.owner_key))
+            return 0
         if args.command == "supervisor-status":
             _emit(_supervisor_status(args))
             return 0
@@ -738,6 +798,8 @@ def main(argv=None):
         reason = ("Ledger status unavailable; review local configuration" if args.command in ("status", "offer-status")
                   else "Supervisor observation unavailable; review local configuration"
                   if args.command == "supervisor-status"
+                  else "Commitment observation or review unavailable; review local configuration"
+                  if args.command.startswith("commit-")
                   else "Recovery refused or unavailable; review local configuration"
                   if args.command.startswith("recovery-")
                   else "Revocation refused or unavailable; review local configuration"
