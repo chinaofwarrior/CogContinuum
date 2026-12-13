@@ -841,6 +841,86 @@ wrong identity/approval/pin, and a simulated lost ACK after commit.
 They use synthetic keys and one local authority, not two independently
 deployed production hosts.
 
+### Durable private writer intake and local authority reconciliation (POSIX)
+
+The writer can use the existing persistent supervisor instead of calling
+`submit_remote_commit` directly. Use a dedicated, canonical absolute
+owner-only inbox (0700) for commitment jobs; do not mix Passport receive
+or recovery work in this directory. Keep the request, manifest and all
+markers in private storage outside the checkout. Use the existing private
+atomic publication and backup procedures above. The authority still admits
+one exact independently approved request using the trusted host API.
+
+For one already signed and independently reviewed request, create an
+owner-only `*.commit-work.local.json` manifest (illustrative placeholders,
+not credentials or authorization):
+
+```json
+{
+  "schema": "cogcontinuum/federation/commit-worklist/1",
+  "request": "/private/one.commit-request.local.json",
+  "owner_key": "WRITER_PUBLIC_KEY_HEX",
+  "send_approval": "INDEPENDENT_EXACT_WRITER_APPROVAL"
+}
+```
+
+Review the exact job (including its destination inbox, signed request
+approval, certificate pin, deployment paths and timeout):
+
+```sh
+python -m cogcontinuum_federation.cli commit-run-review \
+  --inbox /private/commit-inbox --manifest /private/one.commit-work.local.json \
+  --ca /private/ca.pem --cert /private/writer.pem --key /private/writer.key --timeout 30
+```
+
+After separate approval of the returned digest, publish the same
+`supervisor-job/1` envelope as above at
+`/private/commit-inbox/APPROVED_DIGEST.job.local.json` with the exact
+manifest path. Start the authority's approved one-shot listener before the
+writer processes the job. Run the writer:
+
+```sh
+python -m cogcontinuum_federation.cli supervise-commit \
+  --inbox /private/commit-inbox \
+  --ca /private/ca.pem --cert /private/writer.pem --key /private/writer.key --timeout 30
+```
+
+The existing supervisor persists the claim before transport and writes its
+completion marker only after a verified `committed` or
+`already_committed` ACK. This marker is a local observation of commitment
+ledger admission, not an external effect receipt. An interrupted or
+refused job blocks the inbox even after restart; an exact completed or
+archived job is not repeated. No automatic retry or alternate authority is
+introduced. The operator must keep all referenced bytes private and
+immutable. This is a local responsibility per exact approved job, not a
+global retry budget or cross-host lock.
+
+For reconciliation, the authority operator can inspect one signed request
+against its existing sole database without initializing or altering it:
+
+```sh
+python -m cogcontinuum_federation.cli commit-authority-status \
+  --authority /private/authority.db --request /private/one.commit-request.local.json \
+  --owner-key WRITER_PUBLIC_KEY_HEX
+```
+
+`recorded` means the action ID and payload digest match an existing
+commitment (possibly admitted under a different owner/epoch).
+`conflict` means the ID is present with a different digest.
+`not_observed` means no matching action ID at that snapshot, **not**
+proof that an in-flight transaction will not subsequently commit.
+`current_owner` is a snapshot comparison with the signed request, not
+permission to execute. The observation is private, local and unsigned;
+do not send it to a different party without independent approval.
+Do not automatically mark an uncertain writer job completed, or retire
+it and submit a fresh action ID. Reconcile the same action with the sole
+authority and use the existing separately approved retirement only as
+a local responsibility disposition; it never asserts success.
+The existing authority remains single and operator-controlled.
+Neither the supervisor nor the read-only status command provides remote
+membership revocation, automatic failover, external-effect fencing or
+physical multi-host proof.
+
 ## Acceptance and remaining production work
 
 | Stage | Required evidence |
