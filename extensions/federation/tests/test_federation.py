@@ -856,3 +856,51 @@ def test_receiver_notice_blocks_sender_and_rejects_forged_scope(nodes):
         a.read_outbound(channel, first["event_id"], approved_digest=first["approval"])
     with pytest.raises(ValueError, match="No active"):
         a.prepare_send(sa, channel, asset_ids=["method"])
+
+
+def test_offline_authority_checkpoint_rejects_rollback(tmp_path, capsys):
+    from cogcontinuum_federation.cli import main
+    from cogcontinuum_federation.ownership import authority_checkpoint, verify_authority_checkpoint
+
+    path = tmp_path / "authority.db"
+    backup = tmp_path / "old.db"
+    key = new_key()
+    pub, owner = public_hex(key), subject_id(public_hex(key))
+    authority = CommitmentCoordinator(path)
+    authority.initialize("task", owner)
+    initial = authority_checkpoint(path)
+    authority.authorize_remote("task", owner_key=pub, epoch=1, client_cert="a"*64)
+    granted = authority_checkpoint(path)
+    assert granted != initial
+    # Take a consistent SQLite backup, not a raw copy of a live database.
+    with sqlite3.connect(path) as source, sqlite3.connect(backup) as target:
+        source.backup(target)
+    os.chmod(backup, 0o600)
+    assert authority_checkpoint(backup) == granted
+    authority.commit("task", owner=owner, epoch=1, action_id="1"*64, payload_digest="2"*64)
+    committed = authority_checkpoint(path)
+    assert committed != granted
+    authority.revoke_remote("task", owner_key=pub, epoch=1, client_cert="a"*64)
+    revoked = authority_checkpoint(path)
+    assert revoked != committed
+    authority.handoff("task", expected_owner=owner, expected_epoch=1,
+                      successor=subject_id(public_hex(new_key())))
+    current = authority_checkpoint(path)
+    assert current != revoked
+    verify_authority_checkpoint(path, expected_digest=current)
+    with pytest.raises(ValueError, match="checkpoint mismatch"):
+        verify_authority_checkpoint(backup, expected_digest=current)
+    with pytest.raises(ValueError, match="checkpoint mismatch"):
+        verify_authority_checkpoint(path, expected_digest=granted)
+    assert main(["commit-checkpoint", "--authority", str(path)]) == 0
+    assert json.loads(capsys.readouterr().out) == {"status": "observed_only", "checkpoint": current}
+    assert main(["commit-checkpoint-verify", "--authority", str(path),
+                 "--expected-digest", current]) == 0
+    assert json.loads(capsys.readouterr().out) == {"status": "checkpoint_matches"}
+    assert main(["commit-checkpoint-verify", "--authority", str(backup),
+                 "--expected-digest", current]) == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "failed"
+    assert authority_checkpoint(backup) == granted
+    missing = tmp_path / "missing.db"
+    assert main(["commit-checkpoint", "--authority", str(missing)]) == 1
+    assert not missing.exists()
