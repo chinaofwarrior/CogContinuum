@@ -904,3 +904,47 @@ def test_offline_authority_checkpoint_rejects_rollback(tmp_path, capsys):
     missing = tmp_path / "missing.db"
     assert main(["commit-checkpoint", "--authority", str(missing)]) == 1
     assert not missing.exists()
+
+
+def test_reviewed_authority_checkpoint_guards_all_mutations(tmp_path):
+    from cogcontinuum_federation.ownership import authority_checkpoint
+
+    path = tmp_path / "authority.db"
+    authority = CommitmentCoordinator(path)
+    pub = public_hex(new_key())
+    owner = subject_id(pub)
+    successor = subject_id(public_hex(new_key()))
+    authority.initialize("task", owner)
+    authority.authorize_remote("task", owner_key=pub, epoch=1, client_cert="a"*64)
+    before = authority_checkpoint(path)
+    guarded = CommitmentCoordinator.open_existing(path, expected_checkpoint=before)
+    assert guarded.commit("task", owner=owner, epoch=1, action_id="1"*64,
+                          payload_digest="2"*64) == "committed"
+    current = authority_checkpoint(path)
+    assert current != before
+    for operation in (
+        lambda: guarded.initialize("new", owner),
+        lambda: guarded.handoff("task", expected_owner=owner, expected_epoch=1,
+                                successor=successor),
+        lambda: guarded.authorize_remote("task", owner_key=pub, epoch=1, client_cert="b"*64),
+        lambda: guarded.revoke_remote("task", owner_key=pub, epoch=1, client_cert="a"*64),
+        lambda: guarded.commit("task", owner=owner, epoch=1, action_id="1"*64,
+                               payload_digest="2"*64),
+    ):
+        with pytest.raises(ValueError, match="transaction checkpoint mismatch"):
+            operation()
+        assert authority_checkpoint(path) == current
+    fresh = CommitmentCoordinator.open_existing(path, expected_checkpoint=current)
+    assert fresh.handoff("task", expected_owner=owner, expected_epoch=1,
+                         successor=successor) == 2
+    # Even a restored old state with the correct old owner/epoch is rejected
+    # by the independently retained latest checkpoint.
+    old = tmp_path / "old.db"
+    old_authority = CommitmentCoordinator(old)
+    old_authority.initialize("task", owner)
+    old_authority.authorize_remote("task", owner_key=pub, epoch=1, client_cert="a"*64)
+    assert authority_checkpoint(old) == before
+    restored = CommitmentCoordinator.open_existing(old, expected_checkpoint=authority_checkpoint(path))
+    with pytest.raises(ValueError, match="transaction checkpoint mismatch"):
+        restored.commit("task", owner=owner, epoch=1, action_id="3"*64, payload_digest="4"*64)
+    assert authority_checkpoint(old) == before
