@@ -16,7 +16,7 @@ import struct
 from cryptography.exceptions import InvalidSignature
 
 from .identity import hex_value, public_hex, public_key, subject_id
-from .ledger import _check_private_file, _project, _transaction
+from .ledger import _check_private_file, _core_path, _project, _transaction
 from .protocol import canonical, decode, digest
 from .transport import _context, _deadline, _host, _pin, _read, _remaining, _write
 
@@ -97,6 +97,13 @@ class CommitmentCoordinator:
                          (domain, owner, epoch, client_cert)).rowcount != 1:
                 raise ValueError("Unknown remote commitment grant")
 
+    @staticmethod
+    def _require_remote_grant(c, domain, owner, epoch, client_cert):
+        grant = c.execute("SELECT revoked FROM remote_commit_grants WHERE domain=? AND owner=? AND epoch=? AND client_cert=?",
+                          (domain, owner, epoch, hex_value(client_cert))).fetchone()
+        if grant is None or grant["revoked"]:
+            raise ValueError("Remote commitment grant missing or revoked")
+
     def commit(self, domain, *, owner, epoch, action_id, payload_digest):
         """Trusted local commitment; not proof of an external action or outcome."""
         return self._commit(domain, owner=owner, epoch=epoch, action_id=action_id,
@@ -109,10 +116,7 @@ class CommitmentCoordinator:
             if client_cert is not None:
                 # Same write transaction as fencing, deduplication and insertion.
                 # Missing legacy grant schema also fails closed (no migration here).
-                grant = c.execute("SELECT revoked FROM remote_commit_grants WHERE domain=? AND owner=? AND epoch=? AND client_cert=?",
-                                  (domain, owner, epoch, hex_value(client_cert))).fetchone()
-                if grant is None or grant["revoked"]:
-                    raise ValueError("Remote commitment grant missing or revoked")
+                self._require_remote_grant(c, domain, owner, epoch, client_cert)
             row = c.execute("SELECT * FROM commitments WHERE domain=? AND action_id=?",
                             (domain, action_id)).fetchone()
             if row is not None:
@@ -332,3 +336,49 @@ def verify_commit_receipt(receipt, raw, *, owner_key, authority_key):
     except InvalidSignature as exc:
         raise ValueError("Invalid commitment receipt signature") from exc
     return payload
+
+
+def execute_fenced_inspection(coordinator, store, proposal, raw, *, owner_key,
+                              authorized_domain, approved_request_sha256,
+                              reviewed_digest, authorized_project_id,
+                              current_source_revision):
+    """Trusted authority host only: execute the existing bounded Core inspection.
+
+    A recorded remote commitment is a prerequisite, not a live grant. Hold
+    the sole authority write lock through Core's own claim/observation
+    transaction, preventing handoff or revocation between check and effect.
+    The independently reviewed request must commit to this exact proposal.
+    There is no arbitrary callback, remote dispatch, or automatic retry.
+    """
+    from memory_server.action_governor import execute_local_inspection
+
+    if not isinstance(coordinator, CommitmentCoordinator):
+        raise ValueError("Authoritative commitment coordinator required")
+    p = _verify_commit_request(raw, owner_key)
+    reviewed_digest = hex_value(reviewed_digest)
+    if (p["domain"] != _project(authorized_domain)
+            or p["action_id"] != reviewed_digest
+            or p["payload_digest"] != reviewed_digest
+            or not hmac.compare_digest(hex_value(approved_request_sha256),
+                                       hashlib.sha256(raw).hexdigest())):
+        raise ValueError("Commitment differs from reviewed inspection")
+    path = _existing_authority_path(coordinator.path)
+    _core_path(store, path)
+    with _transaction(path) as c:
+        coordinator._current(c, p["domain"], p["owner"], p["epoch"])
+        coordinator._require_remote_grant(c, p["domain"], p["owner"],
+                                          p["epoch"], p["client_cert"])
+        record = c.execute(
+            "SELECT owner,epoch,payload_digest FROM commitments WHERE domain=? AND action_id=?",
+            (p["domain"], p["action_id"])).fetchone()
+        if record is None or tuple(record) != (p["owner"], p["epoch"], reviewed_digest):
+            raise ValueError("Exact current-owner commitment required")
+        # The authority transaction is a serialization guard, not a second
+        # effect ledger. Core rechecks the full current proposal and consumes
+        # it once in its own durable transaction, with its original receipt.
+        return execute_local_inspection(
+            store, proposal, reviewed_digest=reviewed_digest,
+            authorized_project_id=authorized_project_id,
+            authorized_scope=("inspect", "responsibility"),
+            current_source_revision=current_source_revision,
+            owner_id=p["owner"])
