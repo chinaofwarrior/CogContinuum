@@ -70,3 +70,4 @@ extensions/federation/**
 # Private signed commitment requests and reviewed intake manifests.
 **/*.commit-request.local.json
 **/*.commit-work.local.json
+**/*.commit-receipt.local.json
