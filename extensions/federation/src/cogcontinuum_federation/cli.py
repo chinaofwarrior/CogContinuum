@@ -16,7 +16,8 @@ from time import sleep
 
 from .identity import hex_value, load_private
 from .ledger import FederationLedger
-from .ownership import _verify_commit_request, observe_remote_commit, prepare_remote_commit, submit_remote_commit
+from .ownership import (CommitmentCoordinator, _verify_commit_request, admit_remote_commit,
+                        observe_remote_commit, prepare_remote_commit, submit_remote_commit)
 from .protocol import canonical, decode, digest
 from .transport import (
     CLOSURE_SCHEMA, _OwnerBusy, _local_owner, _offer, _output, _read_private, certificate_digest, client_tls, prepare_receive, prepare_send, receive_once,
@@ -70,18 +71,24 @@ def parser():
         cmd.add_argument("--timeout", type=int, choices=range(1, 121), default=30)
         if name == "receive-run":
             cmd.add_argument("--approved-digest", required=True)
-    for name in ("supervise-recovery", "supervise-receive", "supervise-commit"):
+    for name in ("supervise-recovery", "supervise-receive", "supervise-commit", "supervise-commit-authority"):
         cmd = commands.add_parser(name, help="Private local approved-worklist intake")
         for arg in ("inbox", "ca", "cert", "key"):
             cmd.add_argument("--" + arg, required=True)
         if name == "supervise-recovery":
             cmd.add_argument("--ledger", required=True)
             cmd.add_argument("--local-public-key", required=True)
+        if name == "supervise-commit-authority":
+            cmd.add_argument("--authority", required=True)
         cmd.add_argument("--timeout", type=int, choices=range(1, 121), default=30)
     commit_review = commands.add_parser("commit-run-review", help="Review one exact private commitment job; no network")
     for arg in ("inbox", "manifest", "ca", "cert", "key"):
         commit_review.add_argument("--" + arg, required=True)
     commit_review.add_argument("--timeout", type=int, choices=range(1, 121), default=30)
+    authority_review = commands.add_parser("commit-admit-review", help="Review one exact private authority job; no network")
+    for arg in ("inbox", "manifest", "authority", "ca", "cert", "key"):
+        authority_review.add_argument("--" + arg, required=True)
+    authority_review.add_argument("--timeout", type=int, choices=range(1, 121), default=30)
     commit_status = commands.add_parser("commit-authority-status", help="Read exact action at the local sole authority")
     for arg in ("authority", "request", "owner-key"):
         commit_status.add_argument("--" + arg, required=True)
@@ -651,6 +658,54 @@ def _run_commit_worklist(args, stop_requested):
     return 0, {"status": status}
 
 
+def _authority_worklist(args):
+    """Bind a separate receive approval to the existing sole authority."""
+    inbox = _supervisor_inbox(args.inbox)
+    manifest = decode(_read_private(Path(args.manifest), 8192))
+    if (type(manifest) is not dict or set(manifest) != {"schema", "request", "owner_key", "admit_approval"}
+            or manifest["schema"] != "cogcontinuum/federation/commit-admission-worklist/1"
+            or type(manifest["request"]) is not str
+            or not Path(manifest["request"]).is_absolute()):
+        raise ValueError("Invalid private authority worklist")
+    raw = _read_private(Path(manifest["request"]), 4096)
+    owner_key = hex_value(manifest["owner_key"])
+    payload = _verify_commit_request(raw, owner_key)
+    coordinator = CommitmentCoordinator.open_existing(args.authority)
+    # Verify an existing domain and schema without initialization, migration,
+    # admission or a network connection. This is not the live fencing check.
+    observe_remote_commit(coordinator.path, raw, owner_key=owner_key)
+    if manifest["admit_approval"] != prepare_remote_commit(
+            raw, owner_key=owner_key, coordinator=coordinator):
+        raise ValueError("Exact individual authority approval required")
+    paths = {k: os.path.abspath(getattr(args, k)) for k in ("ca", "cert", "key")}
+    if certificate_digest(paths["cert"]) != payload["server_cert"]:
+        raise ValueError("Authority certificate differs from reviewed request")
+    approval = digest(["cogcontinuum/commit-admission-worklist-approval/1", str(inbox),
+                       manifest, coordinator.path, paths, args.timeout])
+    return manifest, raw, payload, coordinator, paths, approval
+
+
+def _run_authority_worklist(args, stop_requested):
+    manifest, raw, payload, coordinator, paths, approval = _authority_worklist(args)
+    if not hmac.compare_digest(hex_value(args.approved_digest), approval):
+        raise ValueError("Unapproved authority worklist")
+    context = server_tls(ca_file=paths["ca"], cert_file=paths["cert"], key_file=paths["key"])
+    if stop_requested():
+        return 2, {"status": "stopped"}
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            _bind_listener(listener, payload["host"], payload["port"])
+            _emit({"status": "listening_for_approved_commitment"})
+            status = admit_remote_commit(listener, coordinator, raw, owner_key=manifest["owner_key"],
+                                         context=context, approved_digest=manifest["admit_approval"],
+                                         timeout=args.timeout)
+            if status not in ("committed", "already_committed"):
+                raise ValueError("Unrecognized authoritative commitment result")
+    except (ValueError, OSError, RuntimeError, sqlite3.Error, KeyboardInterrupt):
+        return 1, {"status": "blocked"}
+    return 0, {"status": status}
+
+
 def _supervise(args, stop_requested):
     inbox = _supervisor_inbox(args.inbox)
     mode = args.command.removeprefix("supervise-")
@@ -658,6 +713,7 @@ def _supervise(args, stop_requested):
         "recovery": (_recovery_worklist, _run_recovery_worklist),
         "receive": (_receive_worklist, _run_receive_worklist),
         "commit": (_commit_worklist, _run_commit_worklist),
+        "commit-authority": (_authority_worklist, _run_authority_worklist),
     }[mode]
     completed = 0
     with _local_owner(inbox / ".supervisor.lock"):
@@ -703,6 +759,9 @@ def main(argv=None):
     try:
         if args.command == "commit-run-review":
             _emit({"status": "review_only", "approval": _commit_worklist(args)[-1]})
+            return 0
+        if args.command == "commit-admit-review":
+            _emit({"status": "review_only", "approval": _authority_worklist(args)[-1]})
             return 0
         if args.command == "commit-authority-status":
             _emit(observe_remote_commit(args.authority, _read_private(Path(args.request), 4096),

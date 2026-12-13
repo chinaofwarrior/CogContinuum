@@ -34,6 +34,13 @@ class CommitmentCoordinator:
                 action_id TEXT NOT NULL, owner TEXT NOT NULL, epoch INTEGER NOT NULL,
                 payload_digest TEXT NOT NULL, PRIMARY KEY(domain,action_id))""")
 
+    @classmethod
+    def open_existing(cls, path):
+        """Select an existing canonical authority without creating or migrating it."""
+        coordinator = cls.__new__(cls)
+        coordinator.path = str(_existing_authority_path(path))
+        return coordinator
+
     def initialize(self, domain, owner):
         domain, owner = _project(domain), hex_value(owner)
         with _transaction(self.path) as c:
@@ -203,13 +210,7 @@ def admit_remote_commit(listener, coordinator, raw, *, owner_key, context,
     return status
 
 
-def observe_remote_commit(path, raw, *, owner_key):
-    """Read the sole authority's exact action record; never initialize or retry.
-
-    The result is a local snapshot, not a signed receipt, authorization,
-    proof of an external effect, or guarantee about a later transaction.
-    """
-    p = _verify_commit_request(raw, owner_key)
+def _existing_authority_path(path):
     path = Path(path).absolute()
     if path.resolve(strict=True) != path or not stat.S_ISREG(path.lstat().st_mode):
         raise ValueError("Existing canonical authority database required")
@@ -217,6 +218,17 @@ def observe_remote_commit(path, raw, *, owner_key):
         _check_private_file(path)
         for suffix in ("-journal", "-wal", "-shm"):
             _check_private_file(str(path) + suffix, optional=True)
+    return path
+
+
+def observe_remote_commit(path, raw, *, owner_key):
+    """Read the sole authority's exact action record; never initialize or retry.
+
+    The result is a local snapshot, not a signed receipt, authorization,
+    proof of an external effect, or guarantee about a later transaction.
+    """
+    p = _verify_commit_request(raw, owner_key)
+    path = _existing_authority_path(path)
     c = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True,
                         timeout=5, isolation_level=None)
     try:
