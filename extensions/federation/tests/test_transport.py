@@ -26,6 +26,15 @@ from memory_server.db import MemoryDB
 
 @pytest.fixture
 def tls_material(tmp_path):
+    return _tls_material(tmp_path)
+
+
+@pytest.fixture
+def etcd_tls_material(tmp_path):
+    return _tls_material(tmp_path, gateway_client=True)
+
+
+def _tls_material(tmp_path, *, gateway_client=False):
     # Fresh fictional local test CA and short-lived leaf certificates.
     now = datetime.now(timezone.utc)
     ca_key = ec.generate_private_key(ec.SECP256R1())
@@ -39,9 +48,12 @@ def tls_material(tmp_path):
     ca_path = tmp_path / "ca.pem"
     ca_path.write_bytes(ca.public_bytes(serialization.Encoding.PEM))
 
-    def leaf(name, usage):
+    def leaf(name, usage, *, common_name=True):
         key = ec.generate_private_key(ec.SECP256R1())
-        subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
+        # Auth-enabled etcd JSON gateways reject client leaves with a CN.
+        # Keep a nonempty subject without using CN for the gateway identity.
+        oid = NameOID.COMMON_NAME if common_name else NameOID.ORGANIZATION_NAME
+        subject = x509.Name([x509.NameAttribute(oid, name)])
         builder = (x509.CertificateBuilder().subject_name(subject).issuer_name(ca_name)
                    .public_key(key.public_key()).serial_number(x509.random_serial_number())
                    .not_valid_before(now - timedelta(minutes=5))
@@ -59,7 +71,8 @@ def tls_material(tmp_path):
             serialization.NoEncryption()))
         return {"ca_file": ca_path, "cert_file": cert_path, "key_file": key_path}
 
-    client = leaf("synthetic-client", ExtendedKeyUsageOID.CLIENT_AUTH)
+    client = leaf("synthetic-client", ExtendedKeyUsageOID.CLIENT_AUTH,
+                  common_name=not gateway_client)
     server = leaf("synthetic-server", ExtendedKeyUsageOID.SERVER_AUTH)
     return (client_tls(**client), server_tls(**server),
             certificate_digest(client["cert_file"]), certificate_digest(server["cert_file"]))
@@ -2835,7 +2848,7 @@ def test_etcd_anchor_gateway_mtls_and_authority_fail_closed(tls_material, tmp_pa
                 future.result(timeout=5)
 
 
-def test_real_etcd_anchor_gateway_persistence(tls_material, tmp_path):
+def test_real_etcd_anchor_gateway_persistence(etcd_tls_material, tmp_path):
     """Opt-in real single-member etcd; no external host or real cognition."""
     import http.client
     import shutil
@@ -2852,7 +2865,10 @@ def test_real_etcd_anchor_gateway_persistence(tls_material, tmp_path):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("ETCD_", "ETCDCTL_"))}
     env["ETCDCTL_API"] = "3"
-    client, _, _, pin = tls_material
+    client, _, _, pin = etcd_tls_material
+    client_leaf = x509.load_pem_x509_certificate(
+        (tmp_path / "synthetic-client.pem").read_bytes())
+    assert not client_leaf.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
     ca = str(tmp_path / "ca.pem")
     cert = str(tmp_path / "synthetic-client.pem")
     key = str(tmp_path / "synthetic-client.key")
