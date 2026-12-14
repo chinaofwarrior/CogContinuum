@@ -51,15 +51,21 @@ def _tls_material(tmp_path, *, gateway_client=False):
     def leaf(name, usage, *, common_name=True):
         key = ec.generate_private_key(ec.SECP256R1())
         # Auth-enabled etcd JSON gateways reject client leaves with a CN.
-        # Keep a nonempty subject without using CN for the gateway identity.
+        # Keep the dedicated gateway identities nonempty without a CN.
         oid = NameOID.COMMON_NAME if common_name else NameOID.ORGANIZATION_NAME
         subject = x509.Name([x509.NameAttribute(oid, name)])
+        usages = [usage]
+        if gateway_client and usage == ExtendedKeyUsageOID.SERVER_AUTH:
+            # etcd 3.5's embedded gateway dials its own gRPC listener using
+            # the server TLS config, so the server leaf also authenticates
+            # as a client on this private internal connection.
+            usages.append(ExtendedKeyUsageOID.CLIENT_AUTH)
         builder = (x509.CertificateBuilder().subject_name(subject).issuer_name(ca_name)
                    .public_key(key.public_key()).serial_number(x509.random_serial_number())
                    .not_valid_before(now - timedelta(minutes=5))
                    .not_valid_after(now + timedelta(hours=1))
                    .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
-                   .add_extension(x509.ExtendedKeyUsage([usage]), critical=False))
+                   .add_extension(x509.ExtendedKeyUsage(usages), critical=False))
         if usage == ExtendedKeyUsageOID.SERVER_AUTH:
             builder = builder.add_extension(x509.SubjectAlternativeName(
                 [x509.IPAddress(ipaddress.IPv4Address("127.0.0.1"))]), critical=False)
@@ -73,7 +79,8 @@ def _tls_material(tmp_path, *, gateway_client=False):
 
     client = leaf("synthetic-client", ExtendedKeyUsageOID.CLIENT_AUTH,
                   common_name=not gateway_client)
-    server = leaf("synthetic-server", ExtendedKeyUsageOID.SERVER_AUTH)
+    server = leaf("synthetic-server", ExtendedKeyUsageOID.SERVER_AUTH,
+                  common_name=not gateway_client)
     return (client_tls(**client), server_tls(**server),
             certificate_digest(client["cert_file"]), certificate_digest(server["cert_file"]))
 
@@ -2869,6 +2876,12 @@ def test_real_etcd_anchor_gateway_persistence(etcd_tls_material, tmp_path):
     client_leaf = x509.load_pem_x509_certificate(
         (tmp_path / "synthetic-client.pem").read_bytes())
     assert not client_leaf.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+    server_leaf = x509.load_pem_x509_certificate(
+        (tmp_path / "synthetic-server.pem").read_bytes())
+    assert not server_leaf.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+    assert set(server_leaf.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value) == {
+        ExtendedKeyUsageOID.SERVER_AUTH, ExtendedKeyUsageOID.CLIENT_AUTH,
+    }
     ca = str(tmp_path / "ca.pem")
     cert = str(tmp_path / "synthetic-client.pem")
     key = str(tmp_path / "synthetic-client.key")
@@ -2912,8 +2925,12 @@ def test_real_etcd_anchor_gateway_persistence(etcd_tls_material, tmp_path):
             connection.request("POST", path, json.dumps(body).encode("ascii"),
                                {"Content-Type": "application/json"})
             with connection.getresponse() as response:
-                assert response.status == 200
-                return json.loads(response.read(16385))
+                raw = response.read(16385)
+                # Only this isolated fictional service is contacted here;
+                # show the protocol error, not a successful auth token.
+                if response.status != 200:
+                    pytest.fail(f"Synthetic etcd gateway HTTP {response.status}: {raw[:1024]!r}")
+                return json.loads(raw)
         finally:
             connection.close()
 
