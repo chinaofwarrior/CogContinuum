@@ -1398,8 +1398,14 @@ a dedicated CA-signed client leaf without a CN (for example, with an
 Organization subject attribute and clientAuth EKU); retain certificate
 verification and explicit scoped etcd token authentication. Do not reuse a
 CN-bearing node certificate or disable mTLS or RBAC to bypass this guard.
-The server leaf still needs the approved IP SAN and independent pin. See
-[the v3.5.16 gateway access controller](https://github.com/etcd-io/etcd/blob/v3.5.16/server/embed/serve.go).
+The server leaf still needs the approved IP SAN and independent pin. In
+etcd 3.5.16 the embedded JSON gateway also dials its own gRPC listener
+using the server TLS configuration. For this configuration provision a
+dedicated server leaf with both serverAuth and clientAuth EKUs and no CN;
+keep the server private key on that etcd host, not on the CogContinuum
+client. This preserves mTLS on the internal hop as well as the external
+hop. See the v3.5.16 [gateway access controller](https://github.com/etcd-io/etcd/blob/v3.5.16/server/embed/serve.go)
+and [grpcGatewayDial](https://github.com/etcd-io/etcd/blob/v3.5.16/server/embed/etcd.go).
 The trusted host receives a short-lived token via its private secret
 mechanism; the adapter neither obtains nor refreshes credentials.
 
@@ -1506,8 +1512,8 @@ COGCONTINUUM_TEST_REAL_ETCD=1 python -m pytest -v \
 ```
 
 This test starts a fresh loopback-only single-member etcd subprocess with
-a fictional temporary CA, a CN-free client leaf, server keys, and a separate
-temporary data directory. The other federation TLS fixtures retain their
+a fictional temporary CA, a CN-free clientAuth leaf, a CN-free server leaf
+with serverAuth and clientAuth EKUs, and a separate temporary data directory. The other federation TLS fixtures retain their
 original CN-bearing certificates. It explicitly provisions one test digest and a scoped
 read/write user; the production adapter never provisions either. It uses
 the real authenticated JSON gateway, checks denial without a client
