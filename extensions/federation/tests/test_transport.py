@@ -3076,6 +3076,50 @@ def test_real_etcd_anchor_gateway_persistence(etcd_tls_material, tmp_path):
                                 successor="d" * 64) == 2
         assert restarted.read() == authority_checkpoint(authority_path)
         assert command("get", unrelated, "--print-value-only", admin=True).stdout.strip() == original
+        # Actual etcd CAS succeeds, but inject a failure at the client/SQLite
+        # boundary. The exact successor must survive a process restart.
+        from cogcontinuum_federation import ownership as own
+        from cogcontinuum_federation.identity import subject_id
+
+        signing = new_key()
+        pub = public_hex(signing)
+        owner = subject_id(pub)
+        client_pin = etcd_tls_material[2]
+        reopened.initialize("recover", owner)
+        reopened.authorize_remote("recover", owner_key=pub, epoch=1, client_cert=client_pin)
+        raw = own.make_commit_request(
+            signing, domain="recover", epoch=1, action_id="3"*64, payload_digest="4"*64,
+            host="127.0.0.1", port=port, server_cert=pin, client_cert=client_pin)
+        admission = own.prepare_remote_commit(raw, owner_key=pub, coordinator=reopened)
+        recovery = dict(owner_key=pub, admission_approval=admission, claim="5"*64)
+        plan = own._recover_anchored_commit(reopened, raw, **recovery)
+        before = authority_checkpoint(authority_path)
+        assert plan["plan"]["previous"] == before
+        original_cas = restarted.compare_and_set
+
+        def lost_reply(old, new):
+            assert original_cas(old, new)
+            raise RuntimeError("Injected loss after real CAS")
+
+        restarted.compare_and_set = lost_reply
+        try:
+            with pytest.raises(RuntimeError, match="Injected loss"):
+                reopened._commit("recover", owner=owner, epoch=1, action_id="3"*64,
+                                 payload_digest="4"*64, client_cert=client_pin)
+        finally:
+            restarted.compare_and_set = original_cas
+        assert authority_checkpoint(authority_path) == before
+        stop(process)
+        process = start()
+        wait_ready(process, admin=True)
+        restarted = EtcdAuthorityAnchor(**dict(kwargs, token=token()))
+        reopened = CommitmentCoordinator.open_existing(authority_path, anchor=restarted)
+        assert restarted.read() == plan["plan"]["successor"]
+        assert own._recover_anchored_commit(
+            reopened, raw, **recovery, approved_digest=plan["approval"])["status"] == "recovered"
+        assert authority_checkpoint(authority_path) == restarted.read()
+        assert own.observe_remote_commit(authority_path, raw, owner_key=pub, anchor=restarted) == {
+            "status": "recorded", "current_owner": True}
         # Simulate an independently observed anchor-ahead state, without rollback.
         final = authority_checkpoint(authority_path)
         assert restarted.compare_and_set(final, "e" * 64)
