@@ -1531,3 +1531,63 @@ not establish independently administered storage, cross-machine operation,
 multi-member quorum behavior, repair of an anchor-ahead state, or any
 real-model outcome. Use the precise CI run and source SHA as evidence;
 do not infer success from the presence of this test or its configuration.
+
+
+### Recover one anchor-ahead claimed remote commitment (trusted stopped authority)
+
+For the narrow case of a durably claimed, individually approved signed
+remote commitment whose etcd CAS succeeded but local SQLite COMMIT did not,
+the original supervisor claim and exact private request are the retained
+intent. Do not create a new claim, edit the manifest, change the approved
+anchor identity, or reuse this procedure for initialization, grants,
+revocation, handoff, local-only commits or external effects.
+
+Stop all authority writers and supervisors, disable automatic restarts,
+retain the original private inbox, manifest, request and configuration,
+and preserve independent backups of both stores. Keep the sole authority
+and independent anchor under exclusive trusted administration throughout
+review and recovery. Never reset the anchor or authorize another writer.
+
+Use the same authority, inbox, CA/cert/key, timeout, anchor configuration
+and job identifier as the original admission:
+
+```sh
+python -m cogcontinuum_federation.cli commit-reconcile-review \
+  --inbox /private/inbox --job ORIGINAL_JOB_HEX \
+  --authority /private/authority.db --ca /private/ca.pem \
+  --cert /private/server.pem --key /private/server.key \
+  --anchor-config /private/anchor-config.json --recover-anchor-ahead
+```
+
+The offline review takes the existing SQLite write lock, rehearses the
+original fenced, grant-checked insertion under a savepoint, computes exact
+predecessor and successor digests, then rolls back the candidate. It sends
+nothing over the network and does not persist the candidate. The returned
+private plan binds the original claim and admission approval to both state
+digests. It is not evidence that the CAS succeeded or consent to recover.
+
+After independent review and approval of that exact plan, run
+`commit-reconcile` with the same arguments and
+`--approved-digest INDEPENDENTLY_APPROVED_RECOVERY_HEX`.
+Under the same SQLite write lock the command recalculates the plan and
+requires a linearizable read of the original anchor to return **the exact
+successor**, not the predecessor or an unrelated later state. Only then does
+it commit the local insertion. It never issues a CAS during recovery, never
+replays the network admission or an external effect, and publishes only a
+local `reconciled_recorded` marker, not a transport ACK or execution lease.
+
+An incorrect approval, changed local state, revoked grant, stale epoch,
+conflicting action, missing claim, unavailable anchor or different successor
+leaves the candidate uncommitted. If local COMMIT succeeded but publishing
+the marker failed, use ordinary independently approved
+`commit-reconcile-review` / `commit-reconcile` without
+`--recover-anchor-ahead` to observe and reconcile the already recorded row.
+Do not resubmit the original operation. Do not resume writers until the
+operator has verified state agreement and resolved any remaining claims.
+
+This is a bounded repair for a single missing signed remote insertion, not
+general distributed transaction recovery. Other mutations, multiple missing
+transactions, lost/tampered intent, concurrent independent authority writers,
+and anchor rollback require separate trusted recovery. The existing CI
+exercises synthetic claimed-job recovery and an injected client failure
+following actual etcd CAS; neither is a physical multi-host failover test.
