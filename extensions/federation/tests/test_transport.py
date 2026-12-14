@@ -26,6 +26,15 @@ from memory_server.db import MemoryDB
 
 @pytest.fixture
 def tls_material(tmp_path):
+    return _tls_material(tmp_path)
+
+
+@pytest.fixture
+def etcd_tls_material(tmp_path):
+    return _tls_material(tmp_path, gateway_client=True)
+
+
+def _tls_material(tmp_path, *, gateway_client=False):
     # Fresh fictional local test CA and short-lived leaf certificates.
     now = datetime.now(timezone.utc)
     ca_key = ec.generate_private_key(ec.SECP256R1())
@@ -39,15 +48,24 @@ def tls_material(tmp_path):
     ca_path = tmp_path / "ca.pem"
     ca_path.write_bytes(ca.public_bytes(serialization.Encoding.PEM))
 
-    def leaf(name, usage):
+    def leaf(name, usage, *, common_name=True):
         key = ec.generate_private_key(ec.SECP256R1())
-        subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
+        # Auth-enabled etcd JSON gateways reject client leaves with a CN.
+        # Keep the dedicated gateway identities nonempty without a CN.
+        oid = NameOID.COMMON_NAME if common_name else NameOID.ORGANIZATION_NAME
+        subject = x509.Name([x509.NameAttribute(oid, name)])
+        usages = [usage]
+        if gateway_client and usage == ExtendedKeyUsageOID.SERVER_AUTH:
+            # etcd 3.5's embedded gateway dials its own gRPC listener using
+            # the server TLS config, so the server leaf also authenticates
+            # as a client on this private internal connection.
+            usages.append(ExtendedKeyUsageOID.CLIENT_AUTH)
         builder = (x509.CertificateBuilder().subject_name(subject).issuer_name(ca_name)
                    .public_key(key.public_key()).serial_number(x509.random_serial_number())
                    .not_valid_before(now - timedelta(minutes=5))
                    .not_valid_after(now + timedelta(hours=1))
                    .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
-                   .add_extension(x509.ExtendedKeyUsage([usage]), critical=False))
+                   .add_extension(x509.ExtendedKeyUsage(usages), critical=False))
         if usage == ExtendedKeyUsageOID.SERVER_AUTH:
             builder = builder.add_extension(x509.SubjectAlternativeName(
                 [x509.IPAddress(ipaddress.IPv4Address("127.0.0.1"))]), critical=False)
@@ -59,8 +77,10 @@ def tls_material(tmp_path):
             serialization.NoEncryption()))
         return {"ca_file": ca_path, "cert_file": cert_path, "key_file": key_path}
 
-    client = leaf("synthetic-client", ExtendedKeyUsageOID.CLIENT_AUTH)
-    server = leaf("synthetic-server", ExtendedKeyUsageOID.SERVER_AUTH)
+    client = leaf("synthetic-client", ExtendedKeyUsageOID.CLIENT_AUTH,
+                  common_name=not gateway_client)
+    server = leaf("synthetic-server", ExtendedKeyUsageOID.SERVER_AUTH,
+                  common_name=not gateway_client)
     return (client_tls(**client), server_tls(**server),
             certificate_digest(client["cert_file"]), certificate_digest(server["cert_file"]))
 
@@ -2833,3 +2853,174 @@ def test_etcd_anchor_gateway_mtls_and_authority_fail_closed(tls_material, tmp_pa
             finally:
                 gateway.shutdown()
                 future.result(timeout=5)
+
+
+def test_real_etcd_anchor_gateway_persistence(etcd_tls_material, tmp_path):
+    """Opt-in real single-member etcd; no external host or real cognition."""
+    import http.client
+    import shutil
+    import time
+
+    from cogcontinuum_federation.anchor import EtcdAuthorityAnchor
+    from cogcontinuum_federation.ownership import CommitmentCoordinator, authority_checkpoint
+
+    if os.environ.get("COGCONTINUUM_TEST_REAL_ETCD") != "1":
+        pytest.skip("Set COGCONTINUUM_TEST_REAL_ETCD=1 with etcd and etcdctl on PATH")
+    etcd, ctl = shutil.which("etcd"), shutil.which("etcdctl")
+    assert etcd and ctl, "Real etcd acceptance requires both binaries"
+    # Never use inherited etcd endpoint, credentials or configuration.
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("ETCD_", "ETCDCTL_"))}
+    env["ETCDCTL_API"] = "3"
+    client, _, _, pin = etcd_tls_material
+    client_leaf = x509.load_pem_x509_certificate(
+        (tmp_path / "synthetic-client.pem").read_bytes())
+    assert not client_leaf.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+    server_leaf = x509.load_pem_x509_certificate(
+        (tmp_path / "synthetic-server.pem").read_bytes())
+    assert not server_leaf.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+    assert set(server_leaf.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value) == {
+        ExtendedKeyUsageOID.SERVER_AUTH, ExtendedKeyUsageOID.CLIENT_AUTH,
+    }
+    ca = str(tmp_path / "ca.pem")
+    cert = str(tmp_path / "synthetic-client.pem")
+    key = str(tmp_path / "synthetic-client.key")
+    with socket.socket() as a, socket.socket() as b:
+        a.bind(("127.0.0.1", 0))
+        b.bind(("127.0.0.1", 0))
+        port, peer_port = a.getsockname()[1], b.getsockname()[1]
+    endpoint = f"https://127.0.0.1:{port}"
+    peer = f"http://127.0.0.1:{peer_port}"
+    data = tmp_path / "etcd-data"
+    data.mkdir(mode=0o700)
+    base = [etcd, "--name=synthetic", "--data-dir=" + str(data),
+            "--listen-client-urls=" + endpoint, "--advertise-client-urls=" + endpoint,
+            "--listen-peer-urls=" + peer, "--initial-advertise-peer-urls=" + peer,
+            "--initial-cluster=synthetic=" + peer, "--initial-cluster-token=synthetic",
+            "--cert-file=" + str(tmp_path / "synthetic-server.pem"),
+            "--key-file=" + str(tmp_path / "synthetic-server.key"),
+            "--trusted-ca-file=" + ca, "--client-cert-auth=true",
+            "--enable-grpc-gateway=true"]
+    anchor_id = "b" * 64
+    anchor_key = "/cogcontinuum/authority/1/" + anchor_id
+    unrelated = "/cogcontinuum/authority/1/" + "c" * 64
+    authority_path = tmp_path / "authority.db"
+    authority = CommitmentCoordinator(authority_path)
+    authority.initialize("task", "a" * 64)
+    original = authority_checkpoint(authority_path)
+
+    def command(*args, admin=False, check=True):
+        cmd = [ctl, "--endpoints=" + endpoint, "--cacert=" + ca,
+               "--cert=" + cert, "--key=" + key, "--dial-timeout=2s",
+               "--command-timeout=3s"]
+        if admin:
+            cmd.append("--user=root:synthetic-root-password")
+        return subprocess.run(cmd + list(args), env=env, capture_output=True,
+                              text=True, check=check, timeout=8)
+
+    def gateway(path, body, context=client):
+        connection = http.client.HTTPSConnection("127.0.0.1", port,
+                                                 context=context, timeout=5)
+        try:
+            connection.request("POST", path, json.dumps(body).encode("ascii"),
+                               {"Content-Type": "application/json"})
+            with connection.getresponse() as response:
+                raw = response.read(16385)
+                # Only this isolated fictional service is contacted here;
+                # show the protocol error, not a successful auth token.
+                if response.status != 200:
+                    pytest.fail(f"Synthetic etcd gateway HTTP {response.status}: {raw[:1024]!r}")
+                return json.loads(raw)
+        finally:
+            connection.close()
+
+    def token():
+        return gateway("/v3/auth/authenticate", {
+            "name": "anchor-writer", "password": "synthetic-writer-password",
+        })["token"]
+
+    def wait_ready(process, *, admin=False):
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            assert process.poll() is None, "Real etcd exited before readiness"
+            try:
+                response = command("endpoint", "health", admin=admin, check=False)
+                if response.returncode == 0:
+                    return
+            except subprocess.TimeoutExpired:
+                pass
+            time.sleep(0.2)
+        pytest.fail("Real etcd did not become healthy")
+
+    def start():
+        return subprocess.Popen(base, env=env, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL)
+
+    def stop(process):
+        if process.poll() is None:
+            # Abrupt process death after acknowledged CAS; retain actual WAL.
+            process.kill()
+        process.wait(timeout=10)
+
+    process = start()
+    try:
+        wait_ready(process)
+        status = json.loads(command("endpoint", "status", "-w", "json").stdout)
+        cluster_id = str(status[0]["Status"]["header"]["cluster_id"])
+        command("put", anchor_key, original)
+        command("put", unrelated, original)
+        command("role", "add", "root")
+        command("user", "add", "root:synthetic-root-password")
+        command("user", "grant-role", "root", "root")
+        command("role", "add", "anchor-scope")
+        command("role", "grant-permission", "anchor-scope", "readwrite", anchor_key)
+        command("user", "add", "anchor-writer:synthetic-writer-password")
+        command("user", "grant-role", "anchor-writer", "anchor-scope")
+        command("auth", "enable")
+
+        kwargs = dict(host="127.0.0.1", port=port, context=client,
+                      server_cert=pin, cluster_id=cluster_id, anchor_id=anchor_id,
+                      token=token(), timeout=5)
+        anchor = EtcdAuthorityAnchor(**kwargs)
+        assert anchor.read() == original
+        with pytest.raises(RuntimeError):
+            EtcdAuthorityAnchor(**dict(kwargs, token="invalid-token")).read()
+        with pytest.raises(RuntimeError):
+            EtcdAuthorityAnchor(**dict(kwargs, context=ssl.create_default_context(
+                cafile=ca))).read()
+        other = EtcdAuthorityAnchor(**dict(kwargs, anchor_id="c" * 64))
+        with pytest.raises(RuntimeError):
+            other.read()
+        with pytest.raises(RuntimeError):
+            other.compare_and_set(original, "1" * 64)
+        assert not anchor.compare_and_set("0" * 64, "1" * 64)
+        assert anchor.read() == original
+        guarded = CommitmentCoordinator.open_existing(authority_path, anchor=anchor)
+        args = dict(owner="a" * 64, epoch=1, action_id="1" * 64,
+                    payload_digest="2" * 64)
+        assert guarded.commit("task", **args) == "committed"
+        current = authority_checkpoint(authority_path)
+        assert current != original and anchor.read() == current
+        stop(process)
+        with pytest.raises(RuntimeError):
+            guarded.handoff("task", expected_owner="a" * 64, expected_epoch=1,
+                            successor="d" * 64)
+        assert authority_checkpoint(authority_path) == current
+        process = start()
+        wait_ready(process, admin=True)
+        # Simple auth tokens need not survive restart; obtain a new scoped token.
+        restarted = EtcdAuthorityAnchor(**dict(kwargs, token=token()))
+        assert restarted.read() == current
+        reopened = CommitmentCoordinator.open_existing(authority_path, anchor=restarted)
+        assert reopened.handoff("task", expected_owner="a" * 64, expected_epoch=1,
+                                successor="d" * 64) == 2
+        assert restarted.read() == authority_checkpoint(authority_path)
+        assert command("get", unrelated, "--print-value-only", admin=True).stdout.strip() == original
+        # Simulate an independently observed anchor-ahead state, without rollback.
+        final = authority_checkpoint(authority_path)
+        assert restarted.compare_and_set(final, "e" * 64)
+        with pytest.raises(ValueError, match="anchor mismatch"):
+            reopened.commit("task", **args)
+        assert authority_checkpoint(authority_path) == final
+    finally:
+        stop(process)

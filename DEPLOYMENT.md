@@ -1391,8 +1391,22 @@ administrator must retain independent state and control cluster backups,
 prevent rollback or replacement, and use a separate recovery failure domain.
 Provision a dedicated authenticated etcd principal scoped to read/write only
 that exact key, not cluster administration. The gateway does not support
-TLS common-name user authentication; require explicit etcd auth in addition
-to mTLS. The trusted host receives a short-lived token via its private secret
+TLS common-name user authentication. In etcd 3.5.16 the authenticated JSON
+gateway rejects a client leaf containing any nonempty Subject Common Name
+with HTTP 400 when client-certificate authentication is enabled. Provision
+a dedicated CA-signed client leaf without a CN (for example, with an
+Organization subject attribute and clientAuth EKU); retain certificate
+verification and explicit scoped etcd token authentication. Do not reuse a
+CN-bearing node certificate or disable mTLS or RBAC to bypass this guard.
+The server leaf still needs the approved IP SAN and independent pin. In
+etcd 3.5.16 the embedded JSON gateway also dials its own gRPC listener
+using the server TLS configuration. For this configuration provision a
+dedicated server leaf with both serverAuth and clientAuth EKUs and no CN;
+keep the server private key on that etcd host, not on the CogContinuum
+client. This preserves mTLS on the internal hop as well as the external
+hop. See the v3.5.16 [gateway access controller](https://github.com/etcd-io/etcd/blob/v3.5.16/server/embed/serve.go)
+and [grpcGatewayDial](https://github.com/etcd-io/etcd/blob/v3.5.16/server/embed/etcd.go).
+The trusted host receives a short-lived token via its private secret
 mechanism; the adapter neither obtains nor refreshes credentials.
 
 Only after independent approval of the exact destination, key and digest
@@ -1482,3 +1496,38 @@ The synthetic gateway regression exercises CLI configuration, approval
 binding, signed admission and read-only reconciliation. Real etcd
 interoperability, independent failure domains, trusted recovery from an
 anchor-ahead state and physical cross-host acceptance remain outstanding.
+
+
+### Real etcd protocol acceptance (isolated test only)
+
+The existing federation CI job on Python 3.12 downloads the runner's
+Ubuntu etcd server/client packages, extracts binaries without installing a
+system service, reports their versions, and explicitly runs the real
+gateway test. To reproduce on a disposable host with compatible etcd v3
+and etcdctl already on PATH:
+
+```sh
+COGCONTINUUM_TEST_REAL_ETCD=1 python -m pytest -v \
+  extensions/federation/tests/test_transport.py::test_real_etcd_anchor_gateway_persistence
+```
+
+This test starts a fresh loopback-only single-member etcd subprocess with
+a fictional temporary CA, a CN-free clientAuth leaf, a CN-free server leaf
+with serverAuth and clientAuth EKUs, and a separate temporary data directory. The other federation TLS fixtures retain their
+original CN-bearing certificates. It explicitly provisions one test digest and a scoped
+read/write user; the production adapter never provisions either. It uses
+the real authenticated JSON gateway, checks denial without a client
+certificate or with a wrong token, denial of reading and writing another
+existing key, stale CAS rejection, coordinator commit, abrupt process
+death, fail-closed writes during outage, and durable reopen with a new
+token. An artificially advanced anchor must also block further authority
+writes. It neither connects to a configured production endpoint nor uses
+private memories. The opt-in test fails if either binary is absent;
+ordinary development runs without the opt-in skip that test.
+
+A passing run establishes only local real-server interoperability for the
+reported package version and single-member crash/reopen behavior. It does
+not establish independently administered storage, cross-machine operation,
+multi-member quorum behavior, repair of an anchor-ahead state, or any
+real-model outcome. Use the precise CI run and source SHA as evidence;
+do not infer success from the presence of this test or its configuration.
