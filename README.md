@@ -100,3 +100,6 @@ Read the complete [technical reference](REFERENCE.md) for APIs, trust boundaries
 ## License and acknowledgements
 
 Apache-2.0. Derived from [Cognilattice](https://github.com/Fintechain/Cognilattice); original [LICENSE](LICENSE) and [NOTICE](NOTICE) retained. The existing `memery-mcp` package name is preserved for compatibility. Contributions are welcome across backgrounds and beliefs, with care, honesty, humility, privacy and consent.
+
+## Cognitive consistency development specification
+[Evidence-governed cognitive continuity](COGNITIVE_CONTINUITY.md) defines the next development priority: enforce durable decisions at governed action boundaries, audit causal chains including prior AI instructions, and require evidence for acceptance. This is a normative roadmap, not a claim that every contract is implemented.
