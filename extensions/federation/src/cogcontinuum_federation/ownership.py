@@ -151,22 +151,27 @@ class CommitmentCoordinator:
                             payload_digest=payload_digest, client_cert=None)
 
     def _commit(self, domain, *, owner, epoch, action_id, payload_digest, client_cert):
-        action_id, payload_digest = hex_value(action_id), hex_value(payload_digest)
         with self._authority_transaction() as c:
-            self._current(c, domain, owner, epoch)
-            if client_cert is not None:
-                # Same write transaction as fencing, deduplication and insertion.
-                # Missing legacy grant schema also fails closed (no migration here).
-                self._require_remote_grant(c, domain, owner, epoch, client_cert)
-            row = c.execute("SELECT * FROM commitments WHERE domain=? AND action_id=?",
-                            (domain, action_id)).fetchone()
-            if row is not None:
-                if row["payload_digest"] != payload_digest:
-                    raise ValueError("Conflicting action identity")
-                return "already_committed"
-            c.execute("INSERT INTO commitments VALUES (?,?,?,?,?)",
-                      (domain, action_id, owner, epoch, payload_digest))
-            return "committed"
+            return self._record_commit(c, domain, owner=owner, epoch=epoch,
+                                       action_id=action_id, payload_digest=payload_digest,
+                                       client_cert=client_cert)
+
+    def _record_commit(self, c, domain, *, owner, epoch, action_id, payload_digest, client_cert):
+        action_id, payload_digest = hex_value(action_id), hex_value(payload_digest)
+        self._current(c, domain, owner, epoch)
+        if client_cert is not None:
+            # Same transaction as fencing, deduplication and insertion.
+            # Missing legacy grant schema also fails closed (no migration here).
+            self._require_remote_grant(c, domain, owner, epoch, client_cert)
+        row = c.execute("SELECT * FROM commitments WHERE domain=? AND action_id=?",
+                        (domain, action_id)).fetchone()
+        if row is not None:
+            if row["payload_digest"] != payload_digest:
+                raise ValueError("Conflicting action identity")
+            return "already_committed"
+        c.execute("INSERT INTO commitments VALUES (?,?,?,?,?)",
+                  (domain, action_id, owner, epoch, payload_digest))
+        return "committed"
 
 
 # A separate operation on the same authoritative coordinator, not a Passport
@@ -239,6 +244,51 @@ def prepare_remote_commit(raw, *, owner_key, coordinator=None):
             raise ValueError("Reviewable authority anchor identity required")
         review["anchor"] = identity()
     return digest(review)
+
+
+def _recover_anchored_commit(coordinator, raw, *, owner_key, admission_approval,
+                             claim, approved_digest=None):
+    """Recover only the exact missing insertion of a retained claimed job.
+
+    Offline review rehearses and rolls back the same row mutation. Execution
+    recomputes the plan under the sole authority write lock and requires the
+    independent anchor to ALREADY contain the exact successor. Never advance
+    or rewind the anchor, retry network admission, or perform an external
+    effect. Trusted stopped-writer deployment and private claim retention
+    remain prerequisites; this is not general two-store crash recovery.
+    """
+    if coordinator._anchor is None or coordinator._expected_checkpoint is not None:
+        raise ValueError("Online anchored authority required for recovery")
+    p = _verify_commit_request(raw, owner_key)
+    if not hmac.compare_digest(hex_value(admission_approval), prepare_remote_commit(
+            raw, owner_key=owner_key, coordinator=coordinator)):
+        raise ValueError("Original anchored admission approval required")
+    claim = hex_value(claim)
+    with _transaction(_existing_authority_path(coordinator.path), create=False) as c:
+        previous = _authority_state_digest(c)
+        c.execute("SAVEPOINT recovery_candidate")
+        status = coordinator._record_commit(
+            c, p["domain"], owner=p["owner"], epoch=p["epoch"],
+            action_id=p["action_id"], payload_digest=p["payload_digest"],
+            client_cert=p["client_cert"])
+        if status != "committed":
+            raise ValueError("Missing exact commitment required for anchor recovery")
+        successor = _authority_state_digest(c)
+        if hmac.compare_digest(previous, successor):
+            raise ValueError("Recovery must change authority state")
+        plan = {"claim": claim, "admission": admission_approval,
+                "previous": previous, "successor": successor}
+        approval = digest(["cogcontinuum/anchor-commit-recovery/1", plan])
+        if approved_digest is None:
+            c.execute("ROLLBACK TO recovery_candidate")
+            c.execute("RELEASE recovery_candidate")
+            return {"status": "review_only", "approval": approval, "plan": plan}
+        if not hmac.compare_digest(hex_value(approved_digest), approval):
+            raise ValueError("Independent anchor recovery approval required")
+        if not hmac.compare_digest(successor, hex_value(coordinator._anchor.read())):
+            raise ValueError("Anchor does not contain the exact reviewed successor")
+        c.execute("RELEASE recovery_candidate")
+        return {"status": "recovered", "approval": approval}
 
 
 def submit_remote_commit(raw, *, owner_key, context, approved_digest, timeout=30):

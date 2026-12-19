@@ -2841,6 +2841,66 @@ def test_etcd_anchor_gateway_mtls_and_authority_fail_closed(tls_material, tmp_pa
                                        review["approval"]).stdout) == {"status": "reconciled_recorded"}
                 assert state["calls"] == calls + ["/v3/kv/range"]
                 assert result.exists() and authority_checkpoint(path) == current
+                # A second exact job is durably claimed before CAS. Simulate
+                # a lost CAS reply, then repair only the missing local row.
+                raw2 = own.make_commit_request(signing, domain="remote", epoch=1,
+                                               action_id="5"*64, payload_digest="6"*64,
+                                               host=host, port=port, server_cert=pin,
+                                               client_cert=client_pin)
+                request2 = private_file("anchor-request2.json", raw2)
+                individual2 = own.prepare_remote_commit(raw2, owner_key=pub, coordinator=guarded)
+                manifest2 = private_file("anchor-manifest2.json", canonical({
+                    "schema": "cogcontinuum/federation/commit-admission-worklist/1",
+                    "request": str(request2), "owner_key": pub, "admit_approval": individual2,
+                }))
+                job2 = json.loads(_cli("commit-admit-review", "--manifest",
+                                       str(manifest2), *configured).stdout)["approval"]
+                cli._supervisor_publish(inbox, inbox / (job2 + cli._JOB), {
+                    "schema": "cogcontinuum/federation/supervisor-job/1",
+                    "manifest": str(manifest2),
+                })
+                cli._supervisor_publish(inbox, inbox / (job2 + cli._CLAIM), {"job": job2})
+                recovery = [*configured, "--job", job2, "--recover-anchor-ahead"]
+                before = authority_checkpoint(path)
+                calls = list(state["calls"])
+                plan = json.loads(_cli("commit-reconcile-review", *recovery).stdout)
+                assert plan["plan"]["previous"] == before
+                assert plan["plan"]["successor"] != before
+                assert state["calls"] == calls and authority_checkpoint(path) == before
+                assert _cli("commit-reconcile", *recovery, "--approved-digest",
+                            "0"*64, check=False).returncode == 1
+                assert state["calls"] == calls
+                # An approved candidate is not permission to advance the anchor.
+                assert _cli("commit-reconcile", *recovery, "--approved-digest",
+                            plan["approval"], check=False).returncode == 1
+                assert state["calls"] == calls + ["/v3/kv/range"]
+                assert authority_checkpoint(path) == before
+                state["fault"] = "lost"
+                with pytest.raises(RuntimeError):
+                    guarded._commit("remote", owner=owner, epoch=1, action_id="5"*64,
+                                    payload_digest="6"*64, client_cert=client_pin)
+                state["fault"] = None
+                assert authority_checkpoint(path) == before
+                assert anchor.read() == plan["plan"]["successor"]
+                marker2 = inbox / (job2 + cli._RESULT)
+                # A different remote digest must not be accepted.
+                advanced = state["value"]
+                state["value"] = encode("e"*64)
+                assert _cli("commit-reconcile", *recovery, "--approved-digest",
+                            plan["approval"], check=False).returncode == 1
+                assert not marker2.exists() and authority_checkpoint(path) == before
+                state["value"] = advanced
+                calls = list(state["calls"])
+                assert json.loads(_cli("commit-reconcile", *recovery, "--approved-digest",
+                                       plan["approval"]).stdout) == {"status": "reconciled_recorded"}
+                assert state["calls"] == calls + ["/v3/kv/range"]
+                current = authority_checkpoint(path)
+                assert current == plan["plan"]["successor"] and marker2.exists()
+                assert own.observe_remote_commit(path, raw2, owner_key=pub, anchor=anchor) == {
+                    "status": "recorded", "current_owner": True}
+                assert _cli("commit-reconcile", *recovery, "--approved-digest",
+                            plan["approval"], check=False).returncode == 1
+                assert authority_checkpoint(path) == current
                 state["fault"] = "lost"
                 with pytest.raises(RuntimeError):
                     guarded.handoff("task", expected_owner="a"*64, expected_epoch=1,
@@ -3016,6 +3076,50 @@ def test_real_etcd_anchor_gateway_persistence(etcd_tls_material, tmp_path):
                                 successor="d" * 64) == 2
         assert restarted.read() == authority_checkpoint(authority_path)
         assert command("get", unrelated, "--print-value-only", admin=True).stdout.strip() == original
+        # Actual etcd CAS succeeds, but inject a failure at the client/SQLite
+        # boundary. The exact successor must survive a process restart.
+        from cogcontinuum_federation import ownership as own
+        from cogcontinuum_federation.identity import subject_id
+
+        signing = new_key()
+        pub = public_hex(signing)
+        owner = subject_id(pub)
+        client_pin = etcd_tls_material[2]
+        reopened.initialize("recover", owner)
+        reopened.authorize_remote("recover", owner_key=pub, epoch=1, client_cert=client_pin)
+        raw = own.make_commit_request(
+            signing, domain="recover", epoch=1, action_id="3"*64, payload_digest="4"*64,
+            host="127.0.0.1", port=port, server_cert=pin, client_cert=client_pin)
+        admission = own.prepare_remote_commit(raw, owner_key=pub, coordinator=reopened)
+        recovery = dict(owner_key=pub, admission_approval=admission, claim="5"*64)
+        plan = own._recover_anchored_commit(reopened, raw, **recovery)
+        before = authority_checkpoint(authority_path)
+        assert plan["plan"]["previous"] == before
+        original_cas = restarted.compare_and_set
+
+        def lost_reply(old, new):
+            assert original_cas(old, new)
+            raise RuntimeError("Injected loss after real CAS")
+
+        restarted.compare_and_set = lost_reply
+        try:
+            with pytest.raises(RuntimeError, match="Injected loss"):
+                reopened._commit("recover", owner=owner, epoch=1, action_id="3"*64,
+                                 payload_digest="4"*64, client_cert=client_pin)
+        finally:
+            restarted.compare_and_set = original_cas
+        assert authority_checkpoint(authority_path) == before
+        stop(process)
+        process = start()
+        wait_ready(process, admin=True)
+        restarted = EtcdAuthorityAnchor(**dict(kwargs, token=token()))
+        reopened = CommitmentCoordinator.open_existing(authority_path, anchor=restarted)
+        assert restarted.read() == plan["plan"]["successor"]
+        assert own._recover_anchored_commit(
+            reopened, raw, **recovery, approved_digest=plan["approval"])["status"] == "recovered"
+        assert authority_checkpoint(authority_path) == restarted.read()
+        assert own.observe_remote_commit(authority_path, raw, owner_key=pub, anchor=restarted) == {
+            "status": "recorded", "current_owner": True}
         # Simulate an independently observed anchor-ahead state, without rollback.
         final = authority_checkpoint(authority_path)
         assert restarted.compare_and_set(final, "e" * 64)

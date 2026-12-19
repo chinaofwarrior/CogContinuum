@@ -21,7 +21,8 @@ from .ledger import FederationLedger
 from .ownership import (CommitmentCoordinator, _verify_commit_request, admit_remote_commit,
                         observe_remote_commit, prepare_remote_commit, submit_remote_commit,
                         prepare_commit_receipt, issue_commit_receipt, verify_commit_receipt,
-                        authority_checkpoint, verify_authority_checkpoint)
+                        authority_checkpoint, verify_authority_checkpoint,
+                        _recover_anchored_commit)
 from .protocol import canonical, decode, digest
 from .transport import (
     CLOSURE_SCHEMA, _OwnerBusy, _local_owner, _offer, _output, _read_private, certificate_digest, client_tls, prepare_receive, prepare_send, receive_once,
@@ -114,6 +115,8 @@ def parser():
             cmd.add_argument("--" + arg, required=True)
         cmd.add_argument("--timeout", type=int, choices=range(1, 121), default=30)
         cmd.add_argument("--anchor-config", help="Require original online anchor for reconciliation")
+        cmd.add_argument("--recover-anchor-ahead", action="store_true",
+                         help="Recover one exact missing claimed commitment; all authority writers must be stopped")
         if name == "commit-reconcile":
             cmd.add_argument("--approved-digest", required=True)
     for name in ("commit-receipt-review", "commit-receipt-export"):
@@ -785,6 +788,26 @@ def _reconcile_authority_claim(args):
         manifest, raw, _, coordinator, _, original = _authority_worklist(work)
         if not hmac.compare_digest(original, job):
             raise ValueError("Claim does not match the original authority worklist")
+        if args.recover_anchor_ahead:
+            # The retained claim and original anchored admission must match.
+            # Never recover a different action or use a new admission approval.
+            reviewing = args.command.endswith("review")
+            if not reviewing and entries >= _SUPERVISOR_ENTRY_LIMIT:
+                raise _SupervisorCapacity("No space in history for reconciliation marker")
+            recovered = _recover_anchored_commit(
+                coordinator, raw, owner_key=manifest["owner_key"],
+                admission_approval=manifest["admit_approval"], claim=job,
+                approved_digest=None if reviewing else args.approved_digest)
+            if reviewing:
+                return recovered
+            # If publishing the marker fails after local COMMIT, the claim
+            # remains uncertain; ordinary recorded reconciliation can finish it.
+            _supervisor_publish(inbox, inbox / (job + _RESULT), {
+                "job": job, "status": "reconciled_recorded",
+                "request_sha256": hashlib.sha256(raw).hexdigest(),
+                "approval": recovered["approval"], "current_owner": True,
+            })
+            return {"status": "reconciled_recorded"}
         observation = observe_remote_commit(coordinator.path, raw, owner_key=manifest["owner_key"])
         if observation["status"] != "recorded":
             raise ValueError("Exact commitment not observed; leave claim unresolved")
